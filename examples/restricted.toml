@@ -1,0 +1,17 @@
+# Example policy: run a command write-confined, network-denied, with limits.
+command = "/bin/sh"
+args = ["-c", "echo hello from sandbox; id; ls /tmp >/dev/null 2>&1 && echo 'read ok'"]
+
+[isolation]
+# Reads left wide-open (allow_read empty) so the binary can start.
+# Writes denied except /tmp/dsbx-scratch. Network + exec denied by default.
+allow_write = ["/tmp/dsbx-scratch"]
+allow_network = false
+allow_exec = false
+
+[limits]
+cpu_seconds = 10        # RLIMIT_CPU, kernel-enforced
+max_open_files = 256    # RLIMIT_NOFILE, kernel-enforced
+memory_bytes = 536870912  # 512 MiB soft cap (monitored)
+cpu_percent = 50          # throttle to ~50% of one core (monitored)
+background = false
