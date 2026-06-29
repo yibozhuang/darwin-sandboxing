@@ -1,0 +1,21 @@
+# Self-contained MLX DeepSeek image — env built FROM SCRATCH.
+TAG mlx-deepseek-scratch:14b
+
+RUN curl -sL https://github.com/astral-sh/python-build-standalone/releases/download/20260623/cpython-3.12.13+20260623-aarch64-apple-darwin-install_only.tar.gz -o py.tgz && tar -xzf py.tgz && mv python env
+RUN ./env/bin/python3 -m pip install --quiet --no-input mlx-lm
+RUN rm -rf env/lib/python3.12/test env/lib/python3.12/idlelib env/lib/python3.12/tkinter env/lib/python3.12/lib2to3 env/lib/python3.12/ensurepip env/lib/python3.12/site-packages/pip env/bin/pip3 env/bin/idle3
+
+# packaging control: don't ship build leftovers / bytecode caches
+IGNORE py.tgz
+IGNORE __pycache__
+IGNORE *.pyc
+
+CMD ["${BUNDLE}/env/bin/python3","-m","mlx_lm","generate","--model","mlx-community/DeepSeek-R1-Distill-Qwen-14B-4bit","--prompt","What is 2+2? Answer briefly.","--max-tokens","24"]
+ENV HF_HOME=${MODEL_CACHE}
+ENV HF_HUB_OFFLINE=1
+ENV PATH=/usr/bin:/bin
+PREFETCH mlx-community/DeepSeek-R1-Distill-Qwen-14B-4bit
+GPU
+PRIVATETMP
+HIDEPROCS
+WRITE ${MODEL_CACHE}

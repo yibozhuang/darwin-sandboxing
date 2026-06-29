@@ -1,5 +1,5 @@
 [workspace]
-members = ["dsbx-oci"]
+members = ["keg"]
 
 [package]
 name = "darwin-sandbox"

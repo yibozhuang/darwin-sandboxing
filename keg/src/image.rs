@@ -7,7 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const MT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -55,6 +55,11 @@ pub fn read_blob(layout: &Path, digest: &str) -> Result<Vec<u8>> {
         .strip_prefix("sha256:")
         .context("digest not sha256:")?;
     std::fs::read(blobs_dir(layout).join(h)).with_context(|| format!("reading blob {digest}"))
+}
+
+/// On-disk path of a content-addressed blob (for streaming uploads).
+pub fn blob_path(layout: &Path, digest: &str) -> PathBuf {
+    blobs_dir(layout).join(digest.strip_prefix("sha256:").unwrap_or(digest))
 }
 
 /// tar (uncompressed) + gzip the contents of `dir`. Returns (tar_bytes, gz_bytes).
@@ -131,6 +136,12 @@ pub fn load(layout: &Path, out: &Path) -> Result<()> {
     let manifest_digest = index["manifests"][0]["digest"]
         .as_str()
         .context("index has no manifest")?;
+    load_manifest(layout, manifest_digest, out)
+}
+
+/// Unpack a specific manifest's layers (by digest) from a layout into `out`.
+/// Lets a multi-image store hold many manifests and unpack the chosen one.
+pub fn load_manifest(layout: &Path, manifest_digest: &str, out: &Path) -> Result<()> {
     let manifest: serde_json::Value =
         serde_json::from_slice(&read_blob(layout, manifest_digest)?).context("parsing manifest")?;
 
@@ -152,13 +163,39 @@ pub fn load(layout: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extract a single file (by bundle-relative path, e.g. "policy.toml") from an
+/// image's layers without unpacking the whole thing — for cheap `inspect`.
+pub fn extract_file(layout: &Path, manifest_digest: &str, wanted: &str) -> Result<Option<Vec<u8>>> {
+    let manifest: serde_json::Value = serde_json::from_slice(&read_blob(layout, manifest_digest)?)?;
+    for layer in manifest["layers"].as_array().into_iter().flatten() {
+        let d = layer["digest"].as_str().context("layer digest")?;
+        let gz = read_blob(layout, d)?;
+        let dec = flate2::read::GzDecoder::new(&gz[..]);
+        let mut ar = tar::Archive::new(dec);
+        for entry in ar.entries()? {
+            let mut e = entry?;
+            let path = e
+                .path()?
+                .to_string_lossy()
+                .trim_start_matches("./")
+                .to_string();
+            if path == wanted {
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf)?;
+                return Ok(Some(buf));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn build_then_load_roundtrips() {
-        let tmp = std::env::temp_dir().join(format!("dsbx-oci-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("keg-test-{}", std::process::id()));
         let bundle = tmp.join("bundle");
         let layout = tmp.join("layout");
         let out = tmp.join("out");
