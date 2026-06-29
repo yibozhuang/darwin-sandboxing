@@ -158,6 +158,7 @@ Enforced (public macOS APIs):
               hide_processes (can't see/inspect other procs), deny_home_reads
               (no reads under $HOME), private_tmp, strict (+ no mach-lookup),
               uid/gid drop, process-group teardown
+  hardware:   allow_gpu (Metal/GPU via narrow IOKit classes) — for MLX etc.
   resources:  rlimits (cpu_seconds, nofile, stack) [hard],
               memory + cpu% caps across the process tree [soft, live-updatable],
               background QoS tier
@@ -218,6 +219,8 @@ private_tmp = false              # give the process a private $TMPDIR (host /tmp
 allow_network = false            # outbound network (default: denied)
 allow_exec = false               # exec OTHER binaries (default: denied).
                                  # NOTE: /bin/sh re-execs to bash — set true for shells.
+allow_gpu = false                # GPU/Metal access (IOKit). Required for MLX and any
+                                 # GPU-accelerated workload; else "No Metal device".
 hide_processes = false           # hide other processes (ps/top see nothing) — macOS's
                                  # closest thing to a PID namespace; the binary still runs.
 strict = false                   # hardened bundle: hide_processes + no mach-lookup. Good

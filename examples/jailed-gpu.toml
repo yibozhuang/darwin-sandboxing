@@ -1,0 +1,20 @@
+# Maximally-jailed GPU workload (e.g. an MLX model server). Two of these run
+# side by side without seeing each other: no shared process view, no cross-fs
+# read/write, isolated temp, no network. Replace command/args + the workdir.
+#   dsbx run -d -p examples/jailed-gpu.toml
+
+command = "/path/to/venv/bin/python"
+args = ["/path/to/launcher.py"]
+env = ["HF_HUB_OFFLINE=1", "PYTHONPATH=/path/to/venv/site-packages", "PATH=/usr/bin:/bin"]
+
+[isolation]
+allow_gpu      = true                 # Metal/GPU (without it: "No Metal device")
+allow_network  = false                # offline once weights are cached
+hide_processes = true                 # can't see/inspect any other process
+private_tmp    = true                 # isolated $TMPDIR
+allow_write    = ["/tmp/myjob"]       # only its own work dir (writes deny-by-default)
+deny_read      = ["/tmp"]             # hide siblings under shared parents (+ list each sibling dir)
+allow_exec     = false
+
+[limits]
+memory_bytes = 17179869184            # ~16 GiB soft cap (note: GPU unified memory may not respect RLIMIT)

@@ -9,27 +9,27 @@ BIN   := target/debug/dsbx
 
 .PHONY: build
 build: ## Debug build
-	$(CARGO) build
+	$(CARGO) build --workspace
 
 .PHONY: release
 release: ## Optimized build
-	$(CARGO) build --release
+	$(CARGO) build --workspace --release
 
 .PHONY: test
 test: ## Run unit tests
-	$(CARGO) test
+	$(CARGO) test --workspace
 
 .PHONY: verify
 verify: ## Run all tests (unit + integration)
-	$(CARGO) test
+	$(CARGO) test --workspace
 
 .PHONY: verify-root
 verify-root: ## Run tests incl. the root-gated privilege-drop check (sudo)
-	sudo -E $(CARGO) test
+	sudo -E $(CARGO) test --workspace
 
 .PHONY: lint
 lint: ## clippy (deny warnings) + rustfmt check
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) fmt --check
 
 .PHONY: fmt
@@ -38,7 +38,7 @@ fmt: ## Apply rustfmt
 
 .PHONY: coverage
 coverage: ## Unit-test line coverage summary
-	$(CARGO) llvm-cov --summary-only
+	$(CARGO) llvm-cov --workspace --summary-only
 
 .PHONY: coverage-html
 coverage-html: ## Unit-test coverage as an HTML report (target/llvm-cov/html)

@@ -83,6 +83,19 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
         p.push_str("(allow network*)\n");
     }
 
+    // --- GPU (Metal) ---
+    // Metal opens the GPU via IOKit; our deny-default blocks it ("No Metal device
+    // available"). Allow just the GPU + IOSurface user-client classes — not all of
+    // IOKit — so MLX/Metal works while other hardware stays off-limits.
+    if iso.allow_gpu {
+        p.push_str("(allow iokit-get-properties)\n");
+        p.push_str("(allow iokit-open\n");
+        p.push_str("  (iokit-user-client-class \"IOAccelerator\")\n");
+        p.push_str("  (iokit-user-client-class \"AGXDeviceUserClient\")\n");
+        p.push_str("  (iokit-user-client-class \"IOSurfaceRootUserClient\")\n");
+        p.push_str("  (iokit-user-client-class \"IOSurfaceSendRight\"))\n");
+    }
+
     // --- process visibility ---
     // Deny inspecting/enumerating other processes, but allow self (needed to run).
     // Last-match-wins: the self allow must follow the blanket deny.
@@ -174,6 +187,25 @@ mod tests {
         let p = build_profile(&iso, Path::new("/bin/echo"));
         assert!(p.contains("(allow network*)"));
         assert!(p.contains("(allow process-exec*)"));
+    }
+
+    #[test]
+    fn allow_gpu_emits_narrow_iokit() {
+        let off = build_profile(&Isolation::default(), Path::new("/bin/echo"));
+        assert!(!off.contains("iokit-open"), "GPU denied by default");
+        let on = build_profile(
+            &Isolation {
+                allow_gpu: true,
+                ..Default::default()
+            },
+            Path::new("/bin/echo"),
+        );
+        assert!(on.contains("(allow iokit-open"));
+        assert!(on.contains("AGXDeviceUserClient"));
+        assert!(
+            !on.contains("(allow iokit-open)\n"),
+            "should be class-scoped, not blanket"
+        );
     }
 
     #[test]

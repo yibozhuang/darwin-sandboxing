@@ -63,6 +63,11 @@ pub struct Isolation {
     /// Allow exec of other binaries. Default: denied.
     #[serde(default)]
     pub allow_exec: bool,
+    /// Allow GPU access (Metal): opens the GPU/IOSurface IOKit user clients that
+    /// Metal needs. Required for MLX / any GPU-accelerated workload — without it a
+    /// sandboxed process gets "No Metal device available". Default: denied.
+    #[serde(default)]
+    pub allow_gpu: bool,
     /// Hide other processes: deny inspecting/enumerating any process but self
     /// (proc_pidinfo/proc_listpids). The closest macOS gets to PID-namespace
     /// visibility isolation — `ps`/`top` see nothing, the binary still runs.
