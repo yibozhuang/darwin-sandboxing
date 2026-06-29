@@ -4,6 +4,7 @@
 //! the image store, registry client, builder, runtime ops, and instance manager.
 
 pub mod buildfile;
+pub mod config;
 pub mod image;
 pub mod instance;
 pub mod registry;

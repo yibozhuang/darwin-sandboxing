@@ -1,19 +1,13 @@
-# Self-contained MLX Qwen image — env built FROM SCRATCH (no prebuilt COPY).
-TAG mlx-qwen-sc:14b
+# Self-contained MLX Qwen image — standalone python + mlx-lm built from scratch.
+#   keg build -f Dsbxfile.qwen
+#   keg run --network mlx-qwen:14b     # first run downloads weights to ${MODEL_CACHE}
+#   keg run mlx-qwen:14b               # subsequent runs work offline (network off)
+TAG mlx-qwen:14b
 
-# 1) fetch a relocatable standalone CPython
-RUN curl -sL https://github.com/astral-sh/python-build-standalone/releases/download/20260623/cpython-3.12.13+20260623-aarch64-apple-darwin-install_only.tar.gz -o py.tgz && tar -xzf py.tgz && rm py.tgz && mv python env
-# 2) install mlx-lm into it
+RUN curl -sL https://github.com/astral-sh/python-build-standalone/releases/download/20260623/cpython-3.12.13+20260623-aarch64-apple-darwin-install_only.tar.gz -o py.tgz && tar -xzf py.tgz && mv python env
 RUN ./env/bin/python3 -m pip install --quiet --no-input mlx-lm
-# 3) trim things not needed at run time
-RUN rm -rf env/lib/python3.12/test env/lib/python3.12/idlelib env/lib/python3.12/tkinter env/lib/python3.12/lib2to3 env/lib/python3.12/ensurepip env/lib/python3.12/site-packages/pip env/bin/pip3 env/bin/idle3 && find env -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null; true
 
-CMD ["${BUNDLE}/env/bin/python3","-m","mlx_lm","generate","--model","mlx-community/Qwen2.5-14B-Instruct-4bit","--prompt","Name one planet.","--max-tokens","24"]
+CMD ["${BUNDLE}/env/bin/python3","-m","mlx_lm","generate","--model","mlx-community/Qwen2.5-14B-Instruct-4bit","--prompt","Name one planet.","--max-tokens","32"]
 ENV HF_HOME=${MODEL_CACHE}
-ENV HF_HUB_OFFLINE=1
 ENV PATH=/usr/bin:/bin
-PREFETCH mlx-community/Qwen2.5-14B-Instruct-4bit
 GPU
-PRIVATETMP
-HIDEPROCS
-WRITE ${MODEL_CACHE}

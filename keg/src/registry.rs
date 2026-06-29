@@ -321,4 +321,21 @@ mod tests {
             .any(|(k, v)| k == "scope" && v == "repository:library/alpine:pull"));
         assert!(parse_bearer_challenge("Basic realm=x").is_none());
     }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(
+            split_top_commas(r#"a="x,y",b="z""#),
+            vec![r#"a="x,y""#.to_string(), r#"b="z""#.to_string()]
+        );
+        assert_eq!(absolutize("https://r", "/v2/up"), "https://r/v2/up");
+        assert_eq!(
+            absolutize("https://r", "https://other/up"),
+            "https://other/up"
+        );
+        let mut buf = [0u8; 4];
+        let n = read_full(&mut &b"abcdefg"[..], &mut buf).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(&buf, b"abcd");
+    }
 }

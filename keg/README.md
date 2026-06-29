@@ -37,13 +37,20 @@ keg logs <name> [-e]              # captured stdout/stderr
 keg exec <name> <cmd...>          # run a command inside, same confinement
 keg stats <name>                  # live tree-wide CPU/memory
 keg stop/kill/restart/rm <name>   # lifecycle
+keg top <name> / keg events <name>     # processes / live events
+keg cp <src> <name>:<dst>              # copy files in/out of a container
+keg ps -a                              # include stopped containers
+keg version / keg df                   # versions / store disk usage
+keg config --registry ghcr.io/me       # default registry; then: keg push myimg:1
 ```
 
 Run overrides (applied on top of the image's policy):
-`-e KEY=VAL` env · `-v /host/dir` bind a host path writable (real access control:
-unbound paths stay denied) · `--memory`/`--cpus` caps · `--network`/`--gpu` ·
-`--detach`/`--name` · trailing args override the command. *(macOS has no mount or
-network namespaces, so `-v` is a real host path and network is all-or-nothing.)*
+`-e KEY=VAL` env · `-v /path[:ro]` share a host path (rw or read-only) ·
+`--isolated` deny all your host data except the shares · `-p 443` allow only
+those outbound ports (else `--network` for all) · `--memory`/`--cpus` caps ·
+`--gpu` · `--detach`/`--name` · trailing args override the command. *(macOS has no
+mount namespace, so `-v` shares the real host path; ports are filtered by Seatbelt,
+but there is no inbound port publishing like `-p host:container`.)*
 
 Containers are records under `~/.keg/containers/` with a persistent bundle;
 lifecycle ops delegate to dsbx by id.
@@ -61,31 +68,41 @@ flavored `Dsbxfile`** and `keg build -f Dsbxfile -o ./image`. (macOS has no
 container rootfs, so instead of a base image these instructions assemble a bundle
 dir + a dsbx isolation policy.)
 
+A Dsbxfile declares the workload's **identity** and the **capabilities** it
+needs. Deployment choices (resource caps, host-path sharing, lockdown level) are
+**`keg run` flags**, never baked into the image; private-tmp + process-hiding are
+**secure defaults** applied by keg.
+
 | Instruction | Meaning |
 |---|---|
 | `TAG name:tag` | image tag (CLI `--tag` overrides) |
+| `FROM <image>` | reuse a base image's layers (shared env stored/pushed once) |
 | `COPY <src> <dest>` | copy a host file/dir into the bundle |
-| `RUN <shell cmd>` | build-time setup (cwd = bundle, `$BUNDLE` set) |
+| `RUN <shell cmd>` | build-time setup (jailed under dsbx; cwd = bundle, `$BUNDLE` set) |
 | `ENV KEY=VALUE` | runtime environment variable |
 | `WORKDIR <dir>` | runtime working directory |
 | `CMD <exec> <args…>` | the runtime command (or `CMD ["exec","a","b"]`) |
-| `GPU` / `NETWORK` / `EXEC` | isolation toggles (`allow_gpu` / network / exec) |
-| `HIDEPROCS` / `PRIVATETMP` / `STRICT` | isolation toggles |
-| `WRITE <path>` / `DENYREAD <path>` | filesystem allow/deny |
-| `LIMIT memory <bytes>` / `LIMIT cpu <pct>` | resource caps |
-| `PREFETCH <asset-id>` | run-time asset (e.g. a model) fetched on first run, kept out of the image |
+| `ARG NAME=default` | build-time variable, substituted as `${NAME}`, overridden by `--build-arg` |
+| `LABEL key=value` | image metadata (shown by `keg inspect`) |
+| `GPU` | the workload needs Metal/GPU |
+| `NETWORK` / `PORT <n>` | the workload needs outbound network (all, or only port `<n>`) |
+| `EXEC` | the workload spawns other binaries (e.g. a shell) |
 
-| `IGNORE <glob>` | exclude paths from the packaged image (e.g. `*.pyc`, `__pycache__`, build leftovers) |
+Exclude paths from the image with a **`.dsbxignore`** file next to the Dsbxfile
+(like `.dockerignore`). `${BUNDLE}` (unpack dir) and `${MODEL_CACHE}` (a persistent
+keg-managed cache, always writable) are expanded by `keg run`, so images are
+location-independent. The builder is **generic** — a static binary, a shell
+script, or a self-contained Python app. See [`examples/`](examples/).
 
-`${BUNDLE}` (unpack dir) and `${MODEL_CACHE}` are preserved in `CMD`/`ENV`/`WRITE`
-and expanded by `keg run` at run time, so images are location-independent.
-The builder is **generic** — it packages a static binary, a shell script, or a
-self-contained Python app equally well. See [`examples/`](examples/).
+Everything else is a **runtime control** on `keg run`: `--memory`/`--cpus` (caps),
+`-v PATH[:ro]` / `--isolated` (host-path sharing), `--strict` (lockdown),
+`--show-procs` (undo the default process-hiding), `--gpu`/`--network`/`-p`
+(force-on a capability).
 
 **What gets packaged:** the whole bundle directory becomes the image's single
 layer — whatever `COPY` brings in plus whatever `RUN` produces (e.g. an `env/`) —
-nothing outside the bundle (a pip cache in `~/.cache` is *not* included). Use
-`IGNORE` (or `rm` in a `RUN`) to drop files you don't want shipped.
+nothing outside the bundle (a pip cache in `~/.cache` is *not* included). Use a
+`.dsbxignore` file (or `rm` in a `RUN`) to drop files you don't want shipped.
 
 **Builds are sandboxed.** Each `RUN` step executes *under dsbx*: network and exec
 are allowed (so `curl`/`pip`/etc. work), but writes are confined to the bundle,
@@ -94,28 +111,23 @@ project, or system. Pass `--no-sandbox-build` to run `RUN` steps directly instea
 
 ## Self-contained images (zero-setup pull & run)
 
-For "pull and run anywhere with no setup," a bundle can ship its **own runtime
-environment** so it doesn't depend on anything installed on the host:
+For "pull and run anywhere with no setup," a Dsbxfile can `RUN` steps that build
+the workload's **own runtime environment** into `env/`, so the image depends on
+nothing installed on the host (see `examples/Dsbxfile.qwen`).
 
+Large assets like model weights stay **out of the image** — the launcher fetches
+them on first run into `${MODEL_CACHE}` (a persistent, always-writable cache keg
+maps in). So the typical model flow is:
+
+```sh
+keg run --network mlx-qwen:14b   # first run: downloads weights to ${MODEL_CACHE}
+keg run mlx-qwen:14b             # later runs: offline (network off by default)
 ```
-bundle/
-  env/             # relocatable standalone interpreter + libraries
-  policy.toml      # uses ${BUNDLE} / ${MODEL_CACHE} placeholders
-  dsbx-image.json  # { "model": "...", ... } — large assets fetched at run time
-  config.json      # portable OCI runtime config
-```
 
-`keg run` detects a self-contained bundle and:
-
-1. **pre-fetches large assets** (e.g. model weights) into a persistent cache
-   (`~/.cache/dsbx-models`) using the bundle's own runtime — only if missing, so
-   later runs need no network;
-2. **expands** `${BUNDLE}` (the unpack dir) and `${MODEL_CACHE}` in `policy.toml`
-   so the image is location-independent;
-3. runs the workload sandboxed with dsbx (e.g. network off, GPU on).
-
-This keeps the image modest (the environment, not the multi-GB weights) while
-the run stays isolated.
+`keg run` expands `${BUNDLE}` (the unpack dir) and `${MODEL_CACHE}` so the image
+is location-independent, and runs the workload sandboxed with dsbx. This keeps the
+image modest (the environment, not the multi-GB weights) while the run stays
+isolated.
 
 ## Credentials
 
@@ -131,12 +143,11 @@ keg push <layout> docker.io/<you>/<repo>:tag
 ## Example: an MLX LLM as a portable sandbox
 
 ```sh
-# Build a self-contained image (bundle ships a standalone python + mlx-lm):
-keg build ./mlx-bundle -o ./mlx-image --tag mlx-qwen:14b
-keg push  ./mlx-image docker.io/<you>/mlx-qwen:14b
+# Build a self-contained image (a Dsbxfile that builds standalone python + mlx-lm):
+keg build -f examples/Dsbxfile.qwen
+keg push  mlx-qwen:14b docker.io/<you>/mlx-qwen:14b
 
-# On any Apple-Silicon Mac — pull and run, no Python/venv setup:
-keg run docker.io/<you>/mlx-qwen:14b
-#   -> pre-fetches weights once, then runs the model on the GPU,
-#      sandboxed (network off) by dsbx.
+# On any Apple-Silicon Mac — no Python/venv setup:
+keg run --network docker.io/<you>/mlx-qwen:14b   # first run fetches weights
+keg run docker.io/<you>/mlx-qwen:14b             # then runs on the GPU, offline
 ```

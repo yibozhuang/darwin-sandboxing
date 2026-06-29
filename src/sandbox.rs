@@ -58,6 +58,20 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
             ));
         }
     }
+    // Deny the user-data roots wholesale (closest to "deny all host reads" while
+    // keeping /usr,/System,/Library readable so binaries still launch).
+    if iso.deny_host_reads {
+        for root in ["/Users", "/Volumes"] {
+            p.push_str(&format!("(deny file-read* (subpath {}))\n", sbpl_str(root)));
+        }
+    }
+    // Re-allow specific shared paths LAST so they win over the denies above.
+    for path in &iso.allow_read {
+        p.push_str(&format!(
+            "(allow file-read* (subpath {}))\n",
+            sbpl_str(&canonical(path))
+        ));
+    }
 
     // --- writes (deny by default) ---
     p.push_str("(allow file-write*\n");
@@ -81,6 +95,17 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     // --- network ---
     if iso.allow_network {
         p.push_str("(allow network*)\n");
+    } else if !iso.network_ports.is_empty() {
+        // Port allow-list: deny-by-default already blocks the rest; allow outbound
+        // on each listed TCP port, plus the mDNSResponder socket so DNS resolves.
+        for port in &iso.network_ports {
+            p.push_str(&format!(
+                "(allow network-outbound (remote tcp \"*:{port}\"))\n"
+            ));
+        }
+        p.push_str(
+            "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
+        );
     }
 
     // --- GPU (Metal) ---
@@ -187,6 +212,34 @@ mod tests {
         let p = build_profile(&iso, Path::new("/bin/echo"));
         assert!(p.contains("(allow network*)"));
         assert!(p.contains("(allow process-exec*)"));
+    }
+
+    #[test]
+    fn network_ports_emit_port_rules_and_dns() {
+        let iso = Isolation {
+            network_ports: vec![443],
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(!p.contains("(allow network*)"));
+        assert!(p.contains("(allow network-outbound (remote tcp \"*:443\"))"));
+        assert!(p.contains("mDNSResponder"));
+    }
+
+    #[test]
+    fn deny_host_reads_then_reallow() {
+        let iso = Isolation {
+            deny_host_reads: true,
+            allow_read: vec!["/Users/me/project".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(p.contains("(deny file-read* (subpath \"/Users\"))"));
+        assert!(p.contains("(deny file-read* (subpath \"/Volumes\"))"));
+        // re-allow must come AFTER the deny (last-match-wins)
+        let deny_at = p.find("(deny file-read* (subpath \"/Users\"))").unwrap();
+        let allow_at = p.find("project").unwrap();
+        assert!(allow_at > deny_at);
     }
 
     #[test]

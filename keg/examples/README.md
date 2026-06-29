@@ -12,5 +12,6 @@ then `keg run <tag>` — or `push`/`pull` to move them through a registry.
 | `apps/pytool/` | A generic **Python CLI** (cowsay) built from scratch — swap the package/CMD for any tool. |
 
 `RUN` steps are themselves jailed under dsbx (network + exec on, writes confined to
-the bundle/caches/temp). Use `IGNORE <glob>` to keep build leftovers out of the
-image. See [../README.md](../README.md) for the full instruction set.
+the bundle/caches/temp). Keep build leftovers out with a `.dsbxignore` file. Deploy-
+time controls (`-v`, `--memory`, `--isolated`, `--strict`, …) are `keg run` flags.
+See [../README.md](../README.md) for the full instruction set.

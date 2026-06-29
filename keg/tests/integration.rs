@@ -1,0 +1,364 @@
+//! End-to-end tests driving the built `keg` binary. Each test gets an isolated
+//! `$KEG_ROOT` (store + containers + cache) and `$DSBX_ROOT`, so they're
+//! parallel-safe. Tests that actually run a sandbox need the sibling `dsbx`
+//! binary (present under `cargo test --workspace`); they no-op if it's absent.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const KEG: &str = env!("CARGO_BIN_EXE_keg");
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn bindir() -> PathBuf {
+    PathBuf::from(KEG).parent().unwrap().to_path_buf()
+}
+fn dsbx() -> PathBuf {
+    bindir().join("dsbx")
+}
+
+fn root(tag: &str) -> PathBuf {
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!("keg-it-{}-{}-{}", std::process::id(), tag, n));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn keg(root: &Path, args: &[&str]) -> Output {
+    Command::new(KEG)
+        .env("KEG_ROOT", root.join("store"))
+        .env("DSBX_ROOT", root.join("dsbx"))
+        .env("DSBX_BIN", dsbx())
+        .args(args)
+        .output()
+        .expect("run keg")
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+/// Write a Dsbxfile under `root` and return its path.
+fn dsbxfile(root: &Path, body: &str) -> PathBuf {
+    let p = root.join("Dsbxfile");
+    std::fs::write(&p, body).unwrap();
+    p
+}
+
+const ECHO: &str = "TAG demo:1\nCMD [\"/bin/echo\",\"hello-keg\"]\n";
+
+#[test]
+fn build_images_inspect_rmi() {
+    let r = root("img");
+    let f = dsbxfile(&r, ECHO);
+    let b = keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    assert!(
+        b.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    assert!(out(&b).contains("demo:1"));
+
+    let imgs = keg(&r, &["images"]);
+    assert!(out(&imgs).contains("demo:1"));
+
+    let insp = keg(&r, &["inspect", "demo:1"]);
+    let t = out(&insp);
+    assert!(t.contains("command = \"/bin/echo\""), "inspect: {t}");
+    assert!(t.contains("private_tmp = true"));
+
+    assert!(keg(&r, &["rmi", "demo:1"]).status.success());
+    assert!(out(&keg(&r, &["images"])).contains("no images"));
+}
+
+#[test]
+fn tag_save_load_roundtrip() {
+    let r = root("save");
+    let f = dsbxfile(&r, ECHO);
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+
+    assert!(keg(&r, &["tag", "demo:1", "demo:copy"]).status.success());
+    assert!(out(&keg(&r, &["images"])).contains("demo:copy"));
+
+    let tar = r.join("demo.tgz");
+    assert!(keg(&r, &["save", "demo:1", "-o", tar.to_str().unwrap()])
+        .status
+        .success());
+    assert!(tar.exists());
+
+    keg(&r, &["rmi", "demo:1"]);
+    keg(&r, &["rmi", "demo:copy"]);
+    let load = keg(&r, &["load", tar.to_str().unwrap()]);
+    assert!(
+        load.status.success(),
+        "load failed: {}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+    assert!(out(&keg(&r, &["images"])).contains("demo:1"));
+}
+
+#[test]
+fn build_cache_hits() {
+    let r = root("cache");
+    let f = dsbxfile(
+        &r,
+        "TAG c:1\nRUN echo x > m.txt\nCMD [\"/bin/echo\",\"hi\"]\n",
+    );
+    let first = keg(
+        &r,
+        &["build", "-f", f.to_str().unwrap(), "--no-sandbox-build"],
+    );
+    assert!(first.status.success());
+    let second = keg(
+        &r,
+        &["build", "-f", f.to_str().unwrap(), "--no-sandbox-build"],
+    );
+    assert!(
+        out(&second).contains("(cached)"),
+        "second build should hit cache: {}",
+        out(&second)
+    );
+}
+
+#[test]
+fn rmi_unknown_image_errors() {
+    let r = root("err");
+    assert!(!keg(&r, &["rmi", "nope:1"]).status.success());
+}
+
+#[test]
+fn init_writes_dsbxfile() {
+    let r = root("init");
+    let f = r.join("Dsbxfile");
+    let o = keg(&r, &["init", f.to_str().unwrap()]);
+    assert!(o.status.success());
+    assert!(std::fs::read_to_string(&f).unwrap().contains("CMD"));
+    // init refuses to overwrite
+    assert!(!keg(&r, &["init", f.to_str().unwrap()]).status.success());
+}
+
+#[test]
+fn build_output_layout_and_unpack() {
+    let r = root("unpack");
+    let f = dsbxfile(&r, ECHO);
+    let layout = r.join("layout");
+    let b = keg(
+        &r,
+        &[
+            "build",
+            "-f",
+            f.to_str().unwrap(),
+            "-o",
+            layout.to_str().unwrap(),
+        ],
+    );
+    assert!(b.status.success());
+    assert!(layout.join("oci-layout").exists());
+    let bundle = r.join("bundle");
+    let u = keg(
+        &r,
+        &[
+            "unpack",
+            layout.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    assert!(u.status.success());
+    assert!(bundle.join("config.json").exists());
+}
+
+#[test]
+fn prune_and_ps_empty() {
+    let r = root("prune");
+    assert!(out(&keg(&r, &["ps"])).contains("no containers"));
+    let f = dsbxfile(&r, ECHO);
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    keg(&r, &["rmi", "demo:1"]);
+    assert!(keg(&r, &["prune"]).status.success());
+}
+
+#[test]
+fn login_stores_creds() {
+    let r = root("login");
+    let o = Command::new(KEG)
+        .env("KEG_ROOT", r.join("store"))
+        .args(["login", "--user", "alice"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(b"sekret-token\n")?;
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert!(o.status.success());
+    let auth = r.join("auth.json");
+    assert!(auth.exists());
+    assert!(std::fs::read_to_string(&auth).unwrap().contains("alice"));
+}
+
+#[test]
+fn from_base_shares_layer() {
+    let r = root("from");
+    // base image with some content
+    std::fs::create_dir_all(r.join("envsrc")).unwrap();
+    std::fs::write(r.join("envsrc/lib.txt"), "BASE").unwrap();
+    let base = dsbxfile(
+        &r,
+        "TAG base:1\nCOPY ./envsrc env\nCMD [\"/bin/echo\",\"b\"]\n",
+    );
+    assert!(keg(&r, &["build", "-f", base.to_str().unwrap()])
+        .status
+        .success());
+    // child FROM base
+    let child = r.join("Dsbxfile.child");
+    std::fs::write(
+        &child,
+        "FROM base:1\nTAG child:1\nCMD [\"/bin/echo\",\"c\"]\n",
+    )
+    .unwrap();
+    let cb = keg(&r, &["build", "-f", child.to_str().unwrap()]);
+    assert!(
+        cb.status.success(),
+        "child build: {}",
+        String::from_utf8_lossy(&cb.stderr)
+    );
+    assert!(out(&keg(&r, &["images"])).contains("child:1"));
+    // child run reconstructs the base env layer under ${BUNDLE}
+    if dsbx().exists() {
+        let run = keg(&r, &["run", "child:1"]);
+        assert!(out(&run).contains('c'));
+    }
+}
+
+#[test]
+fn build_arg_label_and_config() {
+    let r = root("args");
+    let f = dsbxfile(
+        &r,
+        "ARG MSG=default\nLABEL maintainer=alice\nTAG a:1\nCMD [\"/bin/echo\",\"${MSG}\"]\n",
+    );
+    let b = keg(
+        &r,
+        &["build", "-f", f.to_str().unwrap(), "--build-arg", "MSG=hi"],
+    );
+    assert!(
+        b.status.success(),
+        "build: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    assert!(out(&keg(&r, &["inspect", "a:1"])).contains("maintainer = alice"));
+    assert!(keg(&r, &["config", "--registry", "ghcr.io/me"])
+        .status
+        .success());
+    assert!(out(&keg(&r, &["config"])).contains("ghcr.io/me"));
+    if dsbx().exists() {
+        assert!(out(&keg(&r, &["run", "a:1"])).contains("hi"));
+    }
+}
+
+#[test]
+fn version_and_df() {
+    let r = root("ver");
+    assert!(out(&keg(&r, &["version"])).contains("keg "));
+    let f = dsbxfile(&r, ECHO);
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    let df = out(&keg(&r, &["df"]));
+    assert!(
+        df.contains("images:") && df.contains("store size:"),
+        "df: {df}"
+    );
+}
+
+#[test]
+fn cp_and_ps_filter() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("cp");
+    let f = dsbxfile(&r, "TAG s:1\nCMD [\"/bin/sleep\",\"60\"]\n");
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    assert!(keg(&r, &["run", "-d", "--name", "k1", "s:1"])
+        .status
+        .success());
+
+    let src = r.join("in.txt");
+    std::fs::write(&src, "payload").unwrap();
+    assert!(keg(&r, &["cp", src.to_str().unwrap(), "k1:/data/in.txt"])
+        .status
+        .success());
+    let back = r.join("out.txt");
+    assert!(keg(&r, &["cp", "k1:/data/in.txt", back.to_str().unwrap()])
+        .status
+        .success());
+    assert_eq!(std::fs::read_to_string(&back).unwrap(), "payload");
+
+    // ps default shows running; -a shows all
+    assert!(out(&keg(&r, &["ps"])).contains("k1"));
+    keg(&r, &["stop", "k1"]);
+    keg(&r, &["rm", "k1", "-f"]);
+}
+
+#[test]
+fn run_foreground() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("run");
+    let f = dsbxfile(&r, ECHO);
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    let o = keg(&r, &["run", "demo:1"]);
+    assert!(
+        out(&o).contains("hello-keg"),
+        "run output: {} / {}",
+        out(&o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+#[test]
+fn run_command_override_and_env() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("ovr");
+    let f = dsbxfile(&r, "TAG s:1\nCMD [\"/bin/sleep\",\"60\"]\n");
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    // command override: run echo instead of sleep
+    let o = keg(&r, &["run", "s:1", "/bin/echo", "overridden"]);
+    assert!(out(&o).contains("overridden"));
+    // env override visible to the process
+    let e = keg(&r, &["run", "-e", "FOO=bar", "s:1", "/usr/bin/env"]);
+    assert!(out(&e).contains("FOO=bar"));
+}
+
+#[test]
+fn container_lifecycle() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("life");
+    let f = dsbxfile(&r, "TAG s:1\nCMD [\"/bin/sleep\",\"60\"]\n");
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+
+    let run = keg(&r, &["run", "-d", "--name", "c1", "s:1"]);
+    assert!(
+        run.status.success(),
+        "run -d: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let ps = keg(&r, &["ps"]);
+    assert!(out(&ps).contains("c1"), "ps: {}", out(&ps));
+    assert!(out(&ps).contains("running"));
+
+    let ex = keg(&r, &["exec", "c1", "/bin/echo", "from-exec"]);
+    assert!(out(&ex).contains("from-exec"));
+
+    assert!(keg(&r, &["stop", "c1"]).status.success());
+    assert!(keg(&r, &["rm", "c1", "-f"]).status.success());
+    assert!(out(&keg(&r, &["ps"])).contains("no containers"));
+}

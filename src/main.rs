@@ -23,6 +23,7 @@ use std::process::exit;
 #[derive(Parser)]
 #[command(
     name = "dsbx",
+    version,
     about = "Per-process sandbox + resource supervisor for macOS"
 )]
 struct Cli {
@@ -157,6 +158,7 @@ Enforced (public macOS APIs):
   isolation:  seatbelt sandbox (write/network/exec confinement), deny_read,
               hide_processes (can't see/inspect other procs), deny_home_reads
               (no reads under $HOME), private_tmp, strict (+ no mach-lookup),
+              per-port network (network_ports), deny_host_reads + allow_read,
               uid/gid drop, process-group teardown
   hardware:   allow_gpu (Metal/GPU via narrow IOKit classes) — for MLX etc.
   resources:  rlimits (cpu_seconds, nofile, stack) [hard],
@@ -219,6 +221,9 @@ private_tmp = false              # give the process a private $TMPDIR (host /tmp
 allow_network = false            # outbound network (default: denied)
 allow_exec = false               # exec OTHER binaries (default: denied).
                                  # NOTE: /bin/sh re-execs to bash — set true for shells.
+# network_ports = [443]          # allow only these outbound TCP ports (+ DNS)
+# allow_read = ["/path"]         # re-share specific paths when deny_host_reads=true
+# deny_host_reads = false        # deny reads of /Users,/Volumes (share via allow_read)
 allow_gpu = false                # GPU/Metal access (IOKit). Required for MLX and any
                                  # GPU-accelerated workload; else "No Metal device".
 hide_processes = false           # hide other processes (ps/top see nothing) — macOS's

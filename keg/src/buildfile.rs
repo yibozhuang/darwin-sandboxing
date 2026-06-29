@@ -1,57 +1,91 @@
 //! A generic, Dockerfile-flavored build file (`Dsbxfile`) for any workload.
 //!
-//! macOS has no container rootfs, so a literal Dockerfile (`FROM`, rootfs `RUN`)
-//! doesn't apply. Instead these instructions assemble a *bundle directory* and a
-//! dsbx isolation policy:
+//! It declares the workload's *identity* and the *capabilities* it needs:
 //!
 //!   TAG name:tag                 image tag (overridable on the CLI)
+//!   FROM <image>                 reuse a base image's layers
 //!   COPY <src> <dest>            copy a host file/dir into the bundle
-//!   RUN <shell command>          build-time setup, cwd=bundle, $BUNDLE set
+//!   RUN <shell command>          build-time setup (jailed under dsbx), cwd=bundle
 //!   ENV KEY=VALUE                runtime environment variable
 //!   WORKDIR <dir>                runtime working directory
 //!   CMD <exec> <args...>         the runtime command (or CMD ["exec","a","b"])
-//!   GPU / NETWORK / EXEC         isolation toggles (allow_gpu / network / exec)
-//!   HIDEPROCS / PRIVATETMP / STRICT
-//!   WRITE <path>                 add an allow_write prefix
-//!   DENYREAD <path>              add a deny_read prefix
-//!   LIMIT memory <bytes> | cpu <pct>
-//!   PREFETCH <asset-id>          run-time asset (e.g. a model) fetched on first run
+//!   GPU                          workload needs Metal/GPU
+//!   NETWORK / PORT <n>           workload needs outbound network (all / one port)
+//!   EXEC                         workload spawns other binaries
 //!
-//! `${BUNDLE}` and `${MODEL_CACHE}` in CMD/ENV/WRITE are preserved and expanded by
-//! `keg run` at run time, so images stay location-independent.
+//! Deployment decisions (resource caps, host-path sharing, lockdown) are NOT
+//! baked in — they're `keg run` flags. Private-tmp + process-hiding are secure
+//! defaults applied by keg. Exclusions come from a `.dsbxignore` file (like
+//! `.dockerignore`). `${BUNDLE}`/`${MODEL_CACHE}` are expanded by `keg run`.
 
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::path::Path;
 
+/// A Dsbxfile describes a workload's *identity* (FROM/COPY/RUN/ENV/WORKDIR/CMD)
+/// and the *capabilities* it inherently needs (GPU/NETWORK/PORT/EXEC). Deployment
+/// decisions — resource caps, host-path sharing, lockdown level — are NOT baked
+/// in; they're `keg run` flags. Hardening with no downside (private tmp, hidden
+/// processes) is a secure default applied by keg, not an instruction.
 #[derive(Default)]
 pub struct Spec {
     pub tag: String,
+    /// Optional base image (its layers are reused; this image adds a top layer).
+    pub from: Option<String>,
     copies: Vec<(String, String)>,
     runs: Vec<String>,
     env: Vec<String>,
     workdir: Option<String>,
     cmd: Vec<String>,
+    // Capabilities (build-time defaults; overridable at run time):
     gpu: bool,
     network: bool,
+    ports: Vec<u16>,
     exec: bool,
-    hideprocs: bool,
-    privatetmp: bool,
-    strict: bool,
-    writes: Vec<String>,
-    denyreads: Vec<String>,
-    mem: Option<u64>,
-    cpu: Option<u32>,
-    prefetch: Option<String>,
-    ignores: Vec<String>,
+    /// Image metadata labels (LABEL key=value).
+    pub labels: BTreeMap<String, String>,
 }
 
-pub fn parse(text: &str) -> Result<Spec> {
+/// Substitute `${NAME}` for declared build args (leaves `${BUNDLE}`/`${MODEL_CACHE}`).
+fn substitute(line: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut s = line.to_string();
+    for (k, v) in vars {
+        s = s.replace(&format!("${{{k}}}"), v);
+    }
+    s
+}
+
+/// Parse a Dsbxfile. `build_args` override `ARG` defaults and are substituted as
+/// `${NAME}` into later instructions.
+pub fn parse(text: &str, build_args: &BTreeMap<String, String>) -> Result<Spec> {
+    // Pass 1: collect ARG defaults, then apply overrides.
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line
+            .strip_prefix("ARG ")
+            .or_else(|| line.strip_prefix("arg "))
+        {
+            let (name, def) = match rest.split_once('=') {
+                Some((n, d)) => (n.trim(), d.trim().to_string()),
+                None => (rest.trim(), String::new()),
+            };
+            if !name.is_empty() {
+                vars.entry(name.to_string()).or_insert(def);
+            }
+        }
+    }
+    for (k, v) in build_args {
+        vars.insert(k.clone(), v.clone());
+    }
+
     let mut s = Spec {
         tag: "dsbx-image:latest".into(),
         ..Default::default()
     };
     for (i, raw) in text.lines().enumerate() {
-        let line = raw.trim();
+        let line = substitute(raw.trim(), &vars);
+        let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -61,7 +95,16 @@ pub fn parse(text: &str) -> Result<Spec> {
         };
         let n = i + 1;
         match instr.as_str() {
+            "ARG" => {} // handled in pass 1
+            "LABEL" => {
+                let (k, v) = rest
+                    .split_once('=')
+                    .context(format!("line {n}: LABEL needs key=value"))?;
+                s.labels
+                    .insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
+            }
             "TAG" => s.tag = rest,
+            "FROM" => s.from = Some(rest),
             "COPY" => {
                 let p: Vec<&str> = rest.split_whitespace().collect();
                 if p.len() != 2 {
@@ -75,24 +118,21 @@ pub fn parse(text: &str) -> Result<Spec> {
             "CMD" | "ENTRYPOINT" => s.cmd = parse_cmd(&rest)?,
             "GPU" => s.gpu = true,
             "NETWORK" => s.network = true,
+            "PORT" => s
+                .ports
+                .push(rest.trim().parse().context(format!("line {n}: PORT"))?),
             "EXEC" => s.exec = true,
-            "HIDEPROCS" => s.hideprocs = true,
-            "PRIVATETMP" => s.privatetmp = true,
-            "STRICT" => s.strict = true,
-            "WRITE" => s.writes.push(rest),
-            "DENYREAD" => s.denyreads.push(rest),
-            "IGNORE" => s.ignores.push(rest),
-            "PREFETCH" => s.prefetch = Some(rest),
-            "LIMIT" => {
-                let (k, v) = rest
-                    .split_once(char::is_whitespace)
-                    .context(format!("line {n}: LIMIT needs <key> <value>"))?;
-                match k.trim() {
-                    "memory" => s.mem = Some(v.trim().parse().context("LIMIT memory")?),
-                    "cpu" => s.cpu = Some(v.trim().parse().context("LIMIT cpu")?),
-                    o => bail!("line {n}: unknown LIMIT {o}"),
-                }
+            // Removed instructions — guide users to the right place.
+            "LIMIT" => bail!("line {n}: LIMIT is a runtime control — use `keg run --memory/--cpus`"),
+            "WRITE" | "READ" | "DENYREAD" | "ISOLATED" => {
+                bail!("line {n}: {instr} is a runtime control — use `keg run -v PATH[:ro]` / --isolated")
             }
+            "STRICT" => bail!("line {n}: STRICT is a runtime control — use `keg run --strict`"),
+            "HIDEPROCS" | "PRIVATETMP" => {
+                bail!("line {n}: {instr} is a secure default (always applied) — remove it")
+            }
+            "PREFETCH" => bail!("line {n}: PREFETCH was removed — fetch assets in your CMD/launcher (into ${{MODEL_CACHE}})"),
+            "IGNORE" => bail!("line {n}: IGNORE was removed — use a .dsbxignore file next to the Dsbxfile"),
             o => bail!("line {n}: unknown instruction {o}"),
         }
     }
@@ -100,6 +140,53 @@ pub fn parse(text: &str) -> Result<Spec> {
         bail!("Dsbxfile has no CMD");
     }
     Ok(s)
+}
+
+impl Spec {
+    /// Content hash of the build inputs (Dsbxfile text + FROM + COPY sources by
+    /// size/mtime) — used to skip rebuilds when nothing changed.
+    pub fn build_key(&self, text: &str, ctx: &Path) -> String {
+        let mut acc = String::from(text);
+        if let Some(f) = &self.from {
+            acc.push('\n');
+            acc.push_str(f);
+        }
+        for (src, dest) in &self.copies {
+            acc.push('\n');
+            acc.push_str(dest);
+            acc.push(':');
+            hash_tree(&ctx.join(src), &mut acc);
+        }
+        crate::image::sha256_hex(acc.as_bytes())
+    }
+}
+
+fn hash_tree(p: &Path, acc: &mut String) {
+    let Ok(md) = std::fs::symlink_metadata(p) else {
+        acc.push_str("missing");
+        return;
+    };
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    acc.push_str(&format!("{}#{mtime}", md.len()));
+    if md.is_dir() {
+        let mut entries: Vec<_> = std::fs::read_dir(p)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for e in entries {
+            acc.push('|');
+            acc.push_str(&e.file_name().unwrap_or_default().to_string_lossy());
+            hash_tree(&e, acc);
+        }
+    }
 }
 
 fn parse_cmd(rest: &str) -> Result<Vec<String>> {
@@ -111,10 +198,9 @@ fn parse_cmd(rest: &str) -> Result<Vec<String>> {
     }
 }
 
-/// Assemble the bundle dir from the spec: COPY files, run RUN steps, then emit
-/// policy.toml + config.json + dsbx-image.json. `ctx` is the Dsbxfile's directory.
-/// When `dsbx` is `Some`, each RUN step is itself jailed with dsbx (writes confined
-/// to the bundle + caches + temp); when `None`, RUN runs directly on the host.
+/// Assemble the bundle dir from the spec: COPY files, run RUN steps, apply
+/// `.dsbxignore`, then emit policy.toml + config.json. `ctx` is the Dsbxfile's
+/// directory. When `dsbx` is `Some`, each RUN step is itself jailed with dsbx.
 pub fn assemble(spec: &Spec, ctx: &Path, bundle: &Path, dsbx: Option<&Path>) -> Result<()> {
     std::fs::create_dir_all(bundle)?;
     for (src, dest) in &spec.copies {
@@ -127,11 +213,16 @@ pub fn assemble(spec: &Spec, ctx: &Path, bundle: &Path, dsbx: Option<&Path>) -> 
             None => run_direct(bundle, cmd)?,
         }
     }
-    // IGNORE: prune paths from the bundle so they aren't packaged into the image.
-    for pat in &spec.ignores {
-        apply_ignore(bundle, pat);
+    // .dsbxignore (like .dockerignore): prune excluded paths from the image.
+    for pat in read_dsbxignore(ctx) {
+        apply_ignore(bundle, &pat);
     }
     std::fs::write(bundle.join("policy.toml"), render_policy(spec))?;
+    let mut annotations = serde_json::Map::new();
+    annotations.insert("org.dsbx.policy".into(), "policy.toml".into());
+    for (k, v) in &spec.labels {
+        annotations.insert(k.clone(), serde_json::Value::from(v.clone()));
+    }
     let config = serde_json::json!({
         "ociVersion": "1.0.0",
         "process": {
@@ -139,21 +230,26 @@ pub fn assemble(spec: &Spec, ctx: &Path, bundle: &Path, dsbx: Option<&Path>) -> 
             "args": spec.cmd,
             "env": spec.env,
         },
-        "annotations": { "org.dsbx.policy": "policy.toml" },
+        "annotations": annotations,
     });
     std::fs::write(
         bundle.join("config.json"),
         serde_json::to_vec_pretty(&config)?,
     )?;
-    let mut meta = serde_json::json!({ "schema": "dsbx-image/v1" });
-    if let Some(m) = &spec.prefetch {
-        meta["model"] = serde_json::json!(m);
-    }
-    std::fs::write(
-        bundle.join("dsbx-image.json"),
-        serde_json::to_vec_pretty(&meta)?,
-    )?;
     Ok(())
+}
+
+/// Read exclusion patterns from `<ctx>/.dsbxignore` (`#` comments + blank lines ignored).
+fn read_dsbxignore(ctx: &Path) -> Vec<String> {
+    std::fs::read_to_string(ctx.join(".dsbxignore"))
+        .map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Run a build step directly on the host (cwd = bundle, $BUNDLE set).
@@ -222,38 +318,20 @@ fn render_policy(s: &Spec) -> String {
         p += &format!("env = [{}]\n", e.join(", "));
     }
     p += "\n[isolation]\n";
+    // Secure defaults applied by keg (not Dsbxfile instructions).
+    p += "private_tmp = true\n";
+    p += "hide_processes = true\n";
+    // Capabilities the workload declared (secure default is off/denied).
     if s.gpu {
         p += "allow_gpu = true\n";
     }
     p += &format!("allow_network = {}\n", s.network);
+    if !s.ports.is_empty() {
+        let ps: Vec<String> = s.ports.iter().map(|n| n.to_string()).collect();
+        p += &format!("network_ports = [{}]\n", ps.join(", "));
+    }
     if s.exec {
         p += "allow_exec = true\n";
-    }
-    if s.hideprocs {
-        p += "hide_processes = true\n";
-    }
-    if s.privatetmp {
-        p += "private_tmp = true\n";
-    }
-    if s.strict {
-        p += "strict = true\n";
-    }
-    if !s.writes.is_empty() {
-        let w: Vec<String> = s.writes.iter().map(|x| q(x)).collect();
-        p += &format!("allow_write = [{}]\n", w.join(", "));
-    }
-    if !s.denyreads.is_empty() {
-        let d: Vec<String> = s.denyreads.iter().map(|x| q(x)).collect();
-        p += &format!("deny_read = [{}]\n", d.join(", "));
-    }
-    if s.mem.is_some() || s.cpu.is_some() {
-        p += "\n[limits]\n";
-        if let Some(m) = s.mem {
-            p += &format!("memory_bytes = {m}\n");
-        }
-        if let Some(c) = s.cpu {
-            p += &format!("cpu_percent = {c}\n");
-        }
     }
     p
 }
@@ -331,27 +409,116 @@ fn copy_path(from: &Path, to: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn p(t: &str) -> Result<Spec> {
+        parse(t, &BTreeMap::new())
+    }
+
     #[test]
-    fn parses_and_renders_policy() {
-        let spec = parse(
-            "TAG demo:1\nCMD [\"/bin/echo\",\"hi there\"]\nGPU\nPRIVATETMP\nWRITE /tmp/x\nLIMIT memory 1024\nPREFETCH org/model\n",
-        )
-        .unwrap();
+    fn renders_capabilities_and_secure_defaults() {
+        let spec =
+            p("TAG demo:1\nCMD [\"/bin/echo\",\"hi there\"]\nGPU\nPORT 443\nEXEC\n").unwrap();
         assert_eq!(spec.tag, "demo:1");
         assert_eq!(spec.cmd, vec!["/bin/echo", "hi there"]);
         let pol = render_policy(&spec);
         assert!(pol.contains("command = \"/bin/echo\""));
         assert!(pol.contains("args = [\"hi there\"]"));
+        // capabilities
         assert!(pol.contains("allow_gpu = true"));
+        assert!(pol.contains("network_ports = [443]"));
+        assert!(pol.contains("allow_exec = true"));
+        // secure defaults always applied (not instructions)
         assert!(pol.contains("private_tmp = true"));
-        assert!(pol.contains("allow_write = [\"/tmp/x\"]"));
-        assert!(pol.contains("memory_bytes = 1024"));
-        assert_eq!(spec.prefetch.as_deref(), Some("org/model"));
+        assert!(pol.contains("hide_processes = true"));
     }
 
     #[test]
     fn rejects_missing_cmd() {
-        assert!(parse("TAG x:1\nGPU\n").is_err());
+        assert!(p("TAG x:1\nGPU\n").is_err());
+    }
+
+    #[test]
+    fn arg_substitution_and_labels() {
+        let mut args = BTreeMap::new();
+        args.insert("VER".to_string(), "9".to_string());
+        let spec = parse(
+            "ARG VER=1\nLABEL maintainer=me\nTAG app:${VER}\nCMD [\"/bin/echo\",\"${VER}\"]\n",
+            &args,
+        )
+        .unwrap();
+        assert_eq!(spec.tag, "app:9", "--build-arg overrides ARG default");
+        assert_eq!(spec.cmd, vec!["/bin/echo", "9"]);
+        assert_eq!(
+            spec.labels.get("maintainer").map(String::as_str),
+            Some("me")
+        );
+        // ARG default used when no override
+        let d = parse(
+            "ARG VER=1\nTAG app:${VER}\nCMD [\"/bin/echo\",\"x\"]\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(d.tag, "app:1");
+        // ${BUNDLE} is a runtime placeholder, not substituted at build time
+        let b = p("CMD [\"${BUNDLE}/x\"]\n").unwrap();
+        assert_eq!(b.cmd, vec!["${BUNDLE}/x"]);
+    }
+
+    #[test]
+    fn rejects_runtime_only_instructions() {
+        for bad in [
+            "LIMIT memory 1",
+            "WRITE /tmp",
+            "READ /x",
+            "ISOLATED",
+            "STRICT",
+            "HIDEPROCS",
+            "PRIVATETMP",
+            "PREFETCH org/m",
+            "IGNORE *.pyc",
+        ] {
+            let src = format!("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n{bad}\n");
+            assert!(p(&src).is_err(), "`{bad}` should be rejected");
+        }
+    }
+
+    #[test]
+    fn assemble_writes_bundle_and_dsbxignore() {
+        let tmp = std::env::temp_dir().join(format!("keg-asm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ctx = tmp.join("ctx");
+        std::fs::create_dir_all(ctx.join("app")).unwrap();
+        std::fs::write(ctx.join("app/run.sh"), "echo hi\n").unwrap();
+        std::fs::write(ctx.join("app/junk.pyc"), "x").unwrap();
+        std::fs::write(ctx.join(".dsbxignore"), "# drop bytecode\n*.pyc\n").unwrap();
+        let spec = p("TAG a:1\nCOPY ./app app\nCMD [\"/bin/echo\",\"x\"]\n").unwrap();
+        let bundle = tmp.join("bundle");
+        assemble(&spec, &ctx, &bundle, None).unwrap();
+        assert!(bundle.join("app/run.sh").exists());
+        assert!(
+            !bundle.join("app/junk.pyc").exists(),
+            ".dsbxignore should drop *.pyc"
+        );
+        let pol = std::fs::read_to_string(bundle.join("policy.toml")).unwrap();
+        assert!(pol.contains("private_tmp = true") && pol.contains("hide_processes = true"));
+        assert!(std::fs::read_to_string(bundle.join("config.json"))
+            .unwrap()
+            .contains("ociVersion"));
+        assert!(
+            !bundle.join("dsbx-image.json").exists(),
+            "no prefetch metadata anymore"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_key_is_stable_and_input_sensitive() {
+        let ctx = std::env::temp_dir();
+        let a = p("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n").unwrap();
+        let k1 = a.build_key("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n", &ctx);
+        let k2 = a.build_key("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n", &ctx);
+        assert_eq!(k1, k2, "same inputs -> same key");
+        let k3 = a.build_key("TAG x:1\nCMD [\"/bin/echo\",\"b\"]\n", &ctx);
+        assert_ne!(k1, k3, "changed text -> different key");
     }
 
     #[test]
