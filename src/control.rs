@@ -1,0 +1,197 @@
+//! Control socket for joined `exec`.
+//!
+//! `dsbx exec` can't put a process into the sandbox's process group from the CLI
+//! (cross-session setpgid is disallowed). So the detached supervisor listens on
+//! `$state_dir/control.sock`; the CLI connects, passes argv + its stdio fds
+//! (SCM_RIGHTS), and the supervisor forks an exec process that JOINS the sandbox
+//! group (it's in the same session) — lifecycle-coupled like `runc exec`.
+//!
+//! Fork-safety: the supervisor is multithreaded, so its fork-child does only
+//! async-safe work (setpgid + dup2) then execs `dsbx __exec-helper`, which —
+//! single-threaded — applies the sandbox/uid/rlimits (see spawn::exec_in_place).
+
+use anyhow::{bail, Context, Result};
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+/// Supervisor side: serve exec requests until the socket is removed. Runs in a
+/// dedicated thread; `leader_pgid` is the sandbox group, `policy_json` the saved
+/// policy, `dsbx_exe` this binary (for the helper re-exec).
+pub fn serve(sock_path: PathBuf, leader_pgid: i32, policy_json: PathBuf, dsbx_exe: PathBuf) {
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = match UnixListener::bind(&sock_path) {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    for conn in listener.incoming() {
+        let mut stream = match conn {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if let Ok((argv, fds)) = recv_request(&mut stream) {
+            let code = spawn_joined(leader_pgid, &policy_json, &dsbx_exe, &argv, fds);
+            for fd in fds {
+                unsafe { libc::close(fd) };
+            }
+            let _ = stream.write_all(&code.to_le_bytes());
+        }
+    }
+}
+
+/// Fork an exec process that joins `leader_pgid`, wires the passed stdio, and
+/// execs `dsbx __exec-helper <policy_json> <argv...>`. Returns the exit code.
+fn spawn_joined(
+    leader_pgid: i32,
+    policy_json: &Path,
+    dsbx_exe: &Path,
+    argv: &[String],
+    fds: [RawFd; 3],
+) -> i32 {
+    use std::ffi::CString;
+    // Pre-build the helper argv before fork (allocation isn't async-safe).
+    let mut owned: Vec<CString> = Vec::new();
+    owned.push(CString::new(dsbx_exe.to_string_lossy().as_bytes()).unwrap());
+    owned.push(CString::new("__exec-helper").unwrap());
+    owned.push(CString::new(policy_json.to_string_lossy().as_bytes()).unwrap());
+    for a in argv {
+        match CString::new(a.as_bytes()) {
+            Ok(c) => owned.push(c),
+            Err(_) => return 126,
+        }
+    }
+    let mut cargv: Vec<*const libc::c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+    cargv.push(std::ptr::null());
+    let exe = CString::new(dsbx_exe.to_string_lossy().as_bytes()).unwrap();
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return -1;
+    }
+    if pid == 0 {
+        // Async-safe only until exec.
+        unsafe {
+            libc::setpgid(0, leader_pgid);
+            libc::dup2(fds[0], 0);
+            libc::dup2(fds[1], 1);
+            libc::dup2(fds[2], 2);
+            libc::execv(exe.as_ptr(), cargv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    let mut status = 0;
+    loop {
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == pid {
+            break;
+        }
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return -1;
+        }
+    }
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        -1
+    }
+}
+
+/// CLI side: send argv + our stdio fds to the supervisor and return the exit code.
+pub fn exec_via_socket(sock_path: &Path, argv: &[String]) -> Result<i32> {
+    let mut stream =
+        UnixStream::connect(sock_path).context("connecting to sandbox control socket")?;
+    let payload = serde_json::to_vec(argv)?;
+    send_with_fds(stream.as_raw_fd(), &payload, &[0, 1, 2])?;
+    let mut buf = [0u8; 4];
+    stream
+        .read_exact(&mut buf)
+        .context("reading exec exit code")?;
+    Ok(i32::from_le_bytes(buf))
+}
+
+fn recv_request(stream: &mut UnixStream) -> Result<(Vec<String>, [RawFd; 3])> {
+    let (data, fds) = recv_with_fds(stream.as_raw_fd(), 3)?;
+    if fds.len() < 3 {
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        bail!("exec request did not include 3 stdio fds");
+    }
+    let argv: Vec<String> = serde_json::from_slice(&data).context("parsing exec argv")?;
+    Ok((argv, [fds[0], fds[1], fds[2]]))
+}
+
+// --- SCM_RIGHTS fd passing over a connected Unix socket ---
+
+fn send_with_fds(sock: RawFd, data: &[u8], fds: &[RawFd]) -> Result<()> {
+    let fds_bytes = std::mem::size_of_val(fds);
+    let mut cmsg_buf = vec![0u8; unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize];
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut _,
+        iov_len: data.len(),
+    };
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut _;
+        msg.msg_controllen = cmsg_buf.len() as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
+        std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(cmsg), fds_bytes);
+        if libc::sendmsg(sock, &msg, 0) < 0 {
+            bail!("sendmsg: {}", std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn recv_with_fds(sock: RawFd, max_fds: usize) -> Result<(Vec<u8>, Vec<RawFd>)> {
+    let mut buf = vec![0u8; 65536];
+    let cmsg_cap = unsafe { libc::CMSG_SPACE((max_fds * std::mem::size_of::<RawFd>()) as u32) };
+    let mut cmsg_buf = vec![0u8; cmsg_cap as usize];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut _,
+        iov_len: buf.len(),
+    };
+    let mut fds = Vec::new();
+    let n = unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut _;
+        msg.msg_controllen = cmsg_buf.len() as _;
+        let n = libc::recvmsg(sock, &mut msg, 0);
+        if n < 0 {
+            bail!("recvmsg: {}", std::io::Error::last_os_error());
+        }
+        // Walk the control messages for SCM_RIGHTS fds.
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let hdr = libc::CMSG_LEN(0) as usize;
+                let payload = (*cmsg).cmsg_len as usize - hdr;
+                let count = payload / std::mem::size_of::<RawFd>();
+                let data = libc::CMSG_DATA(cmsg);
+                for i in 0..count {
+                    let mut fd: RawFd = 0;
+                    std::ptr::copy_nonoverlapping(
+                        data.add(i * std::mem::size_of::<RawFd>()),
+                        &mut fd as *mut RawFd as *mut u8,
+                        std::mem::size_of::<RawFd>(),
+                    );
+                    fds.push(fd);
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+        n
+    };
+    buf.truncate(n as usize);
+    Ok((buf, fds))
+}

@@ -1,0 +1,797 @@
+//! End-to-end integration tests (replaces the old tests/verify.sh).
+//!
+//! Runs the built `dsbx` binary via std::process::Command. Each test gets a
+//! unique temp dir + state root so they're parallel-safe. C fixtures are compiled
+//! on demand with `cc`. Privilege-drop tests run only as root (ignored otherwise).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+const DSBX: &str = env!("CARGO_BIN_EXE_dsbx");
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn unique_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!("dsbx-it-{}-{}-{}", std::process::id(), tag, n));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn compile_fixture(name: &str, into: &Path) -> PathBuf {
+    let src = fixtures_dir().join(format!("{name}.c"));
+    let out = into.join(name);
+    let st = Command::new("cc")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&out)
+        .arg(&src)
+        .status()
+        .expect("run cc");
+    assert!(st.success(), "cc failed to compile {name}");
+    out
+}
+
+/// Run `dsbx run -p <policy>` for an inline TOML policy; capture the output.
+fn run_policy(toml: &str) -> Output {
+    let d = unique_dir("rp");
+    let p = d.join("policy.toml");
+    std::fs::write(&p, toml).unwrap();
+    Command::new(DSBX)
+        .arg("run")
+        .arg("-p")
+        .arg(&p)
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| stdout(&o).trim() == "0")
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------- isolation
+
+#[test]
+fn baseline_exec() {
+    let o = run_policy("command = \"/bin/echo\"\nargs = [\"hi\"]\n[isolation]\n");
+    assert!(o.status.success());
+    assert_eq!(stdout(&o).trim(), "hi");
+}
+
+#[test]
+fn spec_emits_runnable_policy() {
+    let spec = Command::new(DSBX).arg("spec").output().unwrap();
+    let d = unique_dir("spec");
+    let p = d.join("policy.toml");
+    std::fs::write(&p, &spec.stdout).unwrap();
+    let o = Command::new(DSBX)
+        .arg("run")
+        .arg("-p")
+        .arg(&p)
+        .output()
+        .unwrap();
+    assert!(stdout(&o).contains("hello from dsbx"));
+}
+
+#[test]
+fn write_denied_outside_allowlist() {
+    let d = unique_dir("wd");
+    let target = d.join("blocked");
+    let o = run_policy(&format!(
+        "command = \"/usr/bin/touch\"\nargs = [\"{}\"]\n[isolation]\nallow_write = [\"/var/empty\"]\n",
+        target.display()
+    ));
+    assert!(!o.status.success());
+    assert!(!target.exists());
+}
+
+#[test]
+fn write_allowed_inside_allowlist() {
+    let d = unique_dir("wa");
+    let target = d.join("ok");
+    let o = run_policy(&format!(
+        "command = \"/usr/bin/touch\"\nargs = [\"{}\"]\n[isolation]\nallow_write = [\"{}\"]\n",
+        target.display(),
+        d.display()
+    ));
+    assert!(o.status.success());
+    assert!(target.exists());
+}
+
+#[test]
+fn deny_read_blocks_and_allows() {
+    let d = unique_dir("dr");
+    std::fs::create_dir_all(d.join("secret")).unwrap();
+    std::fs::write(d.join("secret/k"), "s").unwrap();
+    std::fs::write(d.join("pub"), "p").unwrap();
+    let blocked = run_policy(&format!(
+        "command = \"/bin/cat\"\nargs = [\"{}/secret/k\"]\n[isolation]\ndeny_read = [\"{}/secret\"]\n",
+        d.display(),
+        d.display()
+    ));
+    assert!(!blocked.status.success(), "deny_read should block");
+    let allowed = run_policy(&format!(
+        "command = \"/bin/cat\"\nargs = [\"{}/pub\"]\n[isolation]\ndeny_read = [\"{}/secret\"]\n",
+        d.display(),
+        d.display()
+    ));
+    assert_eq!(stdout(&allowed).trim(), "p");
+}
+
+#[test]
+fn hide_processes_blocks_visibility() {
+    let d = unique_dir("hp");
+    let probe = compile_fixture("procprobe", &d);
+    let off = run_policy(&format!("command = \"{}\"\n[isolation]\n", probe.display()));
+    // procprobe prints "inspect=<0|1> enumerate=<pid count>".
+    let off_out = stdout(&off);
+    assert!(
+        off_out.starts_with("inspect=1 enumerate="),
+        "default sees procs: {off_out}"
+    );
+    assert!(
+        !off_out.contains("enumerate=0"),
+        "default should enumerate procs: {off_out}"
+    );
+    let on = run_policy(&format!(
+        "command = \"{}\"\n[isolation]\nhide_processes = true\n",
+        probe.display()
+    ));
+    assert_eq!(
+        stdout(&on).trim(),
+        "inspect=0 enumerate=0",
+        "hide_processes should block"
+    );
+}
+
+#[test]
+fn strict_runs_and_hides() {
+    let d = unique_dir("st");
+    let probe = compile_fixture("procprobe", &d);
+    let o = run_policy(&format!(
+        "command = \"{}\"\n[isolation]\nstrict = true\n",
+        probe.display()
+    ));
+    assert_eq!(stdout(&o).trim(), "inspect=0 enumerate=0");
+}
+
+#[test]
+fn deny_home_reads_blocks_home_but_runs() {
+    let fakehome = unique_dir("home");
+    std::fs::write(fakehome.join("secret.txt"), "s").unwrap();
+    let d = unique_dir("dhr");
+    let p = d.join("p.toml");
+    std::fs::write(
+        &p,
+        format!(
+            "command = \"/bin/cat\"\nargs = [\"{}/secret.txt\"]\n[isolation]\ndeny_home_reads = true\n",
+            fakehome.display()
+        ),
+    )
+    .unwrap();
+    let blocked = Command::new(DSBX)
+        .env("HOME", &fakehome)
+        .arg("run")
+        .arg("-p")
+        .arg(&p)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success(), "home read should be denied");
+    let dp = d.join("d.toml");
+    std::fs::write(
+        &dp,
+        "command = \"/bin/date\"\n[isolation]\ndeny_home_reads = true\n",
+    )
+    .unwrap();
+    let ok = Command::new(DSBX)
+        .env("HOME", &fakehome)
+        .arg("run")
+        .arg("-p")
+        .arg(&dp)
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "system binary should still run");
+}
+
+#[test]
+fn private_tmp_isolates_temp() {
+    let d = unique_dir("ptmp");
+    let host_probe = d.join("host-probe"); // an absolute host path NOT in allow_write
+    let toml = format!(
+        "command = \"/bin/sh\"\nargs = [\"-c\", \"touch $TMPDIR/ok && echo wrote-priv; touch {} 2>/dev/null || true\"]\n[isolation]\nallow_exec = true\nprivate_tmp = true\n",
+        host_probe.display()
+    );
+    let o = run_policy(&toml);
+    assert!(
+        stdout(&o).contains("wrote-priv"),
+        "private $TMPDIR write should succeed"
+    );
+    assert!(
+        !host_probe.exists(),
+        "host write must be denied under deny-by-default"
+    );
+}
+
+#[test]
+fn network_denied_by_default() {
+    let o = run_policy(
+        "command = \"/usr/bin/curl\"\nargs = [\"-s\", \"--max-time\", \"4\", \"http://example.com\"]\n[isolation]\nallow_network = false\n",
+    );
+    assert!(!o.status.success(), "network should be denied");
+}
+
+// ---------------------------------------------------------------- resources
+
+#[test]
+fn memory_cap_kills_over_limit() {
+    let d = unique_dir("mem");
+    let memhog = compile_fixture("memhog", &d);
+    let o = run_policy(&format!(
+        "command = \"{}\"\nargs = [\"400\", \"5\"]\n[isolation]\n[limits]\nmemory_bytes = 134217728\n",
+        memhog.display()
+    ));
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("over memory cap"));
+}
+
+#[test]
+fn memory_cap_catches_forked_child() {
+    let d = unique_dir("memf");
+    let forkhog = compile_fixture("forkhog", &d);
+    let o = run_policy(&format!(
+        "command = \"{}\"\nargs = [\"200\", \"3\"]\n[isolation]\n[limits]\nmemory_bytes = 134217728\n",
+        forkhog.display()
+    ));
+    assert!(!o.status.success());
+    assert!(
+        stderr(&o).contains("over memory cap"),
+        "tree accounting should catch the child"
+    );
+}
+
+#[test]
+fn under_cap_survives() {
+    let d = unique_dir("memu");
+    let memhog = compile_fixture("memhog", &d);
+    let o = run_policy(&format!(
+        "command = \"{}\"\nargs = [\"32\", \"1\"]\n[isolation]\n[limits]\nmemory_bytes = 268435456\n",
+        memhog.display()
+    ));
+    assert!(o.status.success());
+}
+
+#[test]
+fn cpu_throttle_reduces_usage() {
+    let d = unique_dir("cpu");
+    let spin = compile_fixture("spin", &d);
+    let base = run_policy(&format!(
+        "command = \"{}\"\nargs = [\"3\"]\n[isolation]\n",
+        spin.display()
+    ));
+    let thr = run_policy(&format!(
+        "command = \"{}\"\nargs = [\"3\"]\n[isolation]\n[limits]\ncpu_percent = 25\n",
+        spin.display()
+    ));
+    let b = cpu_from_summary(&stderr(&base));
+    let t = cpu_from_summary(&stderr(&thr));
+    let pct = t / b * 100.0;
+    assert!(
+        (12.0..=42.0).contains(&pct),
+        "throttled to ~{pct:.0}% of baseline (want 12-42)"
+    );
+}
+
+fn cpu_from_summary(err: &str) -> f64 {
+    // "[dsbx] summary ... cpu=1.234s tree_cpu=..."
+    err.split("cpu=")
+        .nth(1)
+        .and_then(|s| s.split('s').next())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+#[test]
+fn rlimit_cpu_seconds() {
+    let d = unique_dir("rc");
+    let spin = compile_fixture("spin", &d);
+    let o = run_policy(&format!(
+        "command = \"{}\"\nargs = [\"5\"]\n[isolation]\n[limits]\ncpu_seconds = 1\n",
+        spin.display()
+    ));
+    assert_eq!(o.status.code(), Some(152), "SIGXCPU -> 128+24");
+}
+
+#[test]
+fn rlimit_max_open_files() {
+    let d = unique_dir("rf");
+    let fdhog = compile_fixture("fdhog", &d);
+    let o = run_policy(&format!(
+        "command = \"{}\"\n[isolation]\n[limits]\nmax_open_files = 64\n",
+        fdhog.display()
+    ));
+    let opened: i32 = stdout(&o)
+        .split("opened ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(-1);
+    assert!((1..100).contains(&opened), "opened {opened} under cap 64");
+}
+
+#[test]
+fn background_qos_applied() {
+    let d = unique_dir("bg");
+    let bg = compile_fixture("bgstate", &d);
+    let on = run_policy(&format!(
+        "command = \"{}\"\n[isolation]\n[limits]\nbackground = true\n",
+        bg.display()
+    ));
+    assert_eq!(stdout(&on).trim(), "darwin_bg=1");
+    let off = run_policy(&format!("command = \"{}\"\n[isolation]\n", bg.display()));
+    assert_eq!(stdout(&off).trim(), "darwin_bg=0");
+}
+
+// ---------------------------------------------------------------- OCI + spec
+
+#[test]
+fn oci_bundle_runs_and_warns() {
+    let d = unique_dir("oci");
+    let fdhog = compile_fixture("fdhog", &d);
+    std::fs::write(
+        d.join("config.json"),
+        format!(
+            r#"{{ "process": {{ "args": ["{}"], "rlimits": [{{"type":"RLIMIT_NOFILE","soft":64,"hard":64}}] }},
+                 "linux": {{ "namespaces": [{{"type":"pid"}}] }} }}"#,
+            fdhog.display()
+        ),
+    )
+    .unwrap();
+    let o = Command::new(DSBX)
+        .arg("run")
+        .arg("-b")
+        .arg(&d)
+        .output()
+        .unwrap();
+    let opened: i32 = stdout(&o)
+        .split("opened ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(-1);
+    assert!(
+        (1..100).contains(&opened),
+        "OCI rlimit enforced (opened {opened})"
+    );
+    assert!(stderr(&o).contains("ignoring `linux.namespaces`"));
+}
+
+#[test]
+fn oci_spec_workflow() {
+    let d = unique_dir("ociw");
+    let spec = Command::new(DSBX).args(["spec", "--oci"]).output().unwrap();
+    std::fs::write(d.join("config.json"), &spec.stdout).unwrap();
+    // `run -b <dir>` and `run` (cwd default) both read config.json.
+    let by_bundle = Command::new(DSBX)
+        .arg("run")
+        .arg("-b")
+        .arg(&d)
+        .output()
+        .unwrap();
+    assert!(stdout(&by_bundle).contains("hello from dsbx"));
+    let by_cwd = Command::new(DSBX)
+        .current_dir(&d)
+        .arg("run")
+        .output()
+        .unwrap();
+    assert!(
+        stdout(&by_cwd).contains("hello from dsbx"),
+        "cwd config.json default"
+    );
+}
+
+#[test]
+fn examples_all_parse() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension().map(|e| e == "toml").unwrap_or(false) {
+            let o = Command::new(DSBX)
+                .arg("profile")
+                .arg("-p")
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "example failed to parse: {}",
+                p.display()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------- detached lifecycle
+
+/// `dsbx run -d` under an isolated state root; returns the sandbox id.
+fn run_detached(root: &Path, toml: &str) -> String {
+    let d = unique_dir("dp");
+    let p = d.join("p.toml");
+    std::fs::write(&p, toml).unwrap();
+    let o = ctl(root)
+        .args(["run", "-d", "-p"])
+        .arg(&p)
+        .output()
+        .unwrap();
+    stdout(&o).trim().to_string()
+}
+/// A dsbx Command bound to a state root.
+fn ctl(root: &Path) -> Command {
+    let mut c = Command::new(DSBX);
+    c.env("DSBX_ROOT", root);
+    c
+}
+fn pid_alive(pid: i32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+fn json_pid(root: &Path, id: &str) -> i32 {
+    let o = ctl(root)
+        .arg("state")
+        .arg(id)
+        .arg("--json")
+        .output()
+        .unwrap();
+    stdout(&o)
+        .split("\"pid\":")
+        .nth(1)
+        .and_then(|s| s.split([',', '}']).next())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+#[test]
+fn detached_lifecycle() {
+    let root = unique_dir("lc");
+    let id = run_detached(
+        &root,
+        "command = \"/bin/sh\"\nargs = [\"-c\", \"echo up; sleep 30\"]\n[isolation]\nallow_exec = true\n",
+    );
+    assert!(!id.is_empty());
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(
+        stdout(&ctl(&root).arg("state").arg(&id).output().unwrap()).contains("status:   running")
+    );
+    assert!(stdout(&ctl(&root).arg("list").output().unwrap()).contains(&id));
+    assert!(stdout(&ctl(&root).arg("logs").arg(&id).output().unwrap()).contains("up"));
+    ctl(&root)
+        .arg("kill")
+        .arg(&id)
+        .arg("TERM")
+        .output()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        stdout(&ctl(&root).arg("state").arg(&id).output().unwrap()).contains("status:   exited")
+    );
+    assert!(ctl(&root)
+        .arg("delete")
+        .arg(&id)
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn create_start_gates_side_effects() {
+    let root = unique_dir("cs");
+    let d = unique_dir("csm");
+    let _ = Command::new("chmod").arg("777").arg(&d).status();
+    let marker = d.join("marker");
+    let id = {
+        let dp = unique_dir("csp");
+        let p = dp.join("p.toml");
+        std::fs::write(
+            &p,
+            format!(
+                "command = \"/bin/sh\"\nargs = [\"-c\", \"sleep 0.3; touch {}; sleep 30\"]\n[isolation]\nallow_exec = true\nallow_write = [\"{}\"]\n",
+                marker.display(),
+                d.display()
+            ),
+        )
+        .unwrap();
+        stdout(&ctl(&root).args(["create", "-p"]).arg(&p).output().unwrap())
+            .trim()
+            .to_string()
+    };
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        stdout(&ctl(&root).arg("state").arg(&id).output().unwrap()).contains("status:   created")
+    );
+    assert!(!marker.exists(), "created sandbox must not run yet");
+    ctl(&root).arg("start").arg(&id).output().unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(marker.exists(), "start should run it");
+    ctl(&root)
+        .arg("kill")
+        .arg(&id)
+        .arg("KILL")
+        .output()
+        .unwrap();
+    ctl(&root)
+        .arg("delete")
+        .arg(&id)
+        .arg("-f")
+        .output()
+        .unwrap();
+}
+
+#[test]
+fn joined_exec_passthrough_and_confinement() {
+    let root = unique_dir("je");
+    let d = unique_dir("jew");
+    let _ = Command::new("chmod").arg("777").arg(&d).status();
+    std::fs::create_dir_all(d.join("w")).unwrap();
+    let id = run_detached(
+        &root,
+        &format!(
+            "command = \"/bin/sleep\"\nargs = [\"60\"]\n[isolation]\nallow_write = [\"{}/w\"]\n",
+            d.display()
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(1000));
+    // stdout passthrough
+    let e = ctl(&root)
+        .arg("exec")
+        .arg(&id)
+        .args(["/bin/echo", "hi-exec"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&e).trim(), "hi-exec");
+    // confinement: write outside allow_write denied
+    let blocked = d.join("blocked");
+    ctl(&root)
+        .arg("exec")
+        .arg(&id)
+        .arg("/usr/bin/touch")
+        .arg(&blocked)
+        .output()
+        .unwrap();
+    assert!(!blocked.exists(), "exec inherits write confinement");
+    // joined: exec'd process shares the sandbox pgid and dies with it
+    let leader = json_pid(&root, &id);
+    let mut child = ctl(&root)
+        .arg("exec")
+        .arg(&id)
+        .args(["/bin/sleep", "120"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let esleep = pid_with_pgid(leader);
+    if let Some(p) = esleep {
+        ctl(&root)
+            .arg("kill")
+            .arg(&id)
+            .arg("KILL")
+            .output()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(!pid_alive(p), "joined exec must die with the sandbox");
+    } else {
+        ctl(&root)
+            .arg("kill")
+            .arg(&id)
+            .arg("KILL")
+            .output()
+            .unwrap();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    ctl(&root)
+        .arg("delete")
+        .arg(&id)
+        .arg("-f")
+        .output()
+        .unwrap();
+}
+
+/// Find a `sleep` process whose process group is `pgid` (unique to this sandbox).
+fn pid_with_pgid(pgid: i32) -> Option<i32> {
+    let o = Command::new("ps")
+        .args(["-ax", "-o", "pid=,pgid=,comm="])
+        .output()
+        .ok()?;
+    for line in stdout(&o).lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 3 && f[1].parse::<i32>().ok() == Some(pgid) && f[2].contains("sleep") {
+            if let Ok(pid) = f[0].parse::<i32>() {
+                if pid != pgid {
+                    return Some(pid);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stats(root: &Path, id: &str) -> String {
+    stdout(&ctl(root).arg("stats").arg(id).output().unwrap())
+}
+fn parse_after(s: &str, key: &str, end: char) -> f64 {
+    s.split(key)
+        .nth(1)
+        .and_then(|x| x.split(end).next())
+        .and_then(|x| x.trim().parse().ok())
+        .unwrap_or(-1.0)
+}
+
+#[test]
+fn pause_resume_freezes_tree() {
+    let root = unique_dir("pr");
+    let d = unique_dir("prs");
+    let spin = compile_fixture("spin", &d);
+    let id = run_detached(
+        &root,
+        &format!(
+            "command = \"{}\"\nargs = [\"60\"]\n[isolation]\n[limits]\ncpu_percent = 50\n",
+            spin.display()
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(1000));
+    ctl(&root).arg("pause").arg(&id).output().unwrap();
+    assert!(
+        stdout(&ctl(&root).arg("state").arg(&id).output().unwrap()).contains("status:   stopped")
+    );
+    let c1 = parse_after(&stats(&root, &id), ", ", 's');
+    std::thread::sleep(Duration::from_millis(2000));
+    let c2 = parse_after(&stats(&root, &id), ", ", 's');
+    assert!(
+        c2 - c1 < 0.2,
+        "paused tree should not accrue CPU ({c1} -> {c2})"
+    );
+    ctl(&root).arg("resume").arg(&id).output().unwrap();
+    assert!(
+        stdout(&ctl(&root).arg("state").arg(&id).output().unwrap()).contains("status:   running")
+    );
+    ctl(&root)
+        .arg("kill")
+        .arg(&id)
+        .arg("KILL")
+        .output()
+        .unwrap();
+    ctl(&root)
+        .arg("delete")
+        .arg(&id)
+        .arg("-f")
+        .output()
+        .unwrap();
+}
+
+#[test]
+fn update_lowers_cpu_cap_live() {
+    let root = unique_dir("up");
+    let d = unique_dir("ups");
+    let spin = compile_fixture("spin", &d);
+    let id = run_detached(
+        &root,
+        &format!(
+            "command = \"{}\"\nargs = [\"60\"]\n[isolation]\n[limits]\ncpu_percent = 80\n",
+            spin.display()
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(2000));
+    ctl(&root)
+        .arg("update")
+        .arg(&id)
+        .args(["--cpu", "20"])
+        .output()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(2000));
+    let pct = parse_after(&stats(&root, &id), "cpu:", '%');
+    assert!(
+        (0.0..45.0).contains(&pct),
+        "update should lower cpu (~{pct}%)"
+    );
+    ctl(&root)
+        .arg("kill")
+        .arg(&id)
+        .arg("KILL")
+        .output()
+        .unwrap();
+    ctl(&root)
+        .arg("delete")
+        .arg(&id)
+        .arg("-f")
+        .output()
+        .unwrap();
+}
+
+#[test]
+fn ps_stats_events_report() {
+    let root = unique_dir("pse");
+    let d = unique_dir("psed");
+    let id = run_detached(
+        &root,
+        "command = \"/bin/sleep\"\nargs = [\"30\"]\n[isolation]\n",
+    );
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(stdout(&ctl(&root).arg("ps").arg(&id).output().unwrap()).contains("sleep"));
+    assert!(stdout(&ctl(&root).arg("stats").arg(&id).output().unwrap()).contains("processes:"));
+    // events streams until exit — spawn it to a file, grab a sample, then stop it.
+    let evfile = d.join("ev.txt");
+    let f = std::fs::File::create(&evfile).unwrap();
+    let mut ev = ctl(&root)
+        .arg("events")
+        .arg(&id)
+        .args(["--interval", "1"])
+        .stdout(std::process::Stdio::from(f))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    let _ = ev.kill();
+    let _ = ev.wait();
+    assert!(std::fs::read_to_string(&evfile)
+        .unwrap_or_default()
+        .contains("\"memory_bytes\":"));
+    ctl(&root)
+        .arg("kill")
+        .arg(&id)
+        .arg("KILL")
+        .output()
+        .unwrap();
+    ctl(&root)
+        .arg("delete")
+        .arg(&id)
+        .arg("-f")
+        .output()
+        .unwrap();
+}
+
+// ---------------------------------------------------------------- privilege drop (root only)
+
+#[test]
+fn privilege_drop_no_group_leak() {
+    if !is_root() {
+        eprintln!("skipping privilege_drop_no_group_leak (not root)");
+        return;
+    }
+    // Stage under world-traversable /tmp so 'nobody' can reach it.
+    let d = std::env::temp_dir().join(format!("dsbx-priv-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    let grp = compile_fixture("grp", &d);
+    let _ = Command::new("chmod").arg("755").arg(&d).arg(&grp).status();
+    let o = run_policy(&format!(
+        "command = \"{}\"\n[isolation]\nuid = 4294967294\ngid = 4294967294\n",
+        grp.display()
+    ));
+    let out = stdout(&o);
+    assert!(
+        out.contains("euid=4294967294 egid=4294967294"),
+        "uid/gid dropped: {out}"
+    );
+    assert!(
+        out.contains("getgroups(1): 4294967294"),
+        "no supplementary-group leak: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

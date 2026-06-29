@@ -1,62 +1,103 @@
-# dsbx — per-process sandbox + resource supervisor for stock macOS
+# dsbx — a runc-flavored sandbox runtime for macOS
 
-A "cgroups + namespaces, lite" for macOS that uses **only documented/shipping
-public interfaces** — no XNU changes, no kext, no VM, no Apple-only entitlements.
-You give it a TOML policy; it isolates a process and controls its resources.
+Run a process **bare-metal** (no VM) with isolation and CPU/memory limits, using
+**only public macOS APIs** — no kext, no XNU changes, no special entitlements.
+A familiar runc/docker-style CLI: named sandboxes, a lifecycle, live stats.
 
-## What it composes
+macOS has no namespaces or cgroups, so this is an honest approximation:
+confinement via the Seatbelt sandbox + UID drop, resources via `setrlimit` plus
+reactive (poll-and-signal) caps. Run `dsbx features` for the exact can/can't, or
+see `RUNC_PARITY.md` and `FINDINGS.md`.
 
-| Concern | Mechanism | Nature |
-|---|---|---|
-| Filesystem / network / exec isolation | Seatbelt `sandbox_init` (inline SBPL) | kernel-enforced |
-| UID isolation, chroot | `setgid`/`setuid`/`chroot` (needs root) | kernel-enforced |
-| CPU-seconds, FD count, stack | `setrlimit` | kernel-enforced |
-| Background QoS (CPU + I/O throttle) | `setpriority(PRIO_DARWIN_BG)` | kernel-enforced |
-| Memory ceiling | poll `proc_pid_rusage` → SIGTERM/SIGKILL | **soft** (reactive) |
-| CPU-percent ceiling | duty-cycle SIGSTOP/SIGCONT (`cpulimit` trick) | **soft** (reactive) |
-
-The two "soft" rows are soft *because stock macOS has no public hard cap for
-them* — the real ones live in the private jetsam/ledger SPI. See "Honest limits".
-
-## Usage
+## Install
 
 ```sh
-cargo build
-sudo ./target/debug/dsbx run -p examples/restricted.toml   # sudo only if uid/gid/chroot set
-./target/debug/dsbx profile -p examples/restricted.toml    # dump generated SBPL, no exec
+make release        # or: cargo build --release
+./target/release/dsbx --help
 ```
 
-Policy schema: see `src/policy.rs` and `examples/restricted.toml`.
+## Quickstart
 
-## Design notes / gotchas
+```sh
+# 1. Generate a policy, edit it, run it.
+dsbx spec > policy.toml
+dsbx run -p policy.toml
 
-- **Deny-by-default sandbox.** Reads are wide-open unless you set `allow_read`
-  (needed so dynamically linked binaries can start); writes/network/exec are
-  denied unless allowed.
-- **`mach-lookup` is allowed broadly** — many libSystem services need it. This is
-  the weakest isolation point; tighten with an explicit service allowlist later.
-- **Path canonicalization.** allow-list paths are resolved through symlinks
-  because Seatbelt matches real paths (`/tmp` → `/private/tmp`).
-- **`exec` confinement is brittle.** `/bin/sh` re-execs itself as `/bin/bash`
-  (a "variant"), which a literal-exec allowlist blocks. Use `allow_exec = true`
-  or list the real binaries when the target spawns children.
-- **Fork-safety.** All allocations/CStrings/SBPL are built before `fork`; the
-  supervisor is single-threaded until after spawn.
+# 2. Or run detached and manage it like a container.
+id=$(dsbx run -d -p policy.toml)
+dsbx ps $id        # processes in the tree
+dsbx stats $id     # live tree-wide CPU + memory
+dsbx logs $id      # captured output
+dsbx update $id --cpu 25 --memory 268435456   # change limits live
+dsbx exec $id -- /bin/echo hi                 # run under the same confinement
+dsbx kill $id; dsbx delete $id
+```
 
-## Honest limits (the stock-macOS ceiling)
+A minimal `policy.toml`:
 
-- Memory/CPU% caps are **reactive**, not hard ceilings. A process can briefly
-  exceed before the monitor reacts. Real hard caps need `memorystatus_control` /
-  coalition SPI (private, root + Apple entitlement) — out of scope here.
-- No true PID/mount/network *namespaces* — macOS has no public primitive. We
-  approximate isolation via the sandbox view + UID + chroot.
-- `ps %CPU` is a lagging lifetime average; instantaneous throttled usage tracks
-  the target more closely than a single `ps` sample suggests.
+```toml
+command = "/bin/echo"
+args = ["hello"]
 
-## Layout
+[isolation]
+allow_write = ["/tmp"]      # writes are deny-by-default
+allow_network = false       # network/exec also denied by default
+# deny_read  = ["~/.ssh"]   # block specific paths (reads are otherwise open)
+# uid = 4294967294          # drop privileges (needs sudo)
 
-- `src/policy.rs` — TOML policy schema
-- `src/sandbox.rs` — SBPL generation + `sandbox_init` wrapper
-- `src/spawn.rs` — fork → rlimits → chroot → sandbox → privilege drop → exec
-- `src/monitor.rs` — soft memory/CPU enforcement + waitpid
-- `src/sys.rs` — FFI for interfaces not in the `libc` crate
+[limits]
+memory_bytes = 536870912    # ~512 MiB (soft, tree-wide)
+cpu_percent  = 50           # 50% of one core (soft, tree-wide)
+cpu_seconds  = 30           # hard cap (RLIMIT_CPU)
+```
+
+`dsbx spec` documents every field. Use `sudo` when a policy sets `uid`/`gid`/`chroot`.
+
+## OCI bundles (runc-style)
+
+dsbx imports the portable subset of an OCI bundle and warns about the Linux-only
+fields it ignores (namespaces, cgroups, seccomp, devices, mounts, rootfs):
+
+```sh
+dsbx spec --oci > config.json   # OCI config.json
+dsbx run -b .                   # reads ./config.json  (like `runc run`)
+```
+
+## Commands
+
+`run` · `create` · `start` · `exec` · `state` · `list` · `ps` · `stats` ·
+`events` · `logs` · `update` · `pause` · `resume` · `kill` · `delete` · `spec` ·
+`profile` · `features`. `state`/`list` take `--json`; `events` streams JSON.
+State lives under `$DSBX_ROOT` (default `~/.dsbx/<id>/`).
+
+## What it can and can't do
+
+**Enforced (Seatbelt + public APIs):** filesystem-write / network / exec
+confinement; selective read blocking (`deny_read`, `deny_home_reads`);
+**process-visibility isolation** (`hide_processes` — can't see/inspect other
+procs); private per-sandbox `$TMPDIR` (`private_tmp`); a hardened `strict` bundle
+(hide_processes + no mach-lookup); leak-free UID/GID drop; hard rlimits (CPU-sec,
+FDs, stack, nproc, fsize); tree-wide memory + CPU% caps (live-updatable);
+background QoS; clean no-orphan teardown.
+
+**Not possible on macOS:** true namespaces (no private PID/mount/net view — but
+`hide_processes` blocks process *visibility*, the closest approximation); hard
+memory/CPU ceilings (ours are reactive — a process can briefly exceed); chroot
+(works but impractical); checkpoint/restore (needs CRIU). So `dsbx` is a strong
+confinement + resource-control runtime, not a full namespace-isolated container
+runtime. Run `dsbx features` for the exact matrix.
+
+## Develop
+
+```sh
+make build      # debug build
+make test       # unit tests
+make verify     # full integration harness (unit tests + behavior)
+make lint       # clippy -D warnings + rustfmt check
+make coverage   # unit-test coverage summary
+make help       # all targets
+```
+
+Layout: `policy.rs` (schema) · `sandbox.rs` (SBPL) · `spawn.rs` (fork→sandbox→exec)
+· `monitor.rs` (tree caps, signals, accounting) · `daemon.rs` (detached supervisor)
+· `state.rs` (registry) · `oci.rs` (bundle import) · `sys.rs` (FFI) · `main.rs` (CLI).

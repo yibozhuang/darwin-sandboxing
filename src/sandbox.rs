@@ -2,8 +2,8 @@
 //! `sandbox_init`. SBPL is a Scheme-like, deny-by-default language.
 //!
 //! Trade-offs in this baseline profile (documented so they're deliberate):
-//!   * Reads default to wide-open so dynamically linked binaries can start;
-//!     set `allow_read` to switch to read-confinement (system dirs + your list).
+//!   * Reads stay wide-open so dynamically linked binaries can start; `deny_read`
+//!     re-denies specific subtrees on top (deny-after-allow). See FINDINGS.md.
 //!   * Writes are deny-by-default; only `allow_write` paths (plus /dev) open up.
 //!   * `mach-lookup` is allowed broadly — many libSystem services need it. This
 //!     is the weakest point; tighten later with an explicit service allowlist.
@@ -25,25 +25,38 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     p.push_str("(allow file-read-metadata)\n");
     p.push_str("(allow process-fork)\n");
     p.push_str("(allow sysctl-read)\n");
-    // libSystem service discovery. Broad on purpose; see module docs.
-    p.push_str("(allow mach-lookup)\n");
+    // libSystem service discovery. Broad on purpose; see module docs. Strict mode
+    // denies it (self-contained binaries don't need any mach service to start).
+    if !iso.strict {
+        p.push_str("(allow mach-lookup)\n");
+    }
 
     // --- reads ---
-    if iso.allow_read.is_empty() {
-        p.push_str("(allow file-read*)\n");
-    } else {
-        p.push_str("(allow file-read*\n");
-        // System essentials so dyld + the shared cache resolve.
-        for base in ["/usr/lib", "/usr/share", "/System", "/Library/Preferences"] {
-            p.push_str(&format!("  (subpath {})\n", sbpl_str(base)));
+    // Reads stay open. Deny-by-default reads make dyld / libsystem_secinit abort
+    // the process at startup on modern macOS (a silent SIGABRT before main),
+    // because the dyld shared cache + secinit bootstrap need broad read access
+    // that can't be enumerated reliably. Read-confinement isn't achievable with
+    // the public sandbox, so isolation here comes from write/network/exec
+    // confinement plus UID drop and chroot. See FINDINGS.md.
+    p.push_str("(allow file-read*)\n");
+    // Selectively re-deny sensitive paths. Deny-after-allow: a later matching
+    // rule wins, so these block specific subtrees (e.g. ~/.ssh) while the rest of
+    // the filesystem (incl. dyld/libs) stays readable and the binary still runs.
+    for path in &iso.deny_read {
+        p.push_str(&format!(
+            "(deny file-read* (subpath {}))\n",
+            sbpl_str(&canonical(path))
+        ));
+    }
+    // Block reads under $HOME (keeps system dirs readable so dyld still works).
+    if iso.deny_home_reads {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = std::path::Path::new(&home);
+            p.push_str(&format!(
+                "(deny file-read* (subpath {}))\n",
+                sbpl_str(&canonical(home))
+            ));
         }
-        for dev in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
-            p.push_str(&format!("  (literal {})\n", sbpl_str(dev)));
-        }
-        for path in &iso.allow_read {
-            p.push_str(&format!("  (subpath {})\n", sbpl_str(&canonical(path))));
-        }
-        p.push_str(")\n");
     }
 
     // --- writes (deny by default) ---
@@ -61,13 +74,21 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     } else {
         p.push_str(&format!(
             "(allow process-exec* (literal {}))\n",
-            sbpl_str(&command_path.to_string_lossy())
+            sbpl_str(&canonical(command_path))
         ));
     }
 
     // --- network ---
     if iso.allow_network {
         p.push_str("(allow network*)\n");
+    }
+
+    // --- process visibility ---
+    // Deny inspecting/enumerating other processes, but allow self (needed to run).
+    // Last-match-wins: the self allow must follow the blanket deny.
+    if iso.hide_processes || iso.strict {
+        p.push_str("(deny process-info*)\n");
+        p.push_str("(allow process-info* (target self))\n");
     }
 
     p
@@ -118,4 +139,100 @@ fn sbpl_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Isolation;
+
+    #[test]
+    fn sbpl_escapes_quotes_and_backslashes() {
+        assert_eq!(sbpl_str("/a/b"), "\"/a/b\"");
+        assert_eq!(sbpl_str("a\"b"), "\"a\\\"b\"");
+        assert_eq!(sbpl_str("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn default_profile_is_deny_by_default_and_confined() {
+        let p = build_profile(&Isolation::default(), Path::new("/bin/echo"));
+        assert!(p.contains("(deny default)"));
+        assert!(p.contains("(allow file-read*)"));
+        // network + general exec denied by default
+        assert!(!p.contains("(allow network*)"));
+        assert!(p.contains("(allow process-exec* (literal"));
+        assert!(!p.contains("(allow process-exec*)\n"));
+    }
+
+    #[test]
+    fn allow_flags_open_network_and_exec() {
+        let iso = Isolation {
+            allow_network: true,
+            allow_exec: true,
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(p.contains("(allow network*)"));
+        assert!(p.contains("(allow process-exec*)"));
+    }
+
+    #[test]
+    fn strict_denies_mach_lookup_and_hides_processes() {
+        let strict = build_profile(
+            &Isolation {
+                strict: true,
+                ..Default::default()
+            },
+            Path::new("/bin/echo"),
+        );
+        assert!(!strict.contains("(allow mach-lookup)"));
+        assert!(strict.contains("(deny process-info*)"));
+        // Default keeps mach-lookup.
+        let default = build_profile(&Isolation::default(), Path::new("/bin/echo"));
+        assert!(default.contains("(allow mach-lookup)"));
+    }
+
+    #[test]
+    fn hide_processes_emits_self_only_process_info() {
+        let iso = Isolation {
+            hide_processes: true,
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(p.contains("(deny process-info*)"));
+        // self-allow must come AFTER the deny (last match wins).
+        let deny = p.find("(deny process-info*)").unwrap();
+        let allow = p.find("(allow process-info* (target self))").unwrap();
+        assert!(allow > deny);
+    }
+
+    #[test]
+    fn deny_home_reads_adds_a_read_deny() {
+        let base = build_profile(&Isolation::default(), Path::new("/bin/echo"));
+        let with = build_profile(
+            &Isolation {
+                deny_home_reads: true,
+                ..Default::default()
+            },
+            Path::new("/bin/echo"),
+        );
+        // Emits a HOME read-deny when $HOME is set (always in the test env).
+        if std::env::var_os("HOME").is_some() {
+            assert!(
+                with.matches("(deny file-read*").count() > base.matches("(deny file-read*").count()
+            );
+        }
+    }
+
+    #[test]
+    fn deny_read_and_allow_write_emit_rules() {
+        let iso = Isolation {
+            allow_write: vec!["/tmp/out".into()],
+            deny_read: vec!["/secretdir".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(p.contains("(allow file-write*"));
+        assert!(p.contains("(deny file-read* (subpath"));
+    }
 }

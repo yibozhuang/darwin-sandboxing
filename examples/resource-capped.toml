@@ -1,0 +1,18 @@
+# A long-running, resource-capped service you manage as a detached sandbox.
+#   id=$(dsbx run -d -p examples/resource-capped.toml)
+#   dsbx stats $id          # watch live tree-wide CPU + memory
+#   dsbx update $id --cpu 10 --memory 134217728   # tighten the caps live
+#   dsbx pause $id; dsbx resume $id
+#   dsbx kill $id; dsbx delete $id
+#
+# Caps are soft (poll + signal) and apply across the whole process tree.
+
+command = "/bin/sh"
+args = ["-c", "while :; do :; done"]   # busy loop, to show the CPU cap
+
+[isolation]
+allow_exec = true
+
+[limits]
+cpu_percent = 25            # throttled to ~25% of one core
+memory_bytes = 536870912    # 512 MiB ceiling

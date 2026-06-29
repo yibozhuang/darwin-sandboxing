@@ -65,6 +65,46 @@ extern "C" {
     pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
 }
 
+/// Convert rusage_info CPU-time units to nanoseconds.
+///
+/// Surprise on Apple Silicon: `ri_user_time`/`ri_system_time` are NOT in the
+/// same units as `mach_absolute_time()` (which already yields ns). They're raw
+/// timer ticks (~41.67 ns each), and the dynamic `mach_timebase_info` symbol
+/// reports a useless 1/1. So we calibrate against the *same metric*: busy-loop
+/// our own process and compare its rusage CPU delta to wall time. Cached once.
+/// Returned value is ns-per-tick scaled by 1e6 (fixed point).
+pub fn mach_to_ns(ticks: u64) -> u64 {
+    use std::sync::OnceLock;
+    static PPM: OnceLock<u64> = OnceLock::new();
+    let ns_per_tick_ppm = *PPM.get_or_init(calibrate_cpu_unit);
+    ticks.saturating_mul(ns_per_tick_ppm) / 1_000_000
+}
+
+fn calibrate_cpu_unit() -> u64 {
+    let pid = unsafe { libc::getpid() };
+    let cpu = |p| {
+        rusage_v4(p)
+            .map(|i| i.ri_user_time + i.ri_system_time)
+            .unwrap_or(0)
+    };
+    let c0 = cpu(pid);
+    let start = std::time::Instant::now();
+    // Pure CPU burn ~30ms so the process clocks ~100% of one core.
+    while start.elapsed() < std::time::Duration::from_millis(30) {
+        std::hint::spin_loop();
+    }
+    let wall_ns = start.elapsed().as_nanos() as u64;
+    let dticks = cpu(pid).saturating_sub(c0).max(1);
+    let ppm = (wall_ns.saturating_mul(1_000_000) / dticks).max(1);
+    if std::env::var_os("DSBX_DEBUG").is_some() {
+        eprintln!(
+            "[dsbx-dbg] calibrated cpu ns/tick={:.4} (wall={wall_ns}ns dticks={dticks})",
+            ppm as f64 / 1e6
+        );
+    }
+    ppm
+}
+
 /// Read the rusage_v4 snapshot for `pid`. `ri_user_time`/`ri_system_time` are in
 /// nanoseconds; `ri_phys_footprint` is bytes (the same accounting jetsam uses).
 pub fn rusage_v4(pid: i32) -> std::io::Result<RusageInfoV4> {
@@ -80,4 +120,118 @@ pub fn rusage_v4(pid: i32) -> std::io::Result<RusageInfoV4> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(info)
+}
+
+pub const PROC_PGRP_ONLY: u32 = 2;
+
+extern "C" {
+    /// int proc_listpids(uint32_t type, uint32_t typeinfo, void *buf, int sz);
+    fn proc_listpids(t: u32, ti: u32, buffer: *mut c_void, buffersize: c_int) -> c_int;
+    /// int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+    fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+}
+
+/// Executable path of `pid` (best effort), e.g. for a `ps`-style listing.
+pub fn proc_path(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    String::from_utf8(buf).ok()
+}
+
+/// All pids in process group `pgid` (the child became its own group leader, so
+/// this is exactly the sandboxed process tree). Empty if the group is gone.
+pub fn group_pids(pgid: i32) -> Vec<i32> {
+    // Probe the needed size, then fetch (with slack for races).
+    let probe = unsafe { proc_listpids(PROC_PGRP_ONLY, pgid as u32, std::ptr::null_mut(), 0) };
+    if probe <= 0 {
+        return Vec::new();
+    }
+    let cap = (probe as usize / std::mem::size_of::<i32>()) + 8;
+    let mut buf = vec![0i32; cap];
+    let got = unsafe {
+        proc_listpids(
+            PROC_PGRP_ONLY,
+            pgid as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            (buf.len() * std::mem::size_of::<i32>()) as c_int,
+        )
+    };
+    if got <= 0 {
+        return Vec::new();
+    }
+    buf.truncate(got as usize / std::mem::size_of::<i32>());
+    buf.into_iter().filter(|&p| p > 0).collect()
+}
+
+/// One pass over the process group: summed phys_footprint (bytes), summed CPU
+/// time (ns), and the live pid count (0 = tree gone).
+pub fn group_stats(pgid: i32) -> (u64, u64, usize) {
+    let pids = group_pids(pgid);
+    let mut footprint = 0u64;
+    let mut cpu_ticks = 0u64;
+    for &p in &pids {
+        if let Ok(i) = rusage_v4(p) {
+            footprint += i.ri_phys_footprint;
+            cpu_ticks += i.ri_user_time + i.ri_system_time;
+        }
+    }
+    (footprint, mach_to_ns(cpu_ticks), pids.len())
+}
+
+/// Summed CPU time (user+system, nanoseconds) over the whole process group, or
+/// None if the tree is gone.
+pub fn group_cpu_ns(pgid: i32) -> Option<u64> {
+    let pids = group_pids(pgid);
+    if pids.is_empty() {
+        return None;
+    }
+    let ticks: u64 = pids
+        .iter()
+        .filter_map(|&p| rusage_v4(p).ok())
+        .map(|i| i.ri_user_time + i.ri_system_time)
+        .sum();
+    Some(mach_to_ns(ticks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mach_to_ns_is_sane() {
+        // ns-per-tick is ~1 (Intel) or ~41.67 (Apple Silicon); 1e6 ticks -> >0 ns.
+        assert!(mach_to_ns(1_000_000) > 0);
+        assert_eq!(mach_to_ns(0), 0);
+    }
+
+    #[test]
+    fn rusage_v4_on_self_ok() {
+        let pid = unsafe { libc::getpid() };
+        let r = rusage_v4(pid).expect("rusage for self");
+        assert!(r.ri_phys_footprint > 0);
+    }
+
+    #[test]
+    fn group_pids_includes_self() {
+        let pgid = unsafe { libc::getpgid(0) };
+        assert!(group_pids(pgid).contains(&unsafe { libc::getpid() }));
+    }
+
+    #[test]
+    fn group_stats_counts_self() {
+        let pgid = unsafe { libc::getpgid(0) };
+        let (fp, _cpu, n) = group_stats(pgid);
+        assert!(n >= 1 && fp > 0);
+    }
+
+    #[test]
+    fn proc_path_resolves_self() {
+        let pid = unsafe { libc::getpid() };
+        let p = proc_path(pid).expect("path for self");
+        assert!(p.starts_with('/'));
+    }
 }
