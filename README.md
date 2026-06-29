@@ -87,6 +87,17 @@ memory/CPU ceilings (ours are reactive — a process can briefly exceed); chroot
 confinement + resource-control runtime, not a full namespace-isolated container
 runtime. Run `dsbx features` for the exact matrix.
 
+## OCI images ([`dsbx-oci`](dsbx-oci/README.md))
+
+The companion `dsbx-oci` tool packages a dsbx bundle as an **OCI image** and moves
+it through any registry — `build` / `push` / `pull` / `run` — implementing the OCI
+Distribution v2 protocol, image format, and TLS in **pure Rust** (no
+`oras`/`skopeo`/`docker`, no shell-out). Images can be **self-contained** (ship
+their own runtime so `pull && run` needs zero host setup); large assets like model
+weights are pre-fetched at run time and kept out of the image. See
+[`dsbx-oci/README.md`](dsbx-oci/README.md) — it's how you'd, e.g., publish a
+sandboxed local LLM others can `dsbx-oci run <ref>`.
+
 ## Develop
 
 ```sh
