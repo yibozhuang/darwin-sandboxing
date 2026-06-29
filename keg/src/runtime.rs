@@ -28,37 +28,6 @@ pub fn model_cache() -> PathBuf {
     PathBuf::from(home).join(".cache").join("dsbx-models")
 }
 
-/// Pre-fetch model weights into the persistent cache using the bundle's own
-/// python (network ON) — only if missing, so subsequent runs stay offline.
-pub fn ensure_weights(bundle: &Path, model: &str, cache: &Path) -> Result<()> {
-    let dir = cache
-        .join("hub")
-        .join(format!("models--{}", model.replace('/', "--")));
-    let cached = dir
-        .join("snapshots")
-        .read_dir()
-        .map(|mut e| e.next().is_some())
-        .unwrap_or(false);
-    if cached {
-        println!("weights cached: {model}");
-        return Ok(());
-    }
-    println!("pre-fetching weights for {model} (network)…");
-    let py = bundle.join("env").join("bin").join("python3");
-    let status = std::process::Command::new(&py)
-        .env("HF_HOME", cache)
-        .arg("-c")
-        .arg(format!(
-            "from huggingface_hub import snapshot_download; snapshot_download('{model}')"
-        ))
-        .status()
-        .with_context(|| format!("running bundled python {}", py.display()))?;
-    if !status.success() {
-        anyhow::bail!("weight pre-fetch failed for {model}");
-    }
-    Ok(())
-}
-
 /// Expand ${BUNDLE} / ${MODEL_CACHE} in the bundle's policy.toml; return the
 /// path to the expanded policy written alongside it.
 pub fn expand_policy(bundle: &Path, cache: &Path) -> Result<PathBuf> {
@@ -74,27 +43,36 @@ pub fn expand_policy(bundle: &Path, cache: &Path) -> Result<PathBuf> {
 /// Per-run overrides applied on top of the image's policy (docker-run-style).
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunOpts {
-    pub env: Vec<String>,     // KEY=VAL, appended/override
-    pub mounts: Vec<String>,  // host paths -> allow_write (bind-ish)
-    pub command: Vec<String>, // override command + args
-    pub memory: Option<u64>,  // bytes
-    pub cpus: Option<u32>,    // percent of one core
-    pub network: bool,        // force allow_network
-    pub gpu: bool,            // force allow_gpu
+    pub env: Vec<String>,       // KEY=VAL, appended/override
+    pub mounts: Vec<String>,    // host paths shared read+write
+    pub mounts_ro: Vec<String>, // host paths shared read-only
+    pub command: Vec<String>,   // override command + args
+    pub memory: Option<u64>,    // bytes
+    pub cpus: Option<u32>,      // percent of one core
+    pub network: bool,          // force allow_network (all)
+    pub ports: Vec<u16>,        // allow only these outbound TCP ports
+    pub gpu: bool,              // force allow_gpu
+    pub isolated: bool,         // deny host-data reads (share only mounts)
+    pub strict: bool,           // strict lockdown (also denies mach-lookup)
+    pub show_procs: bool,       // disable the default process-hiding
 }
 
-/// Rewrite an expanded policy.toml in place with the run overrides.
-pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
-    if o.command.is_empty()
-        && o.env.is_empty()
-        && o.mounts.is_empty()
-        && o.memory.is_none()
-        && o.cpus.is_none()
-        && !o.network
-        && !o.gpu
-    {
-        return Ok(());
+fn append_arr(t: &mut toml::Table, key: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
     }
+    let mut a: Vec<toml::Value> = t
+        .get(key)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    a.extend(items.iter().map(|s| toml::Value::from(s.clone())));
+    t.insert(key.into(), a.into());
+}
+
+/// Rewrite an expanded policy.toml in place with the run overrides. `bundle` is
+/// the unpack dir (re-shared as readable under --isolated so the env still loads).
+pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
     let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(policy)?)?;
     if let Some((cmd, args)) = o.command.split_first() {
         doc.insert("command".into(), cmd.clone().into());
@@ -119,15 +97,40 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
         if o.gpu {
             t.insert("allow_gpu".into(), true.into());
         }
-        if !o.mounts.is_empty() {
-            let mut w: Vec<toml::Value> = t
-                .get("allow_write")
+        if o.strict {
+            t.insert("strict".into(), true.into());
+        }
+        if o.show_procs {
+            // override the secure default
+            t.insert("hide_processes".into(), false.into());
+        }
+        if !o.ports.is_empty() {
+            let mut p: Vec<toml::Value> = t
+                .get("network_ports")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            w.extend(o.mounts.iter().map(|m| toml::Value::from(m.clone())));
-            t.insert("allow_write".into(), w.into());
+            p.extend(o.ports.iter().map(|n| toml::Value::from(*n as i64)));
+            t.insert("network_ports".into(), p.into());
         }
+        // The keg-managed model/asset cache is always writable+readable so a
+        // launcher can fetch into ${MODEL_CACHE}.
+        let cache = model_cache().to_string_lossy().into_owned();
+        let mut writes = o.mounts.clone();
+        writes.push(cache.clone());
+        append_arr(t, "allow_write", &writes);
+        // rw mounts -> readable too; ro mounts -> readable only.
+        let mut reads = o.mounts.clone();
+        reads.extend(o.mounts_ro.iter().cloned());
+        reads.push(cache);
+        if o.isolated {
+            t.insert("deny_host_reads".into(), true.into());
+            // keep the bundle env readable so the workload still loads.
+            if let Some(b) = policy.parent() {
+                reads.push(b.to_string_lossy().into_owned());
+            }
+        }
+        append_arr(t, "allow_read", &reads);
     }
     if o.memory.is_some() || o.cpus.is_some() {
         let lim = doc
@@ -146,21 +149,14 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
     Ok(())
 }
 
-/// Pre-fetch declared assets and expand the policy; returns the expanded policy
-/// path (None for a bundle-mode image with no policy.toml). Applies `opts`.
+/// Expand the bundle's policy (${BUNDLE}/${MODEL_CACHE}) and apply run overrides;
+/// returns the expanded policy path (None for a bundle-mode image without one).
 pub fn prepare_policy(bundle: &Path, opts: &RunOpts) -> Result<Option<PathBuf>> {
     if !bundle.join("policy.toml").exists() {
         return Ok(None);
     }
     let cache = model_cache();
-    if let Ok(bytes) = std::fs::read(bundle.join("dsbx-image.json")) {
-        if let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(model) = meta["model"].as_str() {
-                std::fs::create_dir_all(&cache)?;
-                ensure_weights(bundle, model, &cache)?;
-            }
-        }
-    }
+    std::fs::create_dir_all(&cache)?;
     let policy = expand_policy(bundle, &cache)?;
     apply_opts(&policy, opts)?;
     Ok(Some(policy))
@@ -238,12 +234,38 @@ pub fn run_image(image: &str, opts: &RunOpts) -> Result<()> {
     r
 }
 
-fn auth_path() -> PathBuf {
+fn keg_home() -> PathBuf {
     store::root()
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/tmp/.keg"))
-        .join("auth.json")
+}
+
+fn auth_path() -> PathBuf {
+    keg_home().join("auth.json")
+}
+
+/// Build cache: a map of build-input hash -> manifest digest, so an unchanged
+/// Dsbxfile reuses the already-stored image instead of re-running its steps.
+pub fn build_cache_lookup(key: &str) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(keg_home().join("buildcache.json")).ok()?).ok()?;
+    v.get(key)?.as_str().map(String::from)
+}
+
+pub fn build_cache_record(key: &str, manifest_digest: &str) {
+    let path = keg_home().join("buildcache.json");
+    let mut v: serde_json::Value = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    v[key] = serde_json::Value::from(manifest_digest);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+        let _ = std::fs::write(&path, bytes);
+    }
 }
 
 /// Credentials: $KEG_USER/$KEG_PASS first, else a `keg login`-stored auth file.

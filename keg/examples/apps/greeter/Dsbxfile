@@ -2,7 +2,6 @@
 #   keg build -f Dsbxfile ; keg run greeter:1
 TAG greeter:1
 COPY ./greet.sh app/greet.sh
-CMD ["/bin/sh","${BUNDLE}/app/greet.sh","dsbx"]
+CMD ["/bin/sh","${BUNDLE}/app/greet.sh","keg"]
 ENV PATH=/usr/bin:/bin
-EXEC                 # /bin/sh re-execs bash and the script runs uname/date
-PRIVATETMP
+EXEC

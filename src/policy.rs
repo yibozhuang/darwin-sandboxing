@@ -52,6 +52,15 @@ pub struct Isolation {
     /// (A binary that lives in $HOME won't run under this; use it for system tools.)
     #[serde(default)]
     pub deny_home_reads: bool,
+    /// Deny reads of the user-data roots (/Users, /Volumes) by default — the
+    /// closest macOS gets to "deny all host reads". System dirs stay readable so
+    /// binaries launch; re-share specific paths via `allow_read`.
+    #[serde(default)]
+    pub deny_host_reads: bool,
+    /// Re-allow reads of these paths after the deny rules (last-match-wins). Used
+    /// to share specific host paths into an otherwise read-isolated sandbox.
+    #[serde(default)]
+    pub allow_read: Vec<PathBuf>,
     /// Give the process a private TMPDIR (a fresh dir, writes auto-allowed there).
     /// Since host writes are deny-by-default, the sandbox can't write to the host
     /// /tmp or another sandbox's temp — they can't see/collide on temp files.
@@ -60,6 +69,10 @@ pub struct Isolation {
     /// Allow outbound network. Default: denied.
     #[serde(default)]
     pub allow_network: bool,
+    /// Allow outbound network only on these TCP ports (e.g. [443]). When set and
+    /// `allow_network` is false, network is denied except these ports (+ DNS).
+    #[serde(default)]
+    pub network_ports: Vec<u16>,
     /// Allow exec of other binaries. Default: denied.
     #[serde(default)]
     pub allow_exec: bool,

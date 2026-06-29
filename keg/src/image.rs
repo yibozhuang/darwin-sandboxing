@@ -63,6 +63,7 @@ pub fn blob_path(layout: &Path, digest: &str) -> PathBuf {
 }
 
 /// tar (uncompressed) + gzip the contents of `dir`. Returns (tar_bytes, gz_bytes).
+/// Uses fast compression — build speed matters more than a few % on disk here.
 fn tar_gz_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut tar_buf = Vec::new();
     {
@@ -71,29 +72,92 @@ fn tar_gz_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
             .with_context(|| format!("tarring {}", dir.display()))?;
         b.finish()?;
     }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     gz.write_all(&tar_buf)?;
     let gz_buf = gz.finish()?;
     Ok((tar_buf, gz_buf))
 }
 
-/// Build an OCI image from `bundle` into the `layout` (oci-layout) dir, tagged
-/// with `reference`. Returns the manifest digest.
+/// A layer reference (for stacking a child image on a base).
+#[derive(Clone)]
+pub struct LayerDesc {
+    pub media_type: String,
+    pub digest: String,
+    pub size: u64,
+    pub diff_id: String,
+}
+
+/// Read a base image's layers (digest + size + diff_id) for layered builds.
+pub fn base_layers(layout: &Path, manifest_digest: &str) -> Result<Vec<LayerDesc>> {
+    let manifest: serde_json::Value = serde_json::from_slice(&read_blob(layout, manifest_digest)?)?;
+    let cfg_d = manifest["config"]["digest"]
+        .as_str()
+        .context("base config digest")?;
+    let config: serde_json::Value = serde_json::from_slice(&read_blob(layout, cfg_d)?)?;
+    let diff_ids = config["rootfs"]["diff_ids"].as_array();
+    let mut out = Vec::new();
+    for (i, l) in manifest["layers"]
+        .as_array()
+        .context("base layers")?
+        .iter()
+        .enumerate()
+    {
+        out.push(LayerDesc {
+            media_type: l["mediaType"].as_str().unwrap_or(MT_LAYER).to_string(),
+            digest: l["digest"]
+                .as_str()
+                .context("base layer digest")?
+                .to_string(),
+            size: l["size"].as_u64().unwrap_or(0),
+            diff_id: diff_ids
+                .and_then(|a| a.get(i))
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Build an OCI image from `bundle` into `layout`, tagged `reference`. Returns
+/// the manifest digest. (Single-layer image.)
 pub fn build(bundle: &Path, layout: &Path, reference: &str) -> Result<String> {
+    build_layered(bundle, layout, reference, &[])
+}
+
+/// Build an image whose lower layers are `base` (already copied into `layout`) and
+/// whose top layer is `bundle`'s contents — so a shared base is stored/pushed once.
+pub fn build_layered(
+    bundle: &Path,
+    layout: &Path,
+    reference: &str,
+    base: &[LayerDesc],
+) -> Result<String> {
     if !bundle.join("config.json").exists() {
         bail!("bundle {} has no config.json", bundle.display());
     }
 
     let (tar_bytes, gz_bytes) = tar_gz_dir(bundle)?;
-    let diff_id = format!("sha256:{}", sha256_hex(&tar_bytes));
-    let (layer_digest, layer_size) = write_blob(layout, &gz_bytes)?;
+    let top_diff = format!("sha256:{}", sha256_hex(&tar_bytes));
+    let (top_digest, top_size) = write_blob(layout, &gz_bytes)?;
+
+    let mut layers = Vec::new();
+    let mut diff_ids = Vec::new();
+    for b in base {
+        layers.push(serde_json::json!({
+            "mediaType": b.media_type, "digest": b.digest, "size": b.size }));
+        diff_ids.push(serde_json::Value::from(b.diff_id.clone()));
+    }
+    layers.push(serde_json::json!({
+        "mediaType": MT_LAYER, "digest": top_digest, "size": top_size }));
+    diff_ids.push(serde_json::Value::from(top_diff));
 
     let config = serde_json::json!({
         "created": "1970-01-01T00:00:00Z",
         "architecture": oci_arch(),
         "os": "darwin",
         "config": { "Labels": { "org.dsbx.kind": "dsbx-bundle" } },
-        "rootfs": { "type": "layers", "diff_ids": [diff_id] },
+        "rootfs": { "type": "layers", "diff_ids": diff_ids },
     });
     let (config_digest, config_size) = write_blob(layout, &serde_json::to_vec(&config)?)?;
 
@@ -101,7 +165,7 @@ pub fn build(bundle: &Path, layout: &Path, reference: &str) -> Result<String> {
         "schemaVersion": 2,
         "mediaType": MT_MANIFEST,
         "config": { "mediaType": MT_CONFIG, "digest": config_digest, "size": config_size },
-        "layers": [ { "mediaType": MT_LAYER, "digest": layer_digest, "size": layer_size } ],
+        "layers": layers,
         "annotations": { "org.opencontainers.image.ref.name": reference },
     });
     let manifest_bytes = serde_json::to_vec(&manifest)?;
@@ -192,6 +256,65 @@ pub fn extract_file(layout: &Path, manifest_digest: &str, wanted: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layered_build_shares_base_layer() {
+        let tmp = std::env::temp_dir().join(format!("keg-layered-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // base
+        let base_bundle = tmp.join("base");
+        std::fs::create_dir_all(&base_bundle).unwrap();
+        std::fs::write(base_bundle.join("config.json"), "{}").unwrap();
+        std::fs::write(base_bundle.join("env.txt"), "ENV").unwrap();
+        let base_layout = tmp.join("baselayout");
+        let base_digest = build(&base_bundle, &base_layout, "base:1").unwrap();
+        let descs = base_layers(&base_layout, &base_digest).unwrap();
+        assert_eq!(descs.len(), 1);
+
+        // child layered on base
+        let child_bundle = tmp.join("child");
+        std::fs::create_dir_all(&child_bundle).unwrap();
+        std::fs::write(child_bundle.join("config.json"), "{}").unwrap();
+        std::fs::write(child_bundle.join("top.txt"), "TOP").unwrap();
+        let layout = tmp.join("layout");
+        // base blob must be present in the child layout
+        write_blob(&layout, &read_blob(&base_layout, &descs[0].digest).unwrap()).unwrap();
+        let cdigest = build_layered(&child_bundle, &layout, "child:1", &descs).unwrap();
+
+        // manifest has 2 layers, first == base layer
+        let man: serde_json::Value =
+            serde_json::from_slice(&read_blob(&layout, &cdigest).unwrap()).unwrap();
+        let ls = man["layers"].as_array().unwrap();
+        assert_eq!(ls.len(), 2);
+        assert_eq!(ls[0]["digest"].as_str().unwrap(), descs[0].digest);
+
+        // unpack reconstructs BOTH base + top files
+        let out = tmp.join("out");
+        load_manifest(&layout, &cdigest, &out).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("env.txt")).unwrap(), "ENV");
+        assert_eq!(std::fs::read_to_string(out.join("top.txt")).unwrap(), "TOP");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_file_reads_one_entry() {
+        let tmp = std::env::temp_dir().join(format!("keg-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bundle = tmp.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("config.json"), "{}").unwrap();
+        std::fs::write(bundle.join("policy.toml"), "command = \"/bin/echo\"\n").unwrap();
+        let layout = tmp.join("layout");
+        let digest = build(&bundle, &layout, "x:1").unwrap();
+        let got = extract_file(&layout, &digest, "policy.toml")
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), "command = \"/bin/echo\"\n");
+        assert!(extract_file(&layout, &digest, "nope.txt")
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn build_then_load_roundtrips() {

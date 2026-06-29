@@ -130,9 +130,42 @@ pub fn tag(src: &str, newtag: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Tag an existing manifest (already in the store) under `reference`. Returns
+/// false if the manifest blob is no longer present (e.g. pruned).
+pub fn tag_digest(reference: &str, manifest_digest: &str) -> Result<bool> {
+    let store = root();
+    let Ok(mbytes) = image::read_blob(&store, manifest_digest) else {
+        return Ok(false);
+    };
+    let mut idx = read_index(&store);
+    let arr = idx["manifests"].as_array_mut().context("store index")?;
+    arr.retain(|m| ref_of(m) != Some(reference));
+    arr.push(serde_json::json!({
+        "mediaType": image::MT_MANIFEST,
+        "digest": manifest_digest,
+        "size": mbytes.len(),
+        "annotations": { REF_ANNOTATION: reference },
+    }));
+    write_index(&store, &idx)?;
+    Ok(true)
+}
+
 /// Garbage-collect blobs not referenced by any tagged manifest.
 pub fn prune() {
     gc(&root());
+}
+
+/// Total bytes of all blobs in the store.
+pub fn disk_bytes() -> u64 {
+    let mut total = 0;
+    if let Ok(entries) = std::fs::read_dir(root().join("blobs").join("sha256")) {
+        for e in entries.flatten() {
+            if let Ok(m) = e.metadata() {
+                total += m.len();
+            }
+        }
+    }
+    total
 }
 
 /// Remove a tag from the store and garbage-collect now-unreferenced blobs.
@@ -196,14 +229,29 @@ mod tests {
         let src = tmp.join("src");
         image::build(&bundle, &src, "thing:1").unwrap();
 
-        add("thing:1", &src).unwrap();
+        let digest = add("thing:1", &src)
+            .map(|_| find("thing:1").unwrap())
+            .unwrap();
         let imgs = list();
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].reference, "thing:1");
         assert!(imgs[0].size > 0);
         assert!(find("thing:1").is_some());
         assert!(find("missing:1").is_none());
+
+        // tag (alias) + tag_digest (cache re-tag of an existing manifest)
+        assert!(tag("thing:1", "thing:alias").unwrap());
+        assert_eq!(find("thing:alias"), find("thing:1"));
+        assert!(tag_digest("thing:cached", &digest).unwrap());
+        assert_eq!(find("thing:cached").as_deref(), Some(digest.as_str()));
+        assert!(
+            !tag_digest("x:1", "sha256:deadbeef").unwrap(),
+            "missing manifest -> false"
+        );
+
         assert!(remove("thing:1").unwrap());
+        assert!(remove("thing:alias").unwrap());
+        assert!(remove("thing:cached").unwrap());
         assert!(list().is_empty());
         assert!(!remove("thing:1").unwrap());
 
