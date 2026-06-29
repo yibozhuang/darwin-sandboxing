@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn load_config_from_file_roundtrips() {
-        let tmp = std::env::temp_dir().join(format!("dsbx-oci-{}.json", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("dsbx-import-{}.json", std::process::id()));
         std::fs::write(&tmp, r#"{"process":{"args":["/bin/echo","hi"]}}"#).unwrap();
         let pol = load_config(&tmp).unwrap();
         assert_eq!(pol.command, "/bin/echo");

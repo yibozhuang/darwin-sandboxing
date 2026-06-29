@@ -1,0 +1,10 @@
+# A minimal non-MLX workload — the builder is generic, not LLM-specific.
+# Build: keg build -f Dsbxfile.generic -o ./image ; keg run ./image
+TAG hello-dsbx:1
+COPY ./app app                       # your binary / script / app dir
+CMD ["${BUNDLE}/app/run"]            # whatever your entrypoint is
+ENV PATH=/usr/bin:/bin
+PRIVATETMP
+WRITE /tmp/hello-out
+LIMIT memory 536870912               # 512 MiB soft cap
+LIMIT cpu 50                         # 50% of one core

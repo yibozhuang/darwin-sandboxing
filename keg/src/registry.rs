@@ -12,6 +12,22 @@ pub const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.manifest.v1+json, 
      application/vnd.docker.distribution.manifest.v2+json, \
      application/vnd.docker.distribution.manifest.list.v2+json";
 
+/// Upload chunk size for streamed blob pushes.
+const CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Read up to `buf.len()` bytes, looping over short reads until full or EOF.
+fn read_full(f: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = f.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Reference {
     pub registry: String,
@@ -178,8 +194,10 @@ impl Client {
         self.auth_header(self.agent.head(&url)).call().is_ok()
     }
 
-    /// Monolithic blob upload: POST to get a session, then PUT the data + digest.
-    pub fn push_blob(&self, digest: &str, data: &[u8]) -> Result<()> {
+    /// Chunked blob upload: POST a session, PATCH fixed-size chunks streamed from
+    /// the file (so multi-GB layers never sit fully in memory), then PUT to close
+    /// with the digest. Skips the upload if the registry already has the blob.
+    pub fn push_blob_file(&self, digest: &str, path: &std::path::Path) -> Result<()> {
         if self.blob_exists(digest) {
             return Ok(());
         }
@@ -189,20 +207,43 @@ impl Client {
             .set("Content-Length", "0")
             .call()
             .context("start blob upload")?;
-        let location = resp
-            .header("Location")
-            .context("upload start had no Location")?
-            .to_string();
+        let mut location = absolutize(
+            &self.base,
+            resp.header("Location")
+                .context("upload start had no Location")?,
+        );
+
+        let mut file = std::fs::File::open(path).with_context(|| format!("open {path:?}"))?;
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut offset: u64 = 0;
+        loop {
+            let n = read_full(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let end = offset + n as u64 - 1;
+            let resp = self
+                .auth_header(self.agent.request("PATCH", &location))
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Range", &format!("{offset}-{end}"))
+                .send_bytes(&buf[..n])
+                .with_context(|| format!("PATCH chunk at offset {offset}"))?;
+            // Each PATCH returns the next upload location to use.
+            location = match resp.header("Location") {
+                Some(l) => absolutize(&self.base, l),
+                None => location,
+            };
+            offset += n as u64;
+        }
+
         let put_url = if location.contains('?') {
             format!("{location}&digest={digest}")
         } else {
             format!("{location}?digest={digest}")
         };
-        let put_url = absolutize(&self.base, &put_url);
         self.auth_header(self.agent.put(&put_url))
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(data)
-            .context("PUT blob")?;
+            .send_bytes(&[])
+            .context("PUT finalize blob")?;
         Ok(())
     }
 
