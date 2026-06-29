@@ -1,0 +1,167 @@
+//! Detached supervisor: run a sandbox in the background (à la `docker run -d`).
+//!
+//! Double-forks so the supervisor is reparented to launchd and outlives the CLI.
+//! The supervisor redirects the child's stdio to log files, spawns it, records
+//! `state.json`, then runs the monitor to completion and records the exit. The
+//! launching CLI blocks on a readiness pipe just long enough to confirm start.
+
+use crate::policy::Policy;
+use crate::state::{self, State};
+use crate::{monitor, spawn};
+use anyhow::{bail, Context, Result};
+use std::path::Path;
+
+/// Launch `pol` as a detached, named sandbox. Returns once it's confirmed up.
+/// `start_paused` creates it in the frozen "created" state (à la `runc create`).
+pub fn run_detached(pol: &Policy, id: &str, start_paused: bool) -> Result<()> {
+    if state::exists(id) {
+        bail!("sandbox already exists: {id} (delete it first)");
+    }
+    let d = state::dir(id);
+    std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+    // Persist the policy so `exec` can run further commands under the same rules.
+    state::save_policy(id, pol).context("saving policy")?;
+
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        bail!("pipe: {}", std::io::Error::last_os_error());
+    }
+    let (rd, wr) = (fds[0], fds[1]);
+
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        bail!("fork: {}", std::io::Error::last_os_error());
+    }
+
+    if pid > 0 {
+        // ---- launching CLI ----
+        unsafe { libc::close(wr) };
+        let mut byte = [0u8; 1];
+        let n = unsafe { libc::read(rd, byte.as_mut_ptr() as *mut _, 1) };
+        unsafe { libc::close(rd) };
+        // Reap the intermediate child (it exits immediately after the 2nd fork).
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        if n != 1 || byte[0] != 1 {
+            bail!(
+                "supervisor failed to start (see {}/stderr.log)",
+                d.display()
+            );
+        }
+        return Ok(());
+    }
+
+    // ---- intermediate child: detach into a new session, then fork again ----
+    unsafe {
+        libc::close(rd);
+        libc::setsid();
+        let pid2 = libc::fork();
+        if pid2 != 0 {
+            libc::_exit(0); // intermediate exits; grandchild is reparented to launchd
+        }
+        // ---- grandchild: the supervisor ----
+        libc::chdir(c"/".as_ptr());
+        supervisor(pol, id, &d, wr, start_paused);
+        libc::_exit(0);
+    }
+}
+
+/// The detached supervisor body (runs in the grandchild). Never returns normally.
+unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bool) {
+    // Redirect stdio: stdin <- /dev/null, stdout/stderr -> per-sandbox logs, so
+    // the spawned child (which inherits these fds) logs to the state dir.
+    redirect(libc::O_RDONLY, c"/dev/null".as_ptr(), libc::STDIN_FILENO);
+    let out = std::ffi::CString::new(d.join("stdout.log").to_string_lossy().as_bytes()).unwrap();
+    let err = std::ffi::CString::new(d.join("stderr.log").to_string_lossy().as_bytes()).unwrap();
+    redirect(
+        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        out.as_ptr(),
+        libc::STDOUT_FILENO,
+    );
+    redirect(
+        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        err.as_ptr(),
+        libc::STDERR_FILENO,
+    );
+
+    let child_pid = match spawn::spawn(pol) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("dsbx supervisor: spawn failed: {e:#}");
+            signal_ready(wr, false);
+            return;
+        }
+    };
+
+    // For `create`, freeze the group immediately (minimize how far it runs before
+    // `start`); supervise() also enforces the paused state.
+    if start_paused {
+        libc::kill(-child_pid, libc::SIGSTOP);
+    }
+
+    let st = State {
+        id: id.to_string(),
+        status: if start_paused { "created" } else { "running" }.to_string(),
+        pid: child_pid,
+        supervisor_pid: libc::getpid(),
+        command: pol.command.clone(),
+        created_at: state::now(),
+        exited_at: None,
+        exit_code: None,
+    };
+    if let Err(e) = state::save(&st) {
+        eprintln!("dsbx supervisor: state save failed: {e:#}");
+        signal_ready(wr, false);
+        return;
+    }
+
+    // Tell the launcher we're up, then supervise to completion.
+    signal_ready(wr, true);
+
+    // Serve joined `exec` requests on a control socket (best effort).
+    let sock = d.join("control.sock");
+    if let Ok(exe) = std::env::current_exe() {
+        let (sock2, pjson) = (sock.clone(), d.join("policy.json"));
+        std::thread::spawn(move || {
+            crate::control::serve(sock2, child_pid, pjson, exe);
+        });
+    }
+
+    let outcome = monitor::supervise(
+        child_pid,
+        &pol.limits,
+        start_paused,
+        Some(d.join("policy.json")),
+    );
+    let _ = std::fs::remove_file(&sock);
+
+    // Record the exit (reload in case a command mutated status meanwhile).
+    if let Ok(mut s) = state::load(id) {
+        s.status = "exited".to_string();
+        s.exit_code = Some(outcome.code);
+        s.exited_at = Some(state::now());
+        let _ = state::save(&s);
+    }
+    eprintln!(
+        "[dsbx] {id} exited code={} tree_cpu={:.3}s peak_footprint={}B",
+        outcome.code, outcome.tree_cpu_s, outcome.peak_footprint
+    );
+}
+
+unsafe fn redirect(flags: i32, path: *const libc::c_char, onto: i32) {
+    let fd = libc::open(path, flags, 0o644);
+    if fd >= 0 {
+        libc::dup2(fd, onto);
+        if fd != onto {
+            libc::close(fd);
+        }
+    }
+}
+
+fn signal_ready(wr: i32, ok: bool) {
+    let byte = [u8::from(ok)];
+    unsafe {
+        libc::write(wr, byte.as_ptr() as *const _, 1);
+        libc::close(wr);
+    }
+}

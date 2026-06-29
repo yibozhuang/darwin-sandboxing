@@ -1,0 +1,19 @@
+{
+  "ociVersion": "1.0.0",
+  "process": {
+    "terminal": false,
+    "cwd": "/",
+    "args": ["/bin/echo", "hello from dsbx"],
+    "env": ["PATH=/usr/bin:/bin"],
+    "rlimits": [
+      { "type": "RLIMIT_NOFILE", "hard": 256, "soft": 256 }
+    ]
+  },
+  "root": { "path": "rootfs", "readonly": true },
+  "linux": {
+    "resources": {
+      "memory": { "limit": 536870912 },
+      "cpu": { "quota": 50000, "period": 100000 }
+    }
+  }
+}

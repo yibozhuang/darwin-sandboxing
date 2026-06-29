@@ -3,10 +3,10 @@
 //! Loaded from a TOML file. Two concerns, mirroring the two halves of
 //! cgroups+namespaces: `isolation` (sandbox view) and `limits` (resources).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
     /// Program to run and its arguments.
     pub command: String,
@@ -15,6 +15,10 @@ pub struct Policy {
     /// Working directory for the child (applied after chroot, if any).
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// Extra environment variables ("KEY=value"), layered on the inherited env.
+    /// Mainly populated by the OCI import; applied just before exec.
+    #[serde(default)]
+    pub env: Vec<String>,
 
     #[serde(default)]
     pub isolation: Isolation,
@@ -24,7 +28,7 @@ pub struct Policy {
 
 /// Isolation = the restricted view the process gets. Enforced by Seatbelt
 /// (sandbox_init) plus optional UID drop and chroot. All require root to set up.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Isolation {
     /// Drop to this uid after setup (requires running as root).
     #[serde(default)]
@@ -35,23 +39,47 @@ pub struct Isolation {
     #[serde(default)]
     pub chroot: Option<PathBuf>,
 
-    /// Deny-by-default sandbox. These carve specific allowances back in.
-    #[serde(default)]
-    pub allow_read: Vec<PathBuf>,
+    /// Writable paths. Writes are deny-by-default; these carve allowances back in.
+    /// (Reads stay open — see FINDINGS.md on why read-confinement isn't viable.)
     #[serde(default)]
     pub allow_write: Vec<PathBuf>,
+    /// Path prefixes to block from reading (e.g. ~/.ssh) while reads stay open
+    /// elsewhere. Implemented as SBPL deny-after-allow so the binary still starts.
+    #[serde(default)]
+    pub deny_read: Vec<PathBuf>,
+    /// Block reads under the user's home dir ($HOME) — keeps system dirs readable
+    /// so binaries still start, but a confined process can't read your files.
+    /// (A binary that lives in $HOME won't run under this; use it for system tools.)
+    #[serde(default)]
+    pub deny_home_reads: bool,
+    /// Give the process a private TMPDIR (a fresh dir, writes auto-allowed there).
+    /// Since host writes are deny-by-default, the sandbox can't write to the host
+    /// /tmp or another sandbox's temp — they can't see/collide on temp files.
+    #[serde(default)]
+    pub private_tmp: bool,
     /// Allow outbound network. Default: denied.
     #[serde(default)]
     pub allow_network: bool,
     /// Allow exec of other binaries. Default: denied.
     #[serde(default)]
     pub allow_exec: bool,
+    /// Hide other processes: deny inspecting/enumerating any process but self
+    /// (proc_pidinfo/proc_listpids). The closest macOS gets to PID-namespace
+    /// visibility isolation — `ps`/`top` see nothing, the binary still runs.
+    #[serde(default)]
+    pub hide_processes: bool,
+    /// Strict hardening for self-contained binaries: implies `hide_processes`
+    /// AND denies `mach-lookup` (no XPC/system-service access). Tighter isolation;
+    /// programs that need system services (most GUI/network frameworks) won't run
+    /// under it — those should use the default profile.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 /// Resource limits. Hard limits use setrlimit; soft limits (memory_bytes,
 /// cpu_percent) are enforced by the monitor thread via signals, because stock
 /// macOS has no public hard cap for them.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
     /// Hard cap on CPU seconds (RLIMIT_CPU -> SIGXCPU). Public, kernel-enforced.
     #[serde(default)]
@@ -62,6 +90,13 @@ pub struct Limits {
     /// Max stack size in bytes (RLIMIT_STACK). Public, kernel-enforced.
     #[serde(default)]
     pub max_stack_bytes: Option<u64>,
+    /// Max processes for the user (RLIMIT_NPROC). Coarse — it's per-uid, not
+    /// per-tree. The OCI `pids` analog (best-effort on macOS).
+    #[serde(default)]
+    pub max_processes: Option<u64>,
+    /// Max file size in bytes a process may create (RLIMIT_FSIZE).
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
 
     /// Soft memory ceiling (phys_footprint). Monitored; breach -> SIGTERM/SIGKILL.
     #[serde(default)]

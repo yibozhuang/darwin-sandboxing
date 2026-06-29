@@ -1,0 +1,17 @@
+# Maximum isolation for a self-contained binary.
+#   dsbx run -p examples/strict-tool.toml
+#
+# `strict` bundles hide_processes (ps/top see nothing, can't inspect other procs)
+# and denies mach-lookup. Great for untrusted, self-contained tools. Programs that
+# need system services (most networking/GUI frameworks) won't start under strict.
+
+command = "/bin/date"
+
+[isolation]
+strict = true            # hide_processes + no mach-lookup
+allow_network = false    # (defaults, shown for clarity)
+allow_exec = false
+
+[limits]
+cpu_seconds = 5          # hard cap (RLIMIT_CPU)
+max_open_files = 64

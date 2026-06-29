@@ -1,0 +1,18 @@
+# Fetch a URL with network allowed but writes confined to one directory.
+#   mkdir -p /tmp/dsbx-downloads
+#   dsbx run -p examples/network-fetch.toml
+#
+# The process can reach the network and write ONLY under /tmp/dsbx-downloads —
+# it cannot modify anything else on disk, exec other binaries, or see other procs.
+
+command = "/usr/bin/curl"
+args = ["-fsSL", "-o", "/tmp/dsbx-downloads/example.html", "https://example.com"]
+
+[isolation]
+allow_network = true
+allow_write = ["/tmp/dsbx-downloads"]
+hide_processes = true
+
+[limits]
+cpu_seconds = 30
+memory_bytes = 268435456   # 256 MiB
