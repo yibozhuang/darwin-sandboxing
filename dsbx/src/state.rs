@@ -209,6 +209,7 @@ mod tests {
             env: vec![],
             isolation: Default::default(),
             limits: Default::default(),
+            restart: None,
         };
         save_policy("abc", &pol).unwrap();
         assert_eq!(load_policy("abc").unwrap().args, vec!["hi"]);

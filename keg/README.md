@@ -58,6 +58,53 @@ but there is no inbound port publishing like `-p host:container`.)*
 Containers are records under `~/.keg/containers/` with a persistent bundle;
 lifecycle ops delegate to dsbx by id.
 
+## Multi-sandbox projects (`keg compose`)
+
+Declare several sandboxes in one `keg-compose.yml` (YAML) and run them together:
+
+```sh
+keg compose up          # build (if needed) + start all, in dependency order
+keg compose up web      # ...or just web (and its dependencies)
+keg compose ps          # status of each service
+keg compose logs api    # one service's output
+keg compose exec api sh # run a command inside a service
+keg compose restart api / keg compose stop api
+keg compose down        # stop + remove them all
+```
+
+```yaml
+name: demo                      # project name (default: the file's directory)
+services:
+  api:
+    build: ./api/Dsbxfile       # build this Dsbxfile, then run it
+    network: true
+    expose: 8080                # dependents get API_ADDR=127.0.0.1:8080 injected
+    env: ["MODE=${MODE:-prod}"] # ${VAR}/.env interpolation; also: env_file: [...]
+  worker:
+    image: myworker:1           # ...or run an already-built image
+    depends_on: [api]           # started after api; reads $API_ADDR to reach it
+    restart: on-failure         # no | on-failure[:N] | always | unless-stopped
+    profiles: [batch]           # only with: keg compose --profile batch up
+    memory: 536870912           # plus volumes/cpus/gpu/ports/isolated/strict/command
+```
+
+Subcommands: `up [svc…]` · `down [--remove-orphans]` · `build` · `config` · `ps` ·
+`logs [svc…]` · `exec <svc> <cmd>` · `run <svc> [cmd]` (one-off, foreground) ·
+`restart`/`start`/`stop`/`kill`/`rm [svc…]`.
+Each service becomes a managed container named `<project>-<service>`; it sets
+either `build` (a Dsbxfile path) or `image` (a stored/pulled tag), plus the same
+deploy-time controls as `keg run`. `depends_on` orders startup; `restart` re-spawns
+on exit (the dsbx supervisor); `profiles` gate opt-in services.
+
+**Service discovery.** macOS has no per-container network, so there's no DNS
+(`http://api:8080`) and no bridge networks. But sandboxes **share the host
+loopback**, so a service that `expose`s a port is reachable at `127.0.0.1:<port>`
+by any peer. When `worker` depends on `api`, keg injects `API_HOST` / `API_PORT` /
+`API_ADDR` into `worker` — read those instead of hard-coding the address. (Ports
+are a flat, host-global namespace, so two projects can't both use `:8080`.)
+
+See [`examples/keg-compose.yml`](examples/keg-compose.yml).
+
 ## Building images: the `Dsbxfile`
 
 Describe any workload with a simple **`Dsbxfile`** and

@@ -55,6 +55,8 @@ pub struct RunOpts {
     pub isolated: bool,         // deny host-data reads (share only mounts)
     pub strict: bool,           // strict lockdown (also denies mach-lookup)
     pub show_procs: bool,       // disable the default process-hiding
+    #[serde(default)]
+    pub restart: Option<String>, // auto-restart policy (detached): on-failure/always/...
 }
 
 fn append_arr(t: &mut toml::Table, key: &str, items: &[String]) {
@@ -86,6 +88,9 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
             .unwrap_or_default();
         env.extend(o.env.iter().map(|e| toml::Value::from(e.clone())));
         doc.insert("env".into(), env.into());
+    }
+    if let Some(r) = &o.restart {
+        doc.insert("restart".into(), r.clone().into());
     }
     let iso = doc
         .entry("isolation".to_string())

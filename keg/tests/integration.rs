@@ -261,6 +261,138 @@ fn build_arg_label_and_config() {
 }
 
 #[test]
+fn compose_up_ps_logs_down() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("compose");
+    // one service builds a Dsbxfile, one runs a pre-built image
+    let one = dsbxfile(
+        &r,
+        "TAG svc-one:1\nCMD [\"/bin/sh\",\"-c\",\"echo one-up; sleep 30\"]\nEXEC\n",
+    );
+    let _ = std::fs::rename(&one, r.join("Dsbxfile.one"));
+    let two = r.join("Dsbxfile.two");
+    std::fs::write(
+        &two,
+        "TAG prebuilt:1\nCMD [\"/bin/sh\",\"-c\",\"echo two-up; sleep 30\"]\nEXEC\n",
+    )
+    .unwrap();
+    keg(&r, &["build", "-f", two.to_str().unwrap()]);
+
+    let compose = r.join("keg-compose.yml");
+    std::fs::write(
+        &compose,
+        "name: demo\nservices:\n  one:\n    build: ./Dsbxfile.one\n  two:\n    image: prebuilt:1\n",
+    )
+    .unwrap();
+    let cf = compose.to_str().unwrap();
+
+    let up = keg(&r, &["compose", "-f", cf, "up"]);
+    assert!(
+        up.status.success(),
+        "up: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(out(&up).contains("demo-one") && out(&up).contains("demo-two"));
+    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    assert!(out(&keg(&r, &["compose", "-f", cf, "ps"])).contains("running"));
+    assert!(out(&keg(&r, &["compose", "-f", cf, "logs", "one"])).contains("one-up"));
+
+    assert!(keg(&r, &["compose", "-f", cf, "down"]).status.success());
+    let ps = out(&keg(&r, &["compose", "-f", cf, "ps"]));
+    assert!(!ps.contains("running"), "all services should be down: {ps}");
+}
+
+#[test]
+fn compose_config_and_build() {
+    // config + build need no sandbox, so this runs without dsbx.
+    let r = root("ccfg");
+    std::fs::write(
+        r.join("Dsbxfile.a"),
+        "TAG ca:1\nCMD [\"/bin/echo\",\"a\"]\n",
+    )
+    .unwrap();
+    let compose = r.join("keg-compose.yml");
+    std::fs::write(
+        &compose,
+        "name: cc\nservices:\n  a:\n    build: ./Dsbxfile.a\n    expose: 9000\n  b:\n    image: someimg:1\n    depends_on: [a]\n",
+    )
+    .unwrap();
+    let cf = compose.to_str().unwrap();
+
+    let cfg = out(&keg(&r, &["compose", "-f", cf, "config"]));
+    assert!(cfg.contains("project: cc"), "config: {cfg}");
+    assert!(
+        cfg.contains("expose 9000"),
+        "config shows exposed port: {cfg}"
+    );
+    assert!(
+        cfg.find("\n  a ").unwrap() < cfg.find("\n  b ").unwrap(),
+        "a before b in start order: {cfg}"
+    );
+
+    let b = keg(&r, &["compose", "-f", cf, "build"]);
+    assert!(
+        b.status.success(),
+        "build: {}",
+        String::from_utf8_lossy(&b.stderr)
+    );
+    assert!(out(&b).contains("ca:1"));
+    assert!(out(&keg(&r, &["images"])).contains("ca:1"));
+}
+
+#[test]
+fn compose_depends_on_and_discovery() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("disco");
+    // api listens on 127.0.0.1:8099; web (depends_on api) gets API_HOST/API_PORT
+    // injected and connects over the shared host loopback.
+    std::fs::write(
+        r.join("Dsbxfile.api"),
+        "TAG cd-api:1\nCMD [\"/usr/bin/nc\",\"-l\",\"127.0.0.1\",\"8099\"]\nNETWORK\n",
+    )
+    .unwrap();
+    std::fs::write(
+        r.join("Dsbxfile.web"),
+        "TAG cd-web:1\nCMD [\"/bin/sh\",\"-c\",\"for i in 1 2 3; do echo REACHED-API | /usr/bin/nc -w2 ${API_HOST} ${API_PORT} && break; sleep 1; done\"]\nNETWORK\nEXEC\n",
+    )
+    .unwrap();
+    let compose = r.join("keg-compose.yml");
+    std::fs::write(
+        &compose,
+        "name: disco\nservices:\n\
+         \x20 api:\n    build: ./Dsbxfile.api\n    network: true\n    expose: 8099\n\
+         \x20 web:\n    build: ./Dsbxfile.web\n    depends_on: [api]\n    network: true\n",
+    )
+    .unwrap();
+    let cf = compose.to_str().unwrap();
+
+    let up = keg(&r, &["compose", "-f", cf, "up"]);
+    assert!(
+        up.status.success(),
+        "up: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    // api is listed before web in the output (dependency order)
+    let o = out(&up);
+    assert!(
+        o.find("disco-api").unwrap() < o.find("disco-web").unwrap(),
+        "api should start before web: {o}"
+    );
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // the api sandbox received the message from the web sandbox over loopback
+    assert!(
+        out(&keg(&r, &["compose", "-f", cf, "logs", "api"])).contains("REACHED-API"),
+        "web should have reached api via injected discovery env"
+    );
+    keg(&r, &["compose", "-f", cf, "down"]);
+}
+
+#[test]
 fn version_and_df() {
     let r = root("ver");
     assert!(out(&keg(&r, &["version"])).contains("keg "));

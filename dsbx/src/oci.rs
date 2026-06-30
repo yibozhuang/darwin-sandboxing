@@ -149,6 +149,7 @@ fn to_policy(cfg: OciConfig) -> Result<Policy> {
         env: proc.env,
         isolation,
         limits,
+        restart: None,
     })
 }
 

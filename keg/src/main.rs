@@ -1,11 +1,12 @@
 //! keg — a CLI for sandboxed images on macOS, built on the dsbx
-//! runtime. Manages images (build/pull/push/images/rmi) and containers
-//! (run/ps/logs/stop/exec/stats/restart/rm). Thin CLI over the `keg` library.
+//! runtime. Manages images (build/pull/push/images/rmi), containers
+//! (run/ps/logs/stop/exec/stats/restart/rm), and multi-sandbox projects
+//! (compose). Thin CLI over the `keg` library.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use keg::runtime::RunOpts;
-use keg::{buildfile, config, image, instance, runtime, store};
+use keg::{config, image, instance, runtime, store};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -41,6 +42,17 @@ enum Cmd {
         /// Set the default registry prefix for short push targets (e.g. ghcr.io/me).
         #[arg(long)]
         registry: Option<String>,
+    },
+    /// Bring a multi-sandbox project up/down from a compose file (YAML).
+    Compose {
+        /// Compose file (default: keg-compose.yml, then keg-compose.yaml).
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        /// Enable a profile (repeatable; also reads COMPOSE_PROFILES).
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+        #[command(subcommand)]
+        action: ComposeCmd,
     },
     /// Write a starter Dsbxfile.
     Init {
@@ -129,6 +141,9 @@ enum Cmd {
         /// Show other processes (disable the default process-hiding).
         #[arg(long)]
         show_procs: bool,
+        /// Auto-restart (detached): no | on-failure[:N] | always | unless-stopped.
+        #[arg(long)]
+        restart: Option<String>,
         image: String,
         /// Override the image's command (everything after the image).
         #[arg(trailing_var_arg = true)]
@@ -183,6 +198,64 @@ enum Cmd {
         #[arg(short, long)]
         force: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ComposeCmd {
+    /// Build (if needed) + start services, detached. With names, only those
+    /// (plus their dependencies); otherwise the whole project.
+    Up {
+        /// Rebuild services that have a `build` even if cached.
+        #[arg(long)]
+        no_cache: bool,
+        services: Vec<String>,
+    },
+    /// Stop + remove all services.
+    Down {
+        /// Also remove project containers no longer in the compose file.
+        #[arg(long)]
+        remove_orphans: bool,
+    },
+    /// Build service images without starting them.
+    Build {
+        #[arg(long)]
+        no_cache: bool,
+        services: Vec<String>,
+    },
+    /// Validate the compose file and print the resolved project.
+    Config,
+    /// List the project's services and their status.
+    Ps,
+    /// Show service output (all services, or the named ones).
+    Logs { services: Vec<String> },
+    /// Run a command inside a service's sandbox.
+    Exec {
+        service: String,
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
+    /// One-off: run a service's image foreground with an optional command.
+    Run {
+        #[arg(long)]
+        no_cache: bool,
+        service: String,
+        #[arg(trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    /// Restart services from their bundles (all, or the named ones).
+    Restart { services: Vec<String> },
+    /// Start (re-run) stopped services (all, or the named ones).
+    Start { services: Vec<String> },
+    /// Stop services with SIGTERM (all, or the named ones).
+    Stop { services: Vec<String> },
+    /// Send a signal to services (default TERM).
+    Kill {
+        #[arg(long, default_value = "TERM")]
+        signal: String,
+        services: Vec<String>,
+    },
+    /// Remove services' containers (all, or the named ones).
+    Rm { services: Vec<String> },
 }
 
 const INIT_TEMPLATE: &str = r#"# Dsbxfile — build a sandboxed image with `keg build -f Dsbxfile`.
@@ -284,6 +357,16 @@ fn cp(src: &str, dst: &str) -> Result<()> {
     Ok(())
 }
 
+/// Default compose file: prefer keg-compose.yml, fall back to keg-compose.yaml.
+fn compose_default_file() -> PathBuf {
+    let yaml = PathBuf::from("keg-compose.yaml");
+    if !PathBuf::from("keg-compose.yml").exists() && yaml.exists() {
+        yaml
+    } else {
+        PathBuf::from("keg-compose.yml")
+    }
+}
+
 fn short_id() -> String {
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -318,86 +401,23 @@ fn build(
         return Ok(());
     };
 
-    let text = std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?;
-    // Build args: config defaults, overridden by --build-arg KEY=VAL.
-    let mut args = config::load().build_args;
+    let mut overrides = std::collections::BTreeMap::new();
     for a in &build_arg {
-        if let Some((k, v)) = a.split_once('=') {
-            args.insert(k.to_string(), v.to_string());
-        } else {
-            anyhow::bail!("--build-arg must be KEY=VALUE: {a}");
-        }
+        let (k, v) = a
+            .split_once('=')
+            .with_context(|| format!("--build-arg must be KEY=VALUE: {a}"))?;
+        overrides.insert(k.to_string(), v.to_string());
     }
-    let spec = buildfile::parse(&text, &args)?;
-    let ctx = f
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let final_tag = tag.unwrap_or_else(|| spec.tag.clone());
-
-    // Resolve FROM base once (digest feeds both the cache key and the layered build).
-    let base = match &spec.from {
-        Some(from) => {
-            let (src, md) = runtime::resolve_image(from)?;
-            let descs =
-                image::base_layers(&src, &md).with_context(|| format!("reading base {from}"))?;
-            Some((src, descs, md))
-        }
-        None => None,
-    };
-    let base_digest = base.as_ref().map(|(_, _, d)| d.as_str()).unwrap_or("");
-    // Build args affect the result, so they're part of the cache key.
-    let arg_key: String = args.iter().map(|(k, v)| format!("{k}={v};")).collect();
-    let cache_key = image::sha256_hex(
-        format!("{}{base_digest}{arg_key}", spec.build_key(&text, &ctx)).as_bytes(),
-    );
-
-    // Cache hit: re-tag the already-stored image, skipping COPY/RUN/build entirely.
-    if !no_cache {
-        if let Some(dig) = runtime::build_cache_lookup(&cache_key) {
-            if store::tag_digest(&final_tag, &dig)? {
-                println!("built {final_tag} (cached)\n  manifest {dig}");
-                return Ok(());
-            }
-        }
-    }
-
-    // Miss: assemble (COPY/RUN) + build the layer(s).
-    let staging = std::env::temp_dir().join(format!("keg-build-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    let dsbx = runtime::locate_dsbx();
-    let sandbox = if no_sandbox_build {
-        None
-    } else {
-        Some(dsbx.as_path())
-    };
-    buildfile::assemble(&spec, &ctx, &staging, sandbox)?;
-
-    let keep = output.is_some();
-    let layout = output
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("keg-out-{}", std::process::id())));
-    let base_descs = if let Some((src, descs, _)) = &base {
-        for d in descs {
-            image::write_blob(&layout, &image::read_blob(src, &d.digest)?)?;
-        }
-        descs.clone()
-    } else {
-        Vec::new()
-    };
-    let digest = image::build_layered(&staging, &layout, &final_tag, &base_descs)?;
-    store::add(&final_tag, &layout)?;
-    runtime::build_cache_record(&cache_key, &digest);
-    let _ = std::fs::remove_dir_all(&staging);
-    if keep {
-        println!(
-            "built {final_tag} (stored)\n  manifest {digest}\n  layout   {}",
-            layout.display()
-        );
-    } else {
-        let _ = std::fs::remove_dir_all(&layout);
-        println!("built {final_tag} (stored)\n  manifest {digest}");
-    }
+    let built = keg::builder::build_dsbxfile(
+        &f,
+        output.as_deref(),
+        tag.as_deref(),
+        &overrides,
+        no_sandbox_build,
+        no_cache,
+    )?;
+    let state = if built.cached { "cached" } else { "stored" };
+    println!("built {} ({state})\n  manifest {}", built.tag, built.digest);
     Ok(())
 }
 
@@ -434,6 +454,48 @@ fn main() -> Result<()> {
                 for (k, v) in &cfg.build_args {
                     println!("build_arg {k} = {v}");
                 }
+            }
+        }
+        Cmd::Compose {
+            file,
+            profiles,
+            action,
+        } => {
+            let file = file.unwrap_or_else(compose_default_file);
+            let mut active = profiles;
+            if let Ok(env) = std::env::var("COMPOSE_PROFILES") {
+                active.extend(
+                    env.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
+            }
+            match action {
+                ComposeCmd::Up { no_cache, services } => {
+                    keg::compose::up(&file, &services, no_cache, &active)?
+                }
+                ComposeCmd::Down { remove_orphans } => keg::compose::down(&file, remove_orphans)?,
+                ComposeCmd::Build { no_cache, services } => {
+                    keg::compose::build(&file, &services, no_cache)?
+                }
+                ComposeCmd::Config => keg::compose::config(&file)?,
+                ComposeCmd::Ps => keg::compose::ps(&file)?,
+                ComposeCmd::Logs { services } => keg::compose::logs(&file, &services)?,
+                ComposeCmd::Exec { service, command } => {
+                    keg::compose::exec(&file, &service, &command)?
+                }
+                ComposeCmd::Run {
+                    no_cache,
+                    service,
+                    command,
+                } => keg::compose::run(&file, &service, &command, no_cache)?,
+                ComposeCmd::Restart { services } => keg::compose::restart(&file, &services)?,
+                ComposeCmd::Start { services } => keg::compose::restart(&file, &services)?,
+                ComposeCmd::Stop { services } => keg::compose::signal(&file, &services, "TERM")?,
+                ComposeCmd::Kill { signal, services } => {
+                    keg::compose::signal(&file, &services, &signal)?
+                }
+                ComposeCmd::Rm { services } => keg::compose::rm(&file, &services)?,
             }
         }
         Cmd::Init { path } => {
@@ -540,6 +602,7 @@ fn main() -> Result<()> {
             gpu,
             strict,
             show_procs,
+            restart,
             image,
             command,
         } => {
@@ -567,6 +630,7 @@ fn main() -> Result<()> {
                 isolated,
                 strict,
                 show_procs,
+                restart,
             };
             if detach {
                 let nm = name.unwrap_or_else(short_id);
