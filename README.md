@@ -8,13 +8,13 @@ macOS has no namespaces or cgroups, so this is an honest approximation:
 confinement via the **Seatbelt** sandbox + UID drop, resources via `setrlimit`
 plus reactive (poll-and-signal) caps. Two crates:
 
-- **[`dsbx/`](dsbx/)** — the **runtime** (the runc/containerd analog). Per-process
+- **[`dsbx/`](dsbx/)** — the **runtime**. Per-process
   Seatbelt sandboxing (fs / network / GPU / process-visibility), rlimit + soft
   CPU/memory caps, a named-sandbox lifecycle (`run`/`exec`/`ps`/`stats`/…), and
   best-effort OCI bundle import. Pure Rust.
-- **[`keg/`](keg/)** — the **CLI** (the docker analog). Build a workload into an
+- **[`keg/`](keg/)** — the **CLI**. Build a workload into an
   **OCI image**, move it through any registry (a pure-Rust OCI Distribution v2
-  client — no `oras`/`skopeo`/`docker`), and run it as a managed container on dsbx.
+  client — no external tooling), and run it as a managed sandbox on dsbx.
 
 ## Quickstart
 
@@ -37,9 +37,8 @@ See [`dsbx/README.md`](dsbx/README.md) for the runtime and policy schema, and
 ## Layout
 
 ```
-dsbx/        runtime crate (src, examples, RUNC_PARITY.md)
+dsbx/        runtime crate (src, examples)
 keg/         image + CLI crate (src, examples)
-FINDINGS.md  running dev log — what we learned building on stock macOS
 ```
 
 ## Develop

@@ -3,7 +3,7 @@
 //!
 //! Trade-offs in this baseline profile (documented so they're deliberate):
 //!   * Reads stay wide-open so dynamically linked binaries can start; `deny_read`
-//!     re-denies specific subtrees on top (deny-after-allow). See FINDINGS.md.
+//!     re-denies specific subtrees on top (deny-after-allow).
 //!   * Writes are deny-by-default; only `allow_write` paths (plus /dev) open up.
 //!   * `mach-lookup` is allowed broadly — many libSystem services need it. This
 //!     is the weakest point; tighten later with an explicit service allowlist.
@@ -37,7 +37,7 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     // because the dyld shared cache + secinit bootstrap need broad read access
     // that can't be enumerated reliably. Read-confinement isn't achievable with
     // the public sandbox, so isolation here comes from write/network/exec
-    // confinement plus UID drop and chroot. See FINDINGS.md.
+    // confinement plus UID drop and chroot.
     p.push_str("(allow file-read*)\n");
     // Selectively re-deny sensitive paths. Deny-after-allow: a later matching
     // rule wins, so these block specific subtrees (e.g. ~/.ssh) while the rest of

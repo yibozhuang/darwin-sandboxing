@@ -40,7 +40,7 @@ pub fn expand_policy(bundle: &Path, cache: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Per-run overrides applied on top of the image's policy (docker-run-style).
+/// Per-run overrides applied on top of the image's policy.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunOpts {
     pub env: Vec<String>,       // KEY=VAL, appended/override

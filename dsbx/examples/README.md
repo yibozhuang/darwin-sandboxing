@@ -23,5 +23,4 @@ make release
 Most examples write to `/tmp/dsbx-*`; create the dir first where noted. Examples
 that drop privileges (`uid`/`gid`) or `chroot` need `sudo`.
 
-See [`../README.md`](../README.md) for the full command list and [`../../FINDINGS.md`](../../FINDINGS.md) for the
-research behind each isolation/resource feature.
+See [`../README.md`](../README.md) for the full command list.

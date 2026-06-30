@@ -7,7 +7,7 @@
 //!     enough to pull the running average back down, then SIGCONT.
 //!
 //! Both caps are reactive, not hard ceilings — the honest limit of public APIs.
-//! On exit we report CPU time + peak RSS (via wait4) — a runc-`stats`-like summary.
+//! On exit we report CPU time + peak RSS (via wait4) — a `stats`-like summary.
 
 use crate::policy::Limits;
 use crate::sys;

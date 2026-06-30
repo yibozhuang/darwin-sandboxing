@@ -1,13 +1,13 @@
 # keg
 
-The **docker-like CLI** for sandboxed images on macOS, built on the
-[dsbx](../dsbx/README.md) runtime (dsbx is the runc/containerd; keg is the docker).
+The **CLI** for building, shipping, and running sandboxed images on macOS, built
+on the [dsbx](../dsbx/README.md) runtime.
 Manage **images** and **containers**, all **pure Rust** — the OCI Distribution v2
 protocol, image format, TLS (`rustls`), gzip (`flate2`/miniz_oxide) and digests
-(`sha2`) are implemented here. No `oras`/`skopeo`/`docker`, no shell-out.
+(`sha2`) are implemented here — no external tooling, no shell-out.
 
 `keg` is also a **library** (`keg::{store, image, registry, runtime, instance}`)
-so a compose-style multi-sandbox manager or a server can be built on top.
+so a multi-sandbox manager (`keg compose`) or a server can be built on top.
 
 Build from the repo root (`make release`, or `cargo build --release -p keg`); the
 binary lands at `target/release/keg` (alongside `dsbx`, which keg runs).
@@ -60,7 +60,7 @@ lifecycle ops delegate to dsbx by id.
 
 ## Building images: the `Dsbxfile`
 
-Describe any workload with a **Dockerfile-flavored `Dsbxfile`** and
+Describe any workload with a simple **`Dsbxfile`** and
 `keg build -f Dsbxfile`. (macOS has no container rootfs, so these instructions
 assemble a bundle dir + a dsbx isolation policy rather than a rootfs.) A Dsbxfile
 declares the workload's **identity** and the **capabilities** it needs; deployment
@@ -83,7 +83,7 @@ private-tmp + process-hiding are **secure defaults** applied by keg.
 | `EXEC` | the workload spawns other binaries (e.g. a shell) |
 
 Exclude paths from the image with a **`.dsbxignore`** file next to the Dsbxfile
-(like `.dockerignore`). `${BUNDLE}` (unpack dir) and `${MODEL_CACHE}` (a persistent
+(glob patterns, one per line). `${BUNDLE}` (unpack dir) and `${MODEL_CACHE}` (a persistent
 keg-managed cache, always writable) are expanded by `keg run`, so images are
 location-independent. The builder is **generic** — a static binary, a shell
 script, or a self-contained Python app. See [`examples/`](examples/).
@@ -131,7 +131,7 @@ read from or written to disk by the tool, and never baked into an image:
 ```sh
 export KEG_USER=<registry-username>
 export KEG_PASS=<registry-token>
-keg push <layout> docker.io/<you>/<repo>:tag
+keg push <layout> ghcr.io/<you>/<repo>:tag
 ```
 
 ## Example: an MLX LLM as a portable sandbox
@@ -139,9 +139,9 @@ keg push <layout> docker.io/<you>/<repo>:tag
 ```sh
 # Build a self-contained image (a Dsbxfile that builds standalone python + mlx-lm):
 keg build -f examples/Dsbxfile.qwen
-keg push  mlx-qwen:14b docker.io/<you>/mlx-qwen:14b
+keg push  mlx-qwen:14b ghcr.io/<you>/mlx-qwen:14b
 
 # On any Apple-Silicon Mac — no Python/venv setup:
-keg run --network docker.io/<you>/mlx-qwen:14b   # first run fetches weights
-keg run docker.io/<you>/mlx-qwen:14b             # then runs on the GPU, offline
+keg run --network ghcr.io/<you>/mlx-qwen:14b   # first run fetches weights
+keg run ghcr.io/<you>/mlx-qwen:14b             # then runs on the GPU, offline
 ```

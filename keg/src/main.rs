@@ -1,4 +1,4 @@
-//! keg — a docker-like CLI for sandboxed images on macOS, built on the dsbx
+//! keg — a CLI for sandboxed images on macOS, built on the dsbx
 //! runtime. Manages images (build/pull/push/images/rmi) and containers
 //! (run/ps/logs/stop/exec/stats/restart/rm). Thin CLI over the `keg` library.
 
@@ -207,7 +207,7 @@ CMD ["/bin/echo", "hello from keg"]
 # PORT 443                       # ...or only specific outbound ports
 # EXEC                           # allow spawning other binaries (e.g. a shell)
 
-# Exclude paths from the image with a .dsbxignore file (like .dockerignore).
+# Exclude paths from the image with a .dsbxignore file (glob patterns, one per line).
 # Deploy-time: keg run -v PATH[:ro]  --isolated  --memory N --cpus P  --strict
 "#;
 
