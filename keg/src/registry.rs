@@ -113,11 +113,19 @@ pub struct Client {
 
 impl Client {
     pub fn new(reference: &Reference, creds: Option<(String, String)>) -> Self {
+        // Plain HTTP for localhost (local/test registries); HTTPS otherwise.
+        let scheme = if reference.registry.starts_with("localhost")
+            || reference.registry.starts_with("127.0.0.1")
+        {
+            "http"
+        } else {
+            "https"
+        };
         Client {
             agent: ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(60))
                 .build(),
-            base: format!("https://{}", reference.registry),
+            base: format!("{scheme}://{}", reference.registry),
             repo: reference.repository.clone(),
             creds,
             token: None,

@@ -1,13 +1,16 @@
 # keg
 
 The **docker-like CLI** for sandboxed images on macOS, built on the
-[dsbx](../README.md) runtime (dsbx is the runc/containerd; keg is the docker).
+[dsbx](../dsbx/README.md) runtime (dsbx is the runc/containerd; keg is the docker).
 Manage **images** and **containers**, all **pure Rust** — the OCI Distribution v2
 protocol, image format, TLS (`rustls`), gzip (`flate2`/miniz_oxide) and digests
 (`sha2`) are implemented here. No `oras`/`skopeo`/`docker`, no shell-out.
 
 `keg` is also a **library** (`keg::{store, image, registry, runtime, instance}`)
 so a compose-style multi-sandbox manager or a server can be built on top.
+
+Build from the repo root (`make release`, or `cargo build --release -p keg`); the
+binary lands at `target/release/keg` (alongside `dsbx`, which keg runs).
 
 ## Images
 
@@ -55,23 +58,14 @@ but there is no inbound port publishing like `-p host:container`.)*
 Containers are records under `~/.keg/containers/` with a persistent bundle;
 lifecycle ops delegate to dsbx by id.
 
-A **bundle** is a directory containing an OCI runtime `config.json` (so it's a
-valid OCI bundle) and, for full dsbx isolation, a native `policy.toml`. `run`
-prefers `policy.toml` (GPU/network/fs confinement that OCI can't express),
-falling back to `config.json`. Large blobs are streamed to the registry in
-chunks, so fat (weights-baked) multi-GB images push without exhausting memory.
-
 ## Building images: the `Dsbxfile`
 
-Rather than hand-assemble a bundle, describe any workload with a **Dockerfile-
-flavored `Dsbxfile`** and `keg build -f Dsbxfile -o ./image`. (macOS has no
-container rootfs, so instead of a base image these instructions assemble a bundle
-dir + a dsbx isolation policy.)
-
-A Dsbxfile declares the workload's **identity** and the **capabilities** it
-needs. Deployment choices (resource caps, host-path sharing, lockdown level) are
-**`keg run` flags**, never baked into the image; private-tmp + process-hiding are
-**secure defaults** applied by keg.
+Describe any workload with a **Dockerfile-flavored `Dsbxfile`** and
+`keg build -f Dsbxfile`. (macOS has no container rootfs, so these instructions
+assemble a bundle dir + a dsbx isolation policy rather than a rootfs.) A Dsbxfile
+declares the workload's **identity** and the **capabilities** it needs; deployment
+choices (resource caps, host-path sharing, lockdown) are **`keg run` flags**, and
+private-tmp + process-hiding are **secure defaults** applied by keg.
 
 | Instruction | Meaning |
 |---|---|

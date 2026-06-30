@@ -5,7 +5,7 @@ then `keg run <tag>` — or `push`/`pull` to move them through a registry.
 
 | File | What it builds |
 |---|---|
-| `Dsbxfile.qwen` | Self-contained MLX **Qwen-14B** image — standalone Python + mlx-lm built **from scratch**, GPU, weights pre-fetched at run time. |
+| `Dsbxfile.qwen` | Self-contained MLX **Qwen-14B** image — standalone Python + mlx-lm built **from scratch**, GPU; weights fetched on first run (`keg run --network`), kept out of the image. |
 | `Dsbxfile.deepseek` | Same, for **DeepSeek-R1-Distill-14B**. |
 | `Dsbxfile.generic` | A trivial `CMD ["/bin/echo", …]` image — shows the builder isn't LLM-specific. |
 | `apps/greeter/` | A shell-script app: `COPY` a script, run it confined (no env to build). |

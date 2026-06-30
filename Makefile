@@ -1,9 +1,8 @@
-# dsbx — build / test / lint / coverage
+# darwin-sandboxing (dsbx runtime + keg CLI) — build / test / lint / coverage
 # Requires: rust toolchain. `make coverage` also needs cargo-llvm-cov
 # (brew install cargo-llvm-cov) + `rustup component add llvm-tools-preview`.
 
 CARGO ?= cargo
-BIN   := target/debug/dsbx
 
 .DEFAULT_GOAL := build
 
@@ -49,8 +48,9 @@ coverage-html: ## Unit-test coverage as an HTML report (target/llvm-cov/html)
 check: lint test ## Lint + unit tests (CI gate)
 
 .PHONY: install
-install: ## Install the binary to ~/.cargo/bin
-	$(CARGO) install --path .
+install: ## Install both binaries (dsbx, keg) to ~/.cargo/bin
+	$(CARGO) install --path dsbx
+	$(CARGO) install --path keg
 
 .PHONY: clean
 clean:
