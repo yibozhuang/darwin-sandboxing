@@ -40,7 +40,7 @@ pub struct Isolation {
     pub chroot: Option<PathBuf>,
 
     /// Writable paths. Writes are deny-by-default; these carve allowances back in.
-    /// (Reads stay open — see FINDINGS.md on why read-confinement isn't viable.)
+    /// (Reads stay open — read-confinement aborts dyld at startup, so it isn't viable.)
     #[serde(default)]
     pub allow_write: Vec<PathBuf>,
     /// Path prefixes to block from reading (e.g. ~/.ssh) while reads stay open

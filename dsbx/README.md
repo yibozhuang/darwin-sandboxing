@@ -1,13 +1,12 @@
-# dsbx — a runc-flavored sandbox runtime for macOS
+# dsbx — a sandbox runtime for macOS
 
 Run a process **bare-metal** (no VM) with isolation and CPU/memory limits, using
 **only public macOS APIs** — no kext, no XNU changes, no special entitlements.
-A familiar runc/docker-style CLI: named sandboxes, a lifecycle, live stats.
+A familiar CLI: named sandboxes, a lifecycle, live stats.
 
 macOS has no namespaces or cgroups, so this is an honest approximation:
 confinement via the Seatbelt sandbox + UID drop, resources via `setrlimit` plus
-reactive (poll-and-signal) caps. Run `dsbx features` for the exact can/can't, or
-see `RUNC_PARITY.md` and the root [`FINDINGS.md`](../FINDINGS.md).
+reactive (poll-and-signal) caps. Run `dsbx features` for the exact can/can't.
 
 Build from the repo root (`make release`, or `cargo build --release -p dsbx`);
 the binary lands at `target/release/dsbx`.
@@ -49,14 +48,14 @@ cpu_seconds  = 30           # hard cap (RLIMIT_CPU)
 
 `dsbx spec` documents every field. Use `sudo` when a policy sets `uid`/`gid`/`chroot`.
 
-## OCI bundles (runc-style)
+## OCI bundles
 
 dsbx imports the portable subset of an OCI bundle and warns about the Linux-only
 fields it ignores (namespaces, cgroups, seccomp, devices, mounts, rootfs):
 
 ```sh
 dsbx spec --oci > config.json   # OCI config.json
-dsbx run -b .                   # reads ./config.json  (like `runc run`)
+dsbx run -b .                   # reads ./config.json
 ```
 
 ## Commands
@@ -86,11 +85,11 @@ runtime. Run `dsbx features` for the exact matrix.
 
 ## OCI images ([`keg`](../keg/README.md))
 
-The companion `keg` tool is the **docker-style CLI** over dsbx: build a workload
+The companion `keg` tool is the **CLI** over dsbx: build a workload
 into an **OCI image**, move it through any registry, and run it as a managed
 container — `build`/`push`/`pull`/`run`/`ps`/`logs`/… — implementing the OCI
 Distribution v2 protocol, image format, and TLS in **pure Rust** (no
-`oras`/`skopeo`/`docker`, no shell-out). Images can be **self-contained** (ship
+external tooling, no shell-out). Images can be **self-contained** (ship
 their own runtime so `pull && run` needs zero host setup); large assets like model
 weights are fetched at run time and kept out of the image. See
 [`keg/README.md`](../keg/README.md) — it's how you'd publish a sandboxed local LLM

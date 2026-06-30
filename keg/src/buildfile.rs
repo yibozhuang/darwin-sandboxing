@@ -1,4 +1,4 @@
-//! A generic, Dockerfile-flavored build file (`Dsbxfile`) for any workload.
+//! A generic, declarative build file (`Dsbxfile`) for any workload.
 //!
 //! It declares the workload's *identity* and the *capabilities* it needs:
 //!
@@ -15,8 +15,8 @@
 //!
 //! Deployment decisions (resource caps, host-path sharing, lockdown) are NOT
 //! baked in — they're `keg run` flags. Private-tmp + process-hiding are secure
-//! defaults applied by keg. Exclusions come from a `.dsbxignore` file (like
-//! `.dockerignore`). `${BUNDLE}`/`${MODEL_CACHE}` are expanded by `keg run`.
+//! defaults applied by keg. Exclusions come from a `.dsbxignore` file.
+//! `${BUNDLE}`/`${MODEL_CACHE}` are expanded by `keg run`.
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
@@ -213,7 +213,7 @@ pub fn assemble(spec: &Spec, ctx: &Path, bundle: &Path, dsbx: Option<&Path>) -> 
             None => run_direct(bundle, cmd)?,
         }
     }
-    // .dsbxignore (like .dockerignore): prune excluded paths from the image.
+    // .dsbxignore: prune excluded paths from the image.
     for pat in read_dsbxignore(ctx) {
         apply_ignore(bundle, &pat);
     }

@@ -1,4 +1,4 @@
-//! Detached supervisor: run a sandbox in the background (à la `docker run -d`).
+//! Detached supervisor: run a sandbox in the background (`run -d`).
 //!
 //! Double-forks so the supervisor is reparented to launchd and outlives the CLI.
 //! The supervisor redirects the child's stdio to log files, spawns it, records
@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use std::path::Path;
 
 /// Launch `pol` as a detached, named sandbox. Returns once it's confirmed up.
-/// `start_paused` creates it in the frozen "created" state (à la `runc create`).
+/// `start_paused` creates it in the frozen "created" state.
 pub fn run_detached(pol: &Policy, id: &str, start_paused: bool) -> Result<()> {
     if state::exists(id) {
         bail!("sandbox already exists: {id} (delete it first)");

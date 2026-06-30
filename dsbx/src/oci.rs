@@ -1,4 +1,4 @@
-//! Best-effort OCI runtime-spec import (à la runc, minus what macOS can't do).
+//! Best-effort OCI runtime-spec import (the portable subset macOS can honor).
 //!
 //! We map the *portable* subset of an OCI `config.json` onto our native policy —
 //! process args/cwd/env, rlimits, and the cgroup memory/cpu resources — and warn

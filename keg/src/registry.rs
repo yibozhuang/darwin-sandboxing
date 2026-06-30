@@ -35,7 +35,7 @@ pub struct Reference {
     pub tag: String,
 }
 
-/// Parse `host/repo:tag`, with Docker shorthand (`alpine` → docker.io/library/alpine).
+/// Parse `host/repo:tag`; a bare name defaults to the standard registry.
 pub fn parse_reference(s: &str) -> Reference {
     // Split off the tag (a ':' not followed by a '/').
     let (name, tag) = match s.rsplit_once(':') {
@@ -318,12 +318,12 @@ mod tests {
 
     #[test]
     fn bearer_challenge_parsing() {
-        let h = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/alpine:pull""#;
+        let h = r#"Bearer realm="https://auth.example.io/token",service="registry.example.io",scope="repository:library/alpine:pull""#;
         let (realm, params) = parse_bearer_challenge(h).unwrap();
-        assert_eq!(realm, "https://auth.docker.io/token");
+        assert_eq!(realm, "https://auth.example.io/token");
         assert!(params
             .iter()
-            .any(|(k, v)| k == "service" && v == "registry.docker.io"));
+            .any(|(k, v)| k == "service" && v == "registry.example.io"));
         assert!(params
             .iter()
             .any(|(k, v)| k == "scope" && v == "repository:library/alpine:pull"));

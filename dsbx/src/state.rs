@@ -1,4 +1,4 @@
-//! Persisted sandbox state — the runc-style "container" registry.
+//! Persisted sandbox state — the named-sandbox registry.
 //!
 //! Each named sandbox owns a directory `$DSBX_ROOT/<id>/` (default `~/.dsbx/`)
 //! holding `state.json` plus the child's `stdout.log` / `stderr.log`. Lifecycle

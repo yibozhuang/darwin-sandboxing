@@ -4,7 +4,7 @@
 //! (cross-session setpgid is disallowed). So the detached supervisor listens on
 //! `$state_dir/control.sock`; the CLI connects, passes argv + its stdio fds
 //! (SCM_RIGHTS), and the supervisor forks an exec process that JOINS the sandbox
-//! group (it's in the same session) — lifecycle-coupled like `runc exec`.
+//! group (it's in the same session) — so it's lifecycle-coupled with the sandbox.
 //!
 //! Fork-safety: the supervisor is multithreaded, so its fork-child does only
 //! async-safe work (setpgid + dup2) then execs `dsbx __exec-helper`, which —

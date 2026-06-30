@@ -39,7 +39,7 @@ enum Cmd {
         /// Path to a TOML policy file.
         #[arg(short, long)]
         policy: Option<PathBuf>,
-        /// OCI bundle directory (reads <dir>/config.json), like `runc -b`.
+        /// OCI bundle directory (reads <dir>/config.json).
         #[arg(short = 'b', long)]
         bundle: Option<PathBuf>,
         /// Path to an OCI config.json file directly.
@@ -56,7 +56,7 @@ enum Cmd {
     Create {
         #[arg(short, long)]
         policy: Option<PathBuf>,
-        /// OCI bundle directory (reads <dir>/config.json), like `runc -b`.
+        /// OCI bundle directory (reads <dir>/config.json).
         #[arg(short = 'b', long)]
         bundle: Option<PathBuf>,
         #[arg(long)]
@@ -85,7 +85,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Stream live resource-usage events for a running sandbox (à la `runc events`).
+    /// Stream live resource-usage events for a running sandbox.
     Events {
         id: String,
         /// Seconds between samples.
@@ -136,7 +136,7 @@ enum Cmd {
         policy: PathBuf,
     },
     /// Print a starter spec to stdout. Default: native TOML policy. `--oci`
-    /// emits an OCI config.json (the runc `spec` → edit → `run -b` workflow).
+    /// emits an OCI config.json (the `spec` → edit → `run -b` workflow).
     Spec {
         #[arg(long)]
         oci: bool,
@@ -177,7 +177,7 @@ Not available on macOS (no public equivalent):
 
 /// A minimal OCI runtime-spec `config.json` (`dsbx spec --oci`). dsbx maps the
 /// portable fields and ignores the Linux-only ones with warnings — mirroring the
-/// runc workflow: `dsbx spec --oci > config.json` then `dsbx run -b .`.
+/// workflow: `dsbx spec --oci > config.json` then `dsbx run -b .`.
 const OCI_SPEC_TEMPLATE: &str = r#"{
   "ociVersion": "1.0.0",
   "process": {
@@ -210,7 +210,7 @@ args = ["hello", "from", "dsbx"]
 
 [isolation]
 # Writes are deny-by-default — list writable path prefixes here. Reads stay open:
-# read-confinement aborts dynamically-linked binaries on macOS (see FINDINGS.md).
+# read-confinement aborts dynamically-linked binaries on macOS.
 allow_write = ["/tmp"]
 # deny_read = ["~/.ssh", "~/.aws"]  # block sensitive paths (use real absolute paths);
                                  # reads stay open elsewhere so the binary still runs
@@ -234,7 +234,7 @@ strict = false                   # hardened bundle: hide_processes + no mach-loo
 # uid = 4294967294               # drop to this uid (nobody); requires running as root
 # gid = 4294967294               # drop to this gid; supplementary groups are cleared
 # chroot = "/path/to/root"       # chroot before exec (root; needs a populated root —
-                                 # impractical on macOS, see FINDINGS.md)
+                                 # impractical on macOS)
 
 [limits]
 # Hard, kernel-enforced (setrlimit):
@@ -363,7 +363,7 @@ fn resolve_source(
         (Some(p), None, None) => load_policy(&p),
         (None, Some(b), None) => oci::load_bundle(&b),
         (None, None, Some(c)) => oci::load_config(&c),
-        // runc-style default: no source given -> use ./config.json if present.
+        // Default: no source given -> use ./config.json if present.
         (None, None, None) => {
             let cwd_cfg = std::path::Path::new("config.json");
             if cwd_cfg.is_file() {
@@ -449,7 +449,7 @@ fn cmd_list(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Stream JSON usage samples until the sandbox exits (à la `runc events`).
+/// Stream JSON usage samples until the sandbox exits.
 fn cmd_events(id: &str, interval: u64) -> Result<()> {
     use std::io::Write;
     let secs = interval.max(1);
@@ -550,7 +550,7 @@ fn cmd_start(id: &str) -> Result<()> {
 /// Run a command under the sandbox's saved policy (same SBPL profile, UID drop,
 /// rlimits), foreground. NOTE: on macOS the exec'd process is independently
 /// confined but NOT joined to the sandbox's process group (cross-session setpgid
-/// is disallowed), so it isn't lifecycle-coupled the way `runc exec` is.
+/// is disallowed), so it isn't lifecycle-coupled the way a group-joined exec is.
 fn cmd_exec(id: &str, command: &[String]) -> Result<()> {
     let s = state::load(id)?;
     if !s.alive() {
