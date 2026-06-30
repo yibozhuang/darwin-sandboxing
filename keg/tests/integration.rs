@@ -303,6 +303,28 @@ fn cp_and_ps_filter() {
 }
 
 #[test]
+fn container_logs_stats_restart() {
+    if !dsbx().exists() {
+        return;
+    }
+    let r = root("ops");
+    let f = dsbxfile(
+        &r,
+        "TAG s:1\nCMD [\"/bin/sh\",\"-c\",\"echo started; sleep 60\"]\nEXEC\n",
+    );
+    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    assert!(keg(&r, &["run", "-d", "--name", "o1", "s:1"])
+        .status
+        .success());
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert!(out(&keg(&r, &["logs", "o1"])).contains("started"));
+    assert!(keg(&r, &["stats", "o1"]).status.success());
+    assert!(keg(&r, &["restart", "o1"]).status.success());
+    assert!(keg(&r, &["kill", "o1", "KILL"]).status.success());
+    assert!(keg(&r, &["rm", "o1", "-f"]).status.success());
+}
+
+#[test]
 fn run_foreground() {
     if !dsbx().exists() {
         return;

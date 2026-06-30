@@ -1,114 +1,53 @@
-# dsbx — a runc-flavored sandbox runtime for macOS
+# darwin-sandboxing
 
-Run a process **bare-metal** (no VM) with isolation and CPU/memory limits, using
-**only public macOS APIs** — no kext, no XNU changes, no special entitlements.
-A familiar runc/docker-style CLI: named sandboxes, a lifecycle, live stats.
+A **sandbox runtime + tooling for macOS**: run any process *bare-metal* (no VM)
+with real isolation and CPU/memory control, using **only public macOS APIs** — no
+kext, no XNU changes, no special entitlements.
 
 macOS has no namespaces or cgroups, so this is an honest approximation:
-confinement via the Seatbelt sandbox + UID drop, resources via `setrlimit` plus
-reactive (poll-and-signal) caps. Run `dsbx features` for the exact can/can't, or
-see `RUNC_PARITY.md` and `FINDINGS.md`.
+confinement via the **Seatbelt** sandbox + UID drop, resources via `setrlimit`
+plus reactive (poll-and-signal) caps. Two crates:
 
-## Install
-
-```sh
-make release        # or: cargo build --release
-./target/release/dsbx --help
-```
+- **[`dsbx/`](dsbx/)** — the **runtime** (the runc/containerd analog). Per-process
+  Seatbelt sandboxing (fs / network / GPU / process-visibility), rlimit + soft
+  CPU/memory caps, a named-sandbox lifecycle (`run`/`exec`/`ps`/`stats`/…), and
+  best-effort OCI bundle import. Pure Rust.
+- **[`keg/`](keg/)** — the **CLI** (the docker analog). Build a workload into an
+  **OCI image**, move it through any registry (a pure-Rust OCI Distribution v2
+  client — no `oras`/`skopeo`/`docker`), and run it as a managed container on dsbx.
 
 ## Quickstart
 
 ```sh
-# 1. Generate a policy, edit it, run it.
-dsbx spec > policy.toml
-dsbx run -p policy.toml
+make release
 
-# 2. Or run detached and manage it like a container.
-id=$(dsbx run -d -p policy.toml)
-dsbx ps $id        # processes in the tree
-dsbx stats $id     # live tree-wide CPU + memory
-dsbx logs $id      # captured output
-dsbx update $id --cpu 25 --memory 268435456   # change limits live
-dsbx exec $id -- /bin/echo hi                 # run under the same confinement
-dsbx kill $id; dsbx delete $id
+# Run a process sandboxed with the runtime directly:
+./target/release/dsbx spec > policy.toml
+./target/release/dsbx run -p policy.toml
+
+# …or build + run it as an image with the CLI:
+./target/release/keg init
+./target/release/keg build -f Dsbxfile
+./target/release/keg run myapp:1
 ```
 
-A minimal `policy.toml`:
+See [`dsbx/README.md`](dsbx/README.md) for the runtime and policy schema, and
+[`keg/README.md`](keg/README.md) for the image/container workflow.
 
-```toml
-command = "/bin/echo"
-args = ["hello"]
+## Layout
 
-[isolation]
-allow_write = ["/tmp"]      # writes are deny-by-default
-allow_network = false       # network/exec also denied by default
-# deny_read  = ["~/.ssh"]   # block specific paths (reads are otherwise open)
-# uid = 4294967294          # drop privileges (needs sudo)
-
-[limits]
-memory_bytes = 536870912    # ~512 MiB (soft, tree-wide)
-cpu_percent  = 50           # 50% of one core (soft, tree-wide)
-cpu_seconds  = 30           # hard cap (RLIMIT_CPU)
 ```
-
-`dsbx spec` documents every field. Use `sudo` when a policy sets `uid`/`gid`/`chroot`.
-
-## OCI bundles (runc-style)
-
-dsbx imports the portable subset of an OCI bundle and warns about the Linux-only
-fields it ignores (namespaces, cgroups, seccomp, devices, mounts, rootfs):
-
-```sh
-dsbx spec --oci > config.json   # OCI config.json
-dsbx run -b .                   # reads ./config.json  (like `runc run`)
+dsbx/        runtime crate (src, examples, RUNC_PARITY.md)
+keg/         image + CLI crate (src, examples)
+FINDINGS.md  running dev log — what we learned building on stock macOS
 ```
-
-## Commands
-
-`run` · `create` · `start` · `exec` · `state` · `list` · `ps` · `stats` ·
-`events` · `logs` · `update` · `pause` · `resume` · `kill` · `delete` · `spec` ·
-`profile` · `features`. `state`/`list` take `--json`; `events` streams JSON.
-State lives under `$DSBX_ROOT` (default `~/.dsbx/<id>/`).
-
-## What it can and can't do
-
-**Enforced (Seatbelt + public APIs):** filesystem-write / network / exec
-confinement; selective read blocking (`deny_read`, `deny_home_reads`);
-**process-visibility isolation** (`hide_processes` — can't see/inspect other
-procs); private per-sandbox `$TMPDIR` (`private_tmp`); a hardened `strict` bundle
-(hide_processes + no mach-lookup); leak-free UID/GID drop; hard rlimits (CPU-sec,
-FDs, stack, nproc, fsize); tree-wide memory + CPU% caps (live-updatable);
-background QoS; clean no-orphan teardown.
-
-**Not possible on macOS:** true namespaces (no private PID/mount/net view — but
-`hide_processes` blocks process *visibility*, the closest approximation); hard
-memory/CPU ceilings (ours are reactive — a process can briefly exceed); chroot
-(works but impractical); checkpoint/restore (needs CRIU). So `dsbx` is a strong
-confinement + resource-control runtime, not a full namespace-isolated container
-runtime. Run `dsbx features` for the exact matrix.
-
-## OCI images ([`keg`](keg/README.md))
-
-The companion `keg` tool packages a dsbx bundle as an **OCI image** and moves
-it through any registry — `build` / `push` / `pull` / `run` — implementing the OCI
-Distribution v2 protocol, image format, and TLS in **pure Rust** (no
-`oras`/`skopeo`/`docker`, no shell-out). Images can be **self-contained** (ship
-their own runtime so `pull && run` needs zero host setup); large assets like model
-weights are pre-fetched at run time and kept out of the image. See
-[`keg/README.md`](keg/README.md) — it's how you'd, e.g., publish a
-sandboxed local LLM others can `keg run <ref>`.
 
 ## Develop
 
 ```sh
-make build      # debug build
-make test       # unit tests
-make verify     # full integration harness (unit tests + behavior)
+make build      # debug build (workspace)
+make test       # unit + integration tests
 make lint       # clippy -D warnings + rustfmt check
-make coverage   # unit-test coverage summary
+make coverage   # coverage summary
 make help       # all targets
 ```
-
-Layout: `policy.rs` (schema) · `sandbox.rs` (SBPL) · `spawn.rs` (fork→sandbox→exec)
-· `monitor.rs` (tree caps, signals, accounting) · `daemon.rs` (detached supervisor)
-· `state.rs` (registry) · `oci.rs` (bundle import) · `sys.rs` (FFI) · `main.rs` (CLI).
