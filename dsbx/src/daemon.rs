@@ -84,7 +84,8 @@ unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bo
         libc::STDERR_FILENO,
     );
 
-    let child_pid = match spawn::spawn(pol) {
+    // First spawn.
+    let mut child_pid = match spawn::spawn(pol) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("dsbx supervisor: spawn failed: {e:#}");
@@ -118,21 +119,54 @@ unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bo
     // Tell the launcher we're up, then supervise to completion.
     signal_ready(wr, true);
 
-    // Serve joined `exec` requests on a control socket (best effort).
+    // Serve joined `exec` requests on a control socket (best effort). `leader`
+    // tracks the current child so exec still targets it after an auto-restart.
     let sock = d.join("control.sock");
+    let leader = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(child_pid));
     if let Ok(exe) = std::env::current_exe() {
-        let (sock2, pjson) = (sock.clone(), d.join("policy.json"));
+        let (sock2, pjson, lead) = (sock.clone(), d.join("policy.json"), leader.clone());
         std::thread::spawn(move || {
-            crate::control::serve(sock2, child_pid, pjson, exe);
+            crate::control::serve(sock2, lead, pjson, exe);
         });
     }
 
-    let outcome = monitor::supervise(
-        child_pid,
-        &pol.limits,
-        start_paused,
-        Some(d.join("policy.json")),
-    );
+    // Supervise; on exit, re-spawn per the restart policy (detached runs only).
+    let mut restarts = 0u32;
+    let outcome = loop {
+        let outcome = monitor::supervise(
+            child_pid,
+            &pol.limits,
+            start_paused && restarts == 0,
+            Some(d.join("policy.json")),
+        );
+        if !crate::policy::should_restart(pol.restart.as_deref(), outcome.code, restarts) {
+            break outcome;
+        }
+        restarts += 1;
+        eprintln!(
+            "[dsbx] {id} exited code={}; restarting (#{restarts}, policy={})",
+            outcome.code,
+            pol.restart.as_deref().unwrap_or("no")
+        );
+        std::thread::sleep(std::time::Duration::from_secs(1)); // simple backoff
+        match spawn::spawn(pol) {
+            Ok(p) => {
+                child_pid = p;
+                leader.store(p, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut s) = state::load(id) {
+                    s.status = "running".to_string();
+                    s.pid = p;
+                    s.exited_at = None;
+                    s.exit_code = None;
+                    let _ = state::save(&s);
+                }
+            }
+            Err(e) => {
+                eprintln!("dsbx supervisor: restart spawn failed: {e:#}");
+                break outcome;
+            }
+        }
+    };
     let _ = std::fs::remove_file(&sock);
 
     // Record the exit (reload in case a command mutated status meanwhile).
@@ -143,7 +177,7 @@ unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bo
         let _ = state::save(&s);
     }
     eprintln!(
-        "[dsbx] {id} exited code={} tree_cpu={:.3}s peak_footprint={}B",
+        "[dsbx] {id} exited code={} tree_cpu={:.3}s peak_footprint={} restarts={restarts}",
         outcome.code, outcome.tree_cpu_s, outcome.peak_footprint
     );
 }

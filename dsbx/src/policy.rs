@@ -24,6 +24,33 @@ pub struct Policy {
     pub isolation: Isolation,
     #[serde(default)]
     pub limits: Limits,
+
+    /// Auto-restart policy for a detached (`run -d`) sandbox, applied by the
+    /// supervisor when the process tree exits: `no` (default), `on-failure[:N]`
+    /// (restart on non-zero exit, up to N times), `always`, `unless-stopped`.
+    #[serde(default)]
+    pub restart: Option<String>,
+}
+
+/// Decide whether the supervisor should re-spawn after an exit, given the
+/// `restart` policy string, the tree's exit code, and how many restarts so far.
+pub fn should_restart(policy: Option<&str>, exit_code: i32, restarts: u32) -> bool {
+    match policy.unwrap_or("no").trim() {
+        "always" | "unless-stopped" => true,
+        p if p.starts_with("on-failure") => {
+            if exit_code == 0 {
+                return false;
+            }
+            match p
+                .strip_prefix("on-failure")
+                .and_then(|r| r.strip_prefix(':'))
+            {
+                Some(n) => n.parse::<u32>().map(|m| restarts < m).unwrap_or(true),
+                None => true,
+            }
+        }
+        _ => false, // "no" or unrecognized
+    }
 }
 
 /// Isolation = the restricted view the process gets. Enforced by Seatbelt
@@ -125,4 +152,27 @@ pub struct Limits {
     /// Run in the background QoS tier (throttled CPU + I/O). Public via setpriority.
     #[serde(default)]
     pub background: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_restart;
+
+    #[test]
+    fn restart_policies() {
+        // "no" / unset / unknown: never restart
+        assert!(!should_restart(None, 1, 0));
+        assert!(!should_restart(Some("no"), 1, 0));
+        assert!(!should_restart(Some("bogus"), 1, 0));
+        // always / unless-stopped: restart regardless of exit code
+        assert!(should_restart(Some("always"), 0, 99));
+        assert!(should_restart(Some("unless-stopped"), 1, 99));
+        // on-failure: only on non-zero, uncapped without :N
+        assert!(should_restart(Some("on-failure"), 1, 100));
+        assert!(!should_restart(Some("on-failure"), 0, 0));
+        // on-failure:N: cap the count
+        assert!(should_restart(Some("on-failure:3"), 1, 2));
+        assert!(!should_restart(Some("on-failure:3"), 1, 3));
+        assert!(!should_restart(Some("on-failure:3"), 0, 0));
+    }
 }

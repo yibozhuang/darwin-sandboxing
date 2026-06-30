@@ -15,11 +15,14 @@ use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 /// Supervisor side: serve exec requests until the socket is removed. Runs in a
-/// dedicated thread; `leader_pgid` is the sandbox group, `policy_json` the saved
-/// policy, `dsbx_exe` this binary (for the helper re-exec).
-pub fn serve(sock_path: PathBuf, leader_pgid: i32, policy_json: PathBuf, dsbx_exe: PathBuf) {
+/// dedicated thread; `leader` holds the *current* sandbox group (it changes when
+/// an auto-restart re-spawns the child), `policy_json` the saved policy, `dsbx_exe`
+/// this binary (for the helper re-exec).
+pub fn serve(sock_path: PathBuf, leader: Arc<AtomicI32>, policy_json: PathBuf, dsbx_exe: PathBuf) {
     let _ = std::fs::remove_file(&sock_path);
     let listener = match UnixListener::bind(&sock_path) {
         Ok(l) => l,
@@ -31,7 +34,13 @@ pub fn serve(sock_path: PathBuf, leader_pgid: i32, policy_json: PathBuf, dsbx_ex
             Err(_) => continue,
         };
         if let Ok((argv, fds)) = recv_request(&mut stream) {
-            let code = spawn_joined(leader_pgid, &policy_json, &dsbx_exe, &argv, fds);
+            let code = spawn_joined(
+                leader.load(Ordering::SeqCst),
+                &policy_json,
+                &dsbx_exe,
+                &argv,
+                fds,
+            );
             for fd in fds {
                 unsafe { libc::close(fd) };
             }

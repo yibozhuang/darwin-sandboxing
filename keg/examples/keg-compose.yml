@@ -1,0 +1,38 @@
+# keg-compose.yml — declare several sandboxes and run them together.
+#   keg compose up            # build (if needed) + start all, in dependency order
+#   keg compose up web        # ...or just web (and its dependencies)
+#   keg compose ps            # status of each service
+#   keg compose logs api      # one service's output
+#   keg compose exec api sh   # run a command inside a service
+#   keg compose restart api / keg compose stop api
+#   keg compose down          # stop + remove them all
+#
+# Each service becomes a managed container named "<project>-<service>".
+# ${VAR} / ${VAR:-default} are interpolated from the environment and a sibling
+# .env file. The project name defaults to this file's directory.
+name: demo
+
+services:
+  # A service built from a Dsbxfile (path relative to this file), then run.
+  # `expose` advertises the port it listens on; because sandboxes share the host
+  # loopback, dependents get API_HOST / API_PORT / API_ADDR (=127.0.0.1:8080)
+  # injected so they can reach it — the macOS-honest form of service discovery.
+  api:
+    build: ./apps/greeter/Dsbxfile
+    network: true
+    expose: 8080
+    env: ["GREETING=${GREETING:-hello}"]
+    # env_file: ["api.env"]      # load KEY=VALUE lines as env
+    # volumes: ["/host/data", "/host/secrets:ro"]
+    # memory: 536870912          # bytes   ·   cpus: 50   # percent of one core
+
+  # A service that runs an already-built image and starts after `api`.
+  worker:
+    image: prebuilt-worker:1
+    depends_on: [api]            # started after api; reads $API_ADDR to reach it
+    network: true
+    restart: on-failure          # no | on-failure[:N] | always | unless-stopped
+    # profiles: [batch]          # only started with: keg compose --profile batch up
+    # command: ["/bin/sh", "-c", "exec myworker --api $API_ADDR"]
+    # isolated: true             # deny host data except the volumes above
+    # strict: true               # hardened lockdown
