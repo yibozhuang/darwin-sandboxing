@@ -1,0 +1,22 @@
+[package]
+name = "fleet"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fleet"
+path = "src/main.rs"
+
+[dependencies]
+fleet-api.workspace = true
+fleet-server.workspace = true
+fleet-agent.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+serde_norway.workspace = true

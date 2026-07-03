@@ -1,0 +1,19 @@
+[package]
+name = "fleet-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fleet-api.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+futures.workspace = true
+ureq.workspace = true
+
+# The real node runtime wraps keg's engine (instance lifecycle over dsbx). Path
+# dep across the workspace boundary; only keg's lib is pulled, not its CLI bin.
+keg = { path = "../../../keg" }
