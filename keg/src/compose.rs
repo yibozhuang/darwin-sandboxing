@@ -35,7 +35,15 @@ pub struct Compose {
     pub name: Option<String>,
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
+    /// Declared networks. Presence enables isolated networking (root): services
+    /// only reach peers that share a network. Empty = flat default network.
+    #[serde(default)]
+    pub networks: BTreeMap<String, NetworkDef>,
 }
+
+/// A network declaration (docker-compose-shaped; options reserved for later).
+#[derive(Deserialize, Default, Clone)]
+pub struct NetworkDef {}
 
 #[derive(Deserialize, Default, Clone)]
 pub struct Service {
@@ -46,6 +54,10 @@ pub struct Service {
     /// Other services that must start before this one.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Networks this service attaches to (must be declared at top level). With
+    /// isolated networking, the service can only reach peers sharing a network.
+    #[serde(default)]
+    pub networks: Vec<String>,
     /// Profiles this service belongs to; if set, it starts only when one of them
     /// is active (`keg compose --profile NAME ...` or COMPOSE_PROFILES).
     #[serde(default)]
@@ -105,6 +117,7 @@ impl Service {
             strict: self.strict,
             show_procs: false,
             restart: self.restart.clone(),
+            uid: None,
         }
     }
 }
@@ -207,8 +220,29 @@ pub fn load(file: &Path) -> Result<Compose> {
                 anyhow::bail!("service '{svc}' depends_on unknown service '{dep}'");
             }
         }
+        for net in &def.networks {
+            if !c.networks.contains_key(net) {
+                anyhow::bail!("service '{svc}' joins undeclared network '{net}' (add it under top-level `networks:`)");
+            }
+        }
     }
     Ok(c)
+}
+
+/// True if the project uses isolated networking (any service attaches to a network).
+fn uses_networks(c: &Compose) -> bool {
+    c.services.values().any(|s| !s.networks.is_empty())
+}
+
+/// Build the network plan from the services' network membership.
+fn net_plan(c: &Compose, project: &str) -> crate::network::Plan {
+    let membership: BTreeMap<String, Vec<String>> = c
+        .services
+        .iter()
+        .filter(|(_, s)| !s.networks.is_empty())
+        .map(|(n, s)| (n.clone(), s.networks.clone()))
+        .collect();
+    crate::network::plan(project, &membership)
 }
 
 fn project_name(c: &Compose, file: &Path) -> String {
@@ -331,6 +365,26 @@ pub fn up(file: &Path, only: &[String], no_cache: bool, active: &[String]) -> Re
     let c = load(file)?;
     let project = project_name(&c, file);
     let ctx = file.parent().filter(|p| !p.as_os_str().is_empty());
+
+    // Isolated networking: provision the pf fabric + per-service uids/IPs (root).
+    let plan = if uses_networks(&c) {
+        if !crate::network::is_root() {
+            anyhow::bail!(
+                "this project declares `networks:` — isolated networking needs root; \
+                 run `sudo keg compose up` (or remove networks for the flat default)"
+            );
+        }
+        let p = net_plan(&c, &project);
+        crate::network::up(&p).context("setting up isolated networks")?;
+        println!(
+            "networks up: {}",
+            p.nets.keys().cloned().collect::<Vec<_>>().join(", ")
+        );
+        Some(p)
+    } else {
+        None
+    };
+
     for svc in up_set(&c, only, active)? {
         let def = &c.services[&svc];
         let image = match (&def.build, &def.image) {
@@ -342,7 +396,26 @@ pub fn up(file: &Path, only: &[String], no_cache: bool, active: &[String]) -> Re
             (None, Some(img)) => img.clone(),
             (None, None) => anyhow::bail!("service '{svc}' needs `image` or `build`"),
         };
-        let opts = full_opts(def, ctx, &discovery_env(&c, def));
+        // Discovery: flat env-based by default; network-scoped when isolated.
+        let discovery = match &plan {
+            Some(p) => net_discovery(&c, p, &svc),
+            None => discovery_env(&c, def),
+        };
+        let mut opts = full_opts(def, ctx, &discovery);
+        if let Some(p) = &plan {
+            let s = &p.svcs[&svc];
+            opts.uid = Some(s.uid);
+            // tell the workload its own IP(s) so it binds the right interface
+            if let Some(ip) = s.ips.values().next() {
+                opts.env.push(format!("KEG_IP={ip}"));
+            }
+            for (net, ip) in &s.ips {
+                opts.env.push(format!(
+                    "KEG_IP_{}={ip}",
+                    net.to_uppercase().replace('-', "_")
+                ));
+            }
+        }
         let name = iname(&project, &svc);
         let _ = instance::remove(&name, true); // re-create on `up`
         instance::create(&name, &image, &opts)
@@ -350,6 +423,21 @@ pub fn up(file: &Path, only: &[String], no_cache: bool, active: &[String]) -> Re
         println!("started {name}  ({image})");
     }
     Ok(())
+}
+
+/// Discovery env for isolated networks: a peer that shares a network is reachable
+/// at its IP on that network; emit `<PEER>_ADDR`/`HOST`/`PORT` (port from `expose`).
+fn net_discovery(c: &Compose, plan: &crate::network::Plan, svc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (peer, ip) in crate::network::shared_peer_ips(plan, svc) {
+        let up = peer.to_uppercase().replace('-', "_");
+        out.push(format!("{up}_HOST={ip}"));
+        if let Some(port) = c.services.get(&peer).and_then(|d| d.expose) {
+            out.push(format!("{up}_PORT={port}"));
+            out.push(format!("{up}_ADDR={ip}:{port}"));
+        }
+    }
+    out
 }
 
 /// Build the images of services that have `build:` (subset or all), without running.
@@ -401,6 +489,9 @@ pub fn config(file: &Path) -> Result<()> {
         if let Some(r) = &def.restart {
             print!("  restart {r}");
         }
+        if !def.networks.is_empty() {
+            print!("  networks {:?}", def.networks);
+        }
         let disco = discovery_env(&c, def);
         if !disco.is_empty() {
             let addrs: Vec<&String> = disco.iter().filter(|e| e.contains("_ADDR=")).collect();
@@ -434,6 +525,11 @@ pub fn down(file: &Path, remove_orphans: bool) -> Result<()> {
             instance::remove(&name, true)?;
             println!("removed {name}");
         }
+    }
+    // Tear down the isolated-network fabric, if any.
+    if uses_networks(&c) && crate::network::is_root() {
+        let _ = crate::network::down(&net_plan(&c, &project));
+        println!("networks down");
     }
     Ok(())
 }
@@ -628,6 +724,7 @@ services:
         let c = Compose {
             name: None,
             services: BTreeMap::new(),
+            networks: BTreeMap::new(),
         };
         assert_eq!(
             project_name(&c, Path::new("/home/me/myapp/keg-compose.yml")),

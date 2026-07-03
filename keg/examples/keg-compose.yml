@@ -12,6 +12,14 @@
 # .env file. The project name defaults to this file's directory.
 name: demo
 
+# Optional: isolated networks (root). Services only reach peers that SHARE a
+# network; cross-network traffic is denied by a pf firewall keyed on a per-service
+# uid (each service also gets a private IP). Needs `sudo keg compose up`; omit
+# `networks:` entirely for the flat default network (no isolation, no root).
+networks:
+  frontend: {}
+  backend: {}
+
 services:
   # A service built from a Dsbxfile (path relative to this file), then run.
   # `expose` advertises the port it listens on; because sandboxes share the host
@@ -19,6 +27,7 @@ services:
   # injected so they can reach it — the macOS-honest form of service discovery.
   api:
     build: ./apps/greeter/Dsbxfile
+    networks: [frontend, backend]  # bridges both; reachable from web and worker
     network: true
     expose: 8080
     env: ["GREETING=${GREETING:-hello}"]
@@ -29,6 +38,7 @@ services:
   # A service that runs an already-built image and starts after `api`.
   worker:
     image: prebuilt-worker:1
+    networks: [backend]          # shares 'backend' with api; cannot reach web
     depends_on: [api]            # started after api; reads $API_ADDR to reach it
     network: true
     restart: on-failure          # no | on-failure[:N] | always | unless-stopped

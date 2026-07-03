@@ -96,12 +96,33 @@ either `build` (a Dsbxfile path) or `image` (a stored/pulled tag), plus the same
 deploy-time controls as `keg run`. `depends_on` orders startup; `restart` re-spawns
 on exit (the dsbx supervisor); `profiles` gate opt-in services.
 
-**Service discovery.** macOS has no per-container network, so there's no DNS
-(`http://api:8080`) and no bridge networks. But sandboxes **share the host
-loopback**, so a service that `expose`s a port is reachable at `127.0.0.1:<port>`
-by any peer. When `worker` depends on `api`, keg injects `API_HOST` / `API_PORT` /
-`API_ADDR` into `worker` — read those instead of hard-coding the address. (Ports
-are a flat, host-global namespace, so two projects can't both use `:8080`.)
+**Service discovery.** Sandboxes **share the host loopback**, so a service that
+`expose`s a port is reachable at `127.0.0.1:<port>` by any peer. When `worker`
+depends on `api`, keg injects `API_HOST` / `API_PORT` / `API_ADDR` into `worker` —
+read those instead of hard-coding the address.
+
+**Isolated networks (root).** Declare `networks:` and attach services to group
+them — a service can only reach peers that **share a network**:
+
+```yaml
+networks:
+  frontend: {}
+  backend:  {}
+services:
+  web:    { image: web:1,    networks: [frontend] }
+  api:    { image: api:1,    networks: [frontend, backend] }  # bridges both
+  db:     { image: db:1,     networks: [backend] }            # web cannot reach it
+```
+
+Each network is a private loopback `/24`; each service gets an IP on every network
+it joins and runs under a dedicated uid. A **`pf` firewall** then blocks each
+service's uid from all other keg networks — so `web`↔`api` and `api`↔`db` work but
+`web`↔`db` is denied (verified). Discovery (`<PEER>_HOST/_ADDR`) is **scoped to
+shared networks**, and `KEG_IP`/`KEG_IP_<NET>` tell a service its own IPs to bind.
+This needs **`sudo keg compose up`** (pf + interfaces + accounts are root-only);
+`down` tears it all down. macOS has no network namespace, so this is *enforcement*
+isolation (a sandbox can't *reach* another network, but shares the host stack) —
+not bridge networks or DNS. Omit `networks:` for the flat default (no root needed).
 
 See [`examples/keg-compose.yml`](examples/keg-compose.yml).
 

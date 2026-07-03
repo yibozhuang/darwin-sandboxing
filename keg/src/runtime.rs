@@ -57,6 +57,8 @@ pub struct RunOpts {
     pub show_procs: bool,       // disable the default process-hiding
     #[serde(default)]
     pub restart: Option<String>, // auto-restart policy (detached): on-failure/always/...
+    #[serde(default)]
+    pub uid: Option<u32>, // drop to this uid (isolated networks; needs root)
 }
 
 fn append_arr(t: &mut toml::Table, key: &str, items: &[String]) {
@@ -96,6 +98,9 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
         .entry("isolation".to_string())
         .or_insert_with(|| toml::Value::Table(Default::default()));
     if let Some(t) = iso.as_table_mut() {
+        if let Some(uid) = o.uid {
+            t.insert("uid".into(), (uid as i64).into());
+        }
         if o.network {
             t.insert("allow_network".into(), true.into());
         }
