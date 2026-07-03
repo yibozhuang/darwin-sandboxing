@@ -631,6 +631,7 @@ fn main() -> Result<()> {
                 strict,
                 show_procs,
                 restart,
+                uid: None,
             };
             if detach {
                 let nm = name.unwrap_or_else(short_id);

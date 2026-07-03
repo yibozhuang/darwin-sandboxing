@@ -21,3 +21,4 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
 serde_norway = "0.9.42"
+libc = "0.2.186"

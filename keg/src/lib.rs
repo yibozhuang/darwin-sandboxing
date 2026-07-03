@@ -9,6 +9,7 @@ pub mod compose;
 pub mod config;
 pub mod image;
 pub mod instance;
+pub mod network;
 pub mod registry;
 pub mod runtime;
 pub mod store;
