@@ -6,6 +6,8 @@
 //! needs no new route. gRPC (agents), the scheduler, controllers, and Raft land in
 //! later phases behind this same store seam.
 
+pub mod events;
+pub mod network;
 pub mod scheduler;
 
 use axum::extract::{Path, Query, State};

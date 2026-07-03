@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 mod keg_runtime;
+mod net;
 mod remote;
 pub use keg_runtime::KegRuntime;
+pub use net::{Assignment, NetManager, NetRef};
 pub use remote::{register_node, RemoteStore};
 
 /// The desired identity of a single sandbox (one replica of an App).
@@ -24,6 +26,8 @@ pub struct SandboxSpec {
     pub namespace: String,
     pub image: String,
     pub env: Vec<String>,
+    /// Dedicated uid for network isolation (assigned when the App is on a Network).
+    pub uid: Option<u32>,
 }
 
 /// A sandbox the runtime currently has on this node.
@@ -56,27 +60,81 @@ fn placement(app: &fleet_api::Object) -> BTreeMap<String, String> {
 /// here, and report the node's sandbox count. Idempotent. The scheduler (control
 /// plane) owns App placement + status; the agent only runs its share and owns its
 /// own Node's status — so there are no multi-writer conflicts across nodes.
-pub async fn reconcile(store: &Arc<dyn Store>, rt: &dyn Runtime, node: &str) -> anyhow::Result<usize> {
+pub async fn reconcile(
+    store: &Arc<dyn Store>,
+    rt: &dyn Runtime,
+    node: &str,
+    net: &mut NetManager,
+) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
     let mut actions = 0;
 
-    // Replicas the scheduler assigned to this node -> how to run them.
+    // Network CIDRs allocated by the control plane (network name -> "127.30.k.0/24").
+    let cidrs: BTreeMap<String, String> = store
+        .list("Network", None)
+        .await?
+        .items
+        .iter()
+        .filter_map(|n| {
+            Some((
+                n.metadata.name.clone(),
+                n.status.get("cidr")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+
+    // Replicas the scheduler assigned to this node -> how to run them, plus each
+    // one's networks (for isolation).
     let mut desired: BTreeMap<String, SandboxSpec> = BTreeMap::new();
+    let mut desired_nets: BTreeMap<String, Vec<NetRef>> = BTreeMap::new();
     for app in &apps.items {
         let spec: AppSpec = serde_json::from_value(app.spec.clone()).unwrap_or_default();
         for (replica, home) in placement(app) {
-            if home == node {
-                desired.insert(
-                    replica.clone(),
-                    SandboxSpec {
-                        name: replica,
-                        app: app.metadata.name.clone(),
-                        namespace: app.metadata.namespace.clone(),
-                        image: spec.image.clone(),
-                        env: spec.env.clone(),
-                    },
-                );
+            if home != node {
+                continue;
+            }
+            desired.insert(
+                replica.clone(),
+                SandboxSpec {
+                    name: replica.clone(),
+                    app: app.metadata.name.clone(),
+                    namespace: app.metadata.namespace.clone(),
+                    image: spec.image.clone(),
+                    env: spec.env.clone(),
+                    uid: None,
+                },
+            );
+            let nets: Vec<NetRef> = spec
+                .networks
+                .iter()
+                .filter_map(|n| {
+                    cidrs.get(n).map(|c| NetRef {
+                        network: n.clone(),
+                        cidr: c.clone(),
+                    })
+                })
+                .collect();
+            if !nets.is_empty() {
+                desired_nets.insert(replica, nets);
+            }
+        }
+    }
+
+    // Allocate + program network isolation (root; no-op otherwise), then stamp each
+    // networked sandbox with its dedicated uid + IP env so it runs isolated.
+    net.reconcile_alloc(&desired_nets);
+    if let Err(e) = net.apply() {
+        tracing::warn!("applying network isolation: {e:#}");
+    }
+    for (name, spec) in desired.iter_mut() {
+        if let Some(a) = net.assignment(name) {
+            spec.uid = Some(a.uid);
+            if let Some(ip) = a.ips.values().next() {
+                spec.env.push(format!("KEG_IP={ip}"));
+            }
+            for (netn, ip) in &a.ips {
+                spec.env.push(format!("KEG_IP_{}={ip}", netn.to_uppercase().replace('-', "_")));
             }
         }
     }
@@ -124,6 +182,7 @@ pub async fn run(store: Arc<dyn Store>, rt: Arc<dyn Runtime>, node: String, resy
     use futures::StreamExt;
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);
+    let mut net = NetManager::new();
     tracing::info!(node = %node, "agent reconcile loop started");
     loop {
         tokio::select! {
@@ -132,12 +191,13 @@ pub async fn run(store: Arc<dyn Store>, rt: Arc<dyn Runtime>, node: String, resy
                 if ev.is_none() { tracing::warn!("App watch closed; stopping reconcile loop"); break; }
             }
         }
-        match reconcile(&store, rt.as_ref(), &node).await {
+        match reconcile(&store, rt.as_ref(), &node, &mut net).await {
             Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile error: {e:#}"),
         }
     }
+    net.teardown();
 }
 
 /// In-memory runtime for tests: tracks a set of "running" sandboxes.
@@ -206,19 +266,19 @@ mod tests {
         ensure_node(&store, "node-a").await;
 
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a").await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 2);
 
         place_app(&store, "web", 3, "node-a").await;
-        reconcile(&store, &rt, "node-a").await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 3);
 
         place_app(&store, "web", 1, "node-a").await;
-        reconcile(&store, &rt, "node-a").await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 1);
 
         store.delete("App", "default", "web").await.unwrap();
-        reconcile(&store, &rt, "node-a").await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 0);
     }
 
@@ -239,7 +299,7 @@ mod tests {
         obj.status = serde_json::json!({ "replicas": 2, "placement": placement });
         store.create(obj).await.unwrap();
 
-        reconcile(&store, &rt, "node-a").await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
         let running = rt.list().await;
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].name, "web-0", "node-a runs only its placed replica");
@@ -251,7 +311,7 @@ mod tests {
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a").await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
         let n = store.get("Node", "default", "node-a").await.unwrap();
         assert_eq!(n.status["sandbox_count"], 2);
         assert!(n.status.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0) > 0);
@@ -263,7 +323,7 @@ mod tests {
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
         place_app(&store, "api", 2, "node-a").await;
-        assert_eq!(reconcile(&store, &rt, "node-a").await.unwrap(), 2);
-        assert_eq!(reconcile(&store, &rt, "node-a").await.unwrap(), 0);
+        assert_eq!(reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap(), 2);
+        assert_eq!(reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap(), 0);
     }
 }

@@ -53,13 +53,23 @@ pub trait Store: Send + Sync + 'static {
     fn watch(&self, kind: &str) -> WatchStream;
 }
 
-/// In-memory store: a sorted map + a broadcast bus for watches. Not durable;
-/// swapped for the Raft-backed store in P2. Historical replay ("watch since rV")
-/// arrives with the Raft change log — this backend tails live changes only.
+/// In-memory store: a sorted map + a broadcast bus for watches. Optionally durable
+/// via a disk snapshot (P2a) — every mutation writes an atomic snapshot, loaded on
+/// start, so the control plane survives restarts. Full Raft HA (P2b) reuses this
+/// snapshot shape as its state-machine snapshot. Watches tail live changes only;
+/// historical replay ("watch since rV") arrives with the Raft change log.
 pub struct MemoryStore {
     data: RwLock<BTreeMap<Key, Object>>,
     rev: AtomicU64,
     bus: broadcast::Sender<WatchEvent>,
+    /// If set, every mutation snapshots to this file.
+    persist: Option<std::path::PathBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    rev: u64,
+    objects: Vec<Object>,
 }
 
 impl Default for MemoryStore {
@@ -69,6 +79,7 @@ impl Default for MemoryStore {
             data: RwLock::new(BTreeMap::new()),
             rev: AtomicU64::new(0),
             bus,
+            persist: None,
         }
     }
 }
@@ -76,6 +87,40 @@ impl Default for MemoryStore {
 impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Open a durable store at `path`, loading any existing snapshot. Every mutation
+    /// thereafter is persisted.
+    pub fn open(path: std::path::PathBuf) -> Self {
+        let mut s = Self::default();
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(snap) = serde_json::from_slice::<Snapshot>(&bytes) {
+                let mut data = s.data.write().unwrap();
+                for o in snap.objects {
+                    data.insert(o.key(), o);
+                }
+                s.rev.store(snap.rev, Ordering::SeqCst);
+            }
+        }
+        s.persist = Some(path);
+        s
+    }
+
+    /// Atomically snapshot the store to disk (temp file + rename). Best-effort.
+    fn snapshot(&self, data: &BTreeMap<Key, Object>) {
+        let Some(path) = &self.persist else {
+            return;
+        };
+        let snap = Snapshot {
+            rev: self.rev.load(Ordering::SeqCst),
+            objects: data.values().cloned().collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
     }
 
     fn next_rev(&self) -> u64 {
@@ -108,6 +153,7 @@ impl Store for MemoryStore {
         obj.metadata.resource_version = self.next_rev();
         obj.metadata.creation_timestamp = Some(Self::now());
         data.insert(key, obj.clone());
+        self.snapshot(&data);
         let _ = self.bus.send(WatchEvent::Added(obj.clone()));
         Ok(obj)
     }
@@ -167,6 +213,7 @@ impl Store for MemoryStore {
         obj.metadata.creation_timestamp = existing.metadata.creation_timestamp.clone();
         obj.metadata.resource_version = self.next_rev();
         data.insert(key, obj.clone());
+        self.snapshot(&data);
         let _ = self.bus.send(WatchEvent::Modified(obj.clone()));
         Ok(obj)
     }
@@ -177,16 +224,14 @@ impl Store for MemoryStore {
             namespace: namespace.into(),
             name: name.into(),
         };
-        let removed =
-            self.data
-                .write()
-                .unwrap()
-                .remove(&key)
-                .ok_or_else(|| StoreError::NotFound {
-                    kind: kind.into(),
-                    namespace: namespace.into(),
-                    name: name.into(),
-                })?;
+        let mut data = self.data.write().unwrap();
+        let removed = data.remove(&key).ok_or_else(|| StoreError::NotFound {
+            kind: kind.into(),
+            namespace: namespace.into(),
+            name: name.into(),
+        })?;
+        self.snapshot(&data);
+        drop(data);
         let _ = self.bus.send(WatchEvent::Deleted(removed.clone()));
         Ok(removed)
     }
@@ -230,6 +275,33 @@ mod tests {
         // delete
         s.delete("App", "default", "web").await.unwrap();
         assert!(s.get("App", "default", "web").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn persistence_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("fleet-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+
+        {
+            let s = MemoryStore::open(path.clone());
+            s.create(Object::new("App", "web")).await.unwrap();
+            let mut api = s.create(Object::new("App", "api")).await.unwrap();
+            api.spec = serde_json::json!({ "image": "api:1" });
+            s.update(api).await.unwrap();
+        }
+        // Reopen from disk: state is intact, revision preserved.
+        let s2 = MemoryStore::open(path.clone());
+        let list = s2.list("App", None).await.unwrap();
+        assert_eq!(list.items.len(), 2, "objects survived a restart");
+        assert_eq!(s2.get("App", "default", "api").await.unwrap().spec["image"], "api:1");
+        assert!(list.resource_version >= 3, "revision counter persisted");
+        // a new mutation continues from the persisted revision (monotonic)
+        let n = s2.create(Object::new("App", "third")).await.unwrap();
+        assert!(n.metadata.resource_version > 3);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

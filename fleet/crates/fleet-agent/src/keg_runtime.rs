@@ -50,6 +50,7 @@ impl Runtime for KegRuntime {
         let r = tokio::task::spawn_blocking(move || {
             let opts = RunOpts {
                 env: s.env.clone(),
+                uid: s.uid,
                 ..Default::default()
             };
             keg::instance::create(&s.name, &s.image, &opts).map(|_| ())

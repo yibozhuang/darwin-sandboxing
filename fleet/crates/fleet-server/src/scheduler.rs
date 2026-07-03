@@ -52,6 +52,16 @@ pub async fn schedule(store: &Arc<dyn Store>) -> anyhow::Result<usize> {
             let mut nn = n.clone();
             nn.status["ready"] = serde_json::json!(false);
             let _ = store.update(nn).await;
+            crate::events::emit(
+                store,
+                "Warning",
+                "NodeNotReady",
+                "Node",
+                &n.metadata.name,
+                "default",
+                "node heartbeat expired; rescheduling its replicas",
+            )
+            .await;
         }
     }
 
@@ -90,15 +100,26 @@ pub async fn schedule(store: &Arc<dyn Store>) -> anyhow::Result<usize> {
             }
         }
 
+        let placed = placement.len();
         let new_status = serde_json::json!({
             "replicas": spec.replicas,
-            "readyReplicas": placement.len(),
+            "readyReplicas": placed,
             "placement": placement,
         });
         if app.status != new_status {
             let mut a: Object = app.clone();
             a.status = new_status;
             let _ = store.update(a).await; // conflicts resolve next pass
+            crate::events::emit(
+                store,
+                "Normal",
+                "Scheduled",
+                "App",
+                name,
+                &app.metadata.namespace,
+                &format!("placed {placed} replica(s) across {} node(s)", ready_nodes.len().max(1)),
+            )
+            .await;
             changed += 1;
         }
     }
