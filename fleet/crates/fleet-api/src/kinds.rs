@@ -22,16 +22,17 @@ pub struct KindInfo {
     pub plural: String,
 }
 
-/// The built-in kinds. Extended at runtime by ResourceDefinitions later.
-pub fn registry() -> Vec<KindInfo> {
-    fn k(kind: &str, plural: &str, namespaced: bool) -> KindInfo {
-        KindInfo {
-            kind: kind.into(),
-            api_version: "core/v1".into(),
-            namespaced,
-            plural: plural.into(),
-        }
+fn k(kind: &str, plural: &str, namespaced: bool) -> KindInfo {
+    KindInfo {
+        kind: kind.into(),
+        api_version: "core/v1".into(),
+        namespaced,
+        plural: plural.into(),
     }
+}
+
+/// The compiled-in kinds.
+fn builtins() -> Vec<KindInfo> {
     vec![
         k("Namespace", "namespaces", false),
         k("Node", "nodes", false),
@@ -39,7 +40,30 @@ pub fn registry() -> Vec<KindInfo> {
         k("Service", "services", true),
         k("Network", "networks", true),
         k("Event", "events", true),
+        k("ResourceDefinition", "resourcedefinitions", false),
     ]
+}
+
+/// Runtime-registered kinds (from ResourceDefinitions, or synced from the server).
+fn custom() -> &'static std::sync::RwLock<Vec<KindInfo>> {
+    static C: std::sync::OnceLock<std::sync::RwLock<Vec<KindInfo>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Register a runtime kind (idempotent by plural). This is how a custom resource
+/// becomes routable + discoverable without recompiling.
+pub fn register(info: KindInfo) {
+    let mut c = custom().write().unwrap();
+    if !c.iter().any(|x| x.plural == info.plural) && !builtins().iter().any(|x| x.plural == info.plural) {
+        c.push(info);
+    }
+}
+
+/// All known kinds: built-ins + runtime-registered.
+pub fn registry() -> Vec<KindInfo> {
+    let mut v = builtins();
+    v.extend(custom().read().unwrap().iter().cloned());
+    v
 }
 
 /// Look up a kind by its case-insensitive plural or singular name.
@@ -48,6 +72,15 @@ pub fn resolve(name: &str) -> Option<KindInfo> {
     registry()
         .into_iter()
         .find(|k| k.plural == n || k.kind.to_ascii_lowercase() == n)
+}
+
+/// The spec of a ResourceDefinition — enough to route + scope a custom kind.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ResourceDefinitionSpec {
+    pub kind: String,
+    pub plural: String,
+    #[serde(default)]
+    pub namespaced: bool,
 }
 
 // ---- typed built-in specs (P0 subset; grow per phase) ----
@@ -88,6 +121,16 @@ pub struct AppSpec {
 
 fn one() -> u32 {
     1
+}
+
+/// A Service: a stable name for an App's replicas. The service controller keeps
+/// `status.endpoints` in sync with where the replicas actually run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ServiceSpec {
+    /// The App whose replicas back this service.
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
 }
 
 impl Resources {

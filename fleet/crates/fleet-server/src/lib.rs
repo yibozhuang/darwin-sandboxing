@@ -6,9 +6,17 @@
 //! needs no new route. gRPC (agents), the scheduler, controllers, and Raft land in
 //! later phases behind this same store seam.
 
+pub mod crd;
+pub mod dns;
 pub mod events;
+pub mod liveness;
+pub mod namespace;
 pub mod network;
+pub mod raft;
 pub mod scheduler;
+pub mod service;
+pub mod tls;
+pub mod ui;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -25,33 +33,176 @@ use tokio_stream::StreamExt;
 #[derive(Clone)]
 pub struct ApiState {
     pub store: Arc<dyn Store>,
+    pub liveness: liveness::Liveness,
 }
 
-/// Build the apiserver router over a store backend.
+/// Build the apiserver router over a store backend (fresh liveness tracker).
 pub fn router(store: Arc<dyn Store>) -> Router {
+    router_with(store, liveness::Liveness::default())
+}
+
+/// Build the router sharing an existing liveness tracker, so the scheduler and the
+/// `/heartbeat` handler observe the same node liveness.
+pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Router {
     Router::new()
+        .route("/", get(crate::ui::index))
         .route("/healthz", get(|| async { "ok" }))
+        .route("/metrics", get(metrics))
+        .route("/heartbeat", axum::routing::post(heartbeat))
         .route("/api/v1/kinds", get(list_kinds))
         .route("/api/v1/:plural", get(list_or_watch).post(create))
         .route(
             "/api/v1/:plural/:namespace/:name",
             get(get_one).put(update).delete(delete_one),
         )
-        .with_state(ApiState { store })
+        .with_state(ApiState { store, liveness })
+}
+
+#[derive(Deserialize)]
+struct Heartbeat {
+    node: String,
+    #[serde(default)]
+    sandbox_count: u64,
+}
+
+/// Record a node heartbeat in memory (never the durable store).
+async fn heartbeat(State(st): State<ApiState>, Json(hb): Json<Heartbeat>) -> impl IntoResponse {
+    st.liveness.record(&hb.node, hb.sandbox_count);
+    StatusCode::OK
 }
 
 /// Serve the apiserver on `addr` until the process exits.
 pub async fn serve(addr: &str, store: Arc<dyn Store>) -> anyhow::Result<()> {
+    serve_with(addr, store, None, None, None, liveness::Liveness::default()).await
+}
+
+/// TLS material for the apiserver. `client_ca` present => mutual TLS required.
+pub struct TlsOpts {
+    pub cert: std::path::PathBuf,
+    pub key: std::path::PathBuf,
+    pub client_ca: Option<std::path::PathBuf>,
+}
+
+/// A token's access level. Admin may mutate; Viewer is read-only (GET).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role {
+    Admin,
+    Viewer,
+}
+
+/// API access control: bearer token -> role. Empty means no auth (open).
+#[derive(Clone, Default)]
+pub struct AuthConfig {
+    tokens: std::collections::HashMap<String, Role>,
+}
+
+impl AuthConfig {
+    pub fn new(admin: impl IntoIterator<Item = String>, viewer: impl IntoIterator<Item = String>) -> Self {
+        let mut tokens = std::collections::HashMap::new();
+        for t in admin {
+            tokens.insert(t, Role::Admin);
+        }
+        for t in viewer {
+            tokens.entry(t).or_insert(Role::Viewer);
+        }
+        AuthConfig { tokens }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+}
+
+/// Serve the apiserver, optionally merging an extra router (e.g. the Raft RPC
+/// endpoints in multi-node mode). When `token` is set, `/api/v1/*` requires a
+/// matching `Authorization: Bearer <token>` (the dashboard, `/healthz`, and inter-
+/// node `/raft/*` stay open; inter-node mTLS is tracked separately).
+pub async fn serve_with(
+    addr: &str,
+    store: Arc<dyn Store>,
+    extra: Option<Router>,
+    auth_cfg: Option<AuthConfig>,
+    tls: Option<TlsOpts>,
+    liveness: liveness::Liveness,
+) -> anyhow::Result<()> {
+    let mut app = router_with(store, liveness);
+    if let Some(r) = extra {
+        app = app.merge(r);
+    }
+    if let Some(cfg) = auth_cfg.filter(|c| !c.is_empty()) {
+        let n = cfg.tokens.len();
+        app = app.layer(axum::middleware::from_fn_with_state(Arc::new(cfg), auth));
+        tracing::info!(tokens = n, "API token auth + RBAC enabled");
+    }
+    if let Some(t) = tls {
+        return crate::tls::serve_tls(addr, app, &t.cert, &t.key, t.client_ca.as_deref()).await;
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "fleet apiserver listening");
-    axum::serve(listener, router(store)).await?;
+    axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Enforce token auth + RBAC on `/api/v1/*`; leaves the dashboard, health, and Raft
+/// RPCs open. A Viewer token may only read (GET); mutations require Admin.
+async fn auth(
+    State(cfg): State<Arc<AuthConfig>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    if path == "/" || path == "/healthz" || path == "/metrics" || path.starts_with("/raft/") {
+        return next.run(req).await;
+    }
+    let role = req
+        .headers()
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(str::trim)
+        .and_then(|t| cfg.tokens.get(t).copied());
+    match role {
+        None => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        Some(Role::Admin) => next.run(req).await,
+        Some(Role::Viewer) if req.method() == axum::http::Method::GET => next.run(req).await,
+        Some(Role::Viewer) => {
+            (StatusCode::FORBIDDEN, "forbidden: read-only token").into_response()
+        }
+    }
 }
 
 // ---- discovery ----
 
 async fn list_kinds() -> impl IntoResponse {
     Json(registry())
+}
+
+/// Prometheus text-format metrics — cluster-wide gauges from the store. Open (like
+/// `/healthz`) so scrapers don't need a token; only aggregate counts, no payloads.
+async fn metrics(State(st): State<ApiState>) -> impl IntoResponse {
+    let apps = st.store.list("App", None).await.map(|l| l.items).unwrap_or_default();
+    let nodes = st.store.list("Node", None).await.map(|l| l.items).unwrap_or_default();
+    let services = st.store.list("Service", None).await.map(|l| l.items.len()).unwrap_or(0);
+    let events = st.store.list("Event", None).await.map(|l| l.items.len()).unwrap_or(0);
+
+    let ready = nodes.iter().filter(|n| n.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false)).count();
+    let sandboxes: u64 = nodes.iter().filter_map(|n| n.status.get("sandbox_count").and_then(|v| v.as_u64())).sum();
+    let desired: u64 = apps.iter().filter_map(|a| a.status.get("replicas").and_then(|v| v.as_u64())).sum();
+    let running: u64 = apps.iter().filter_map(|a| a.status.get("readyReplicas").and_then(|v| v.as_u64())).sum();
+
+    let mut b = String::new();
+    let g = |b: &mut String, name: &str, help: &str, v: u64| {
+        b.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n"));
+    };
+    g(&mut b, "fleet_apps", "Number of Apps", apps.len() as u64);
+    g(&mut b, "fleet_services", "Number of Services", services as u64);
+    g(&mut b, "fleet_events", "Number of Events", events as u64);
+    g(&mut b, "fleet_replicas_desired", "Desired App replicas", desired);
+    g(&mut b, "fleet_replicas_ready", "Placed/ready App replicas", running);
+    g(&mut b, "fleet_sandboxes", "Running sandboxes across nodes", sandboxes);
+    b.push_str("# HELP fleet_nodes Nodes by readiness\n# TYPE fleet_nodes gauge\n");
+    b.push_str(&format!("fleet_nodes{{state=\"ready\"}} {ready}\n"));
+    b.push_str(&format!("fleet_nodes{{state=\"notready\"}} {}\n", nodes.len() - ready));
+    ([("content-type", "text/plain; version=0.0.4")], b)
 }
 
 // ---- helpers ----

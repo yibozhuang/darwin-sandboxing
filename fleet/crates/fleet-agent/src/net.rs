@@ -41,6 +41,8 @@ pub struct NetManager {
     assignments: BTreeMap<String, Assignment>, // sandbox name -> assignment
     used_uids: BTreeSet<u32>,
     used_hosts: BTreeMap<String, BTreeSet<u8>>, // network -> used host octets
+    applied_accounts: BTreeSet<String>,         // OS accounts created last apply
+    applied_ips: BTreeSet<String>,              // lo0 aliases created last apply
     pf_hooked: bool,
     pf_was_enabled: bool,
 }
@@ -133,12 +135,29 @@ impl NetManager {
         if !keg::network::is_root() {
             return Ok(());
         }
+        // Current desired accounts + aliases.
+        let cur_accounts: BTreeSet<String> =
+            self.assignments.values().map(|a| a.account.clone()).collect();
+        let cur_ips: BTreeSet<String> = self
+            .assignments
+            .values()
+            .flat_map(|a| a.ips.values().cloned())
+            .collect();
+        // GC accounts/aliases for sandboxes that are gone.
+        for acct in self.applied_accounts.difference(&cur_accounts) {
+            let _ = run("dscl", &[".", "-delete", &format!("/Users/{acct}")]);
+        }
+        for ip in self.applied_ips.difference(&cur_ips) {
+            let _ = run("ifconfig", &["lo0", "-alias", ip]);
+        }
         for a in self.assignments.values() {
             ensure_account(&a.account, a.uid);
             for ip in a.ips.values() {
                 let _ = run("ifconfig", &["lo0", "alias", ip, "up"]);
             }
         }
+        self.applied_accounts = cur_accounts;
+        self.applied_ips = cur_ips;
         if !self.pf_hooked {
             self.pf_was_enabled = pf_enabled();
             self.pf_hooked = true;
@@ -176,6 +195,30 @@ impl NetManager {
 
 fn host_octet(ip: &str) -> Option<u8> {
     ip.rsplit('.').next()?.parse().ok()
+}
+
+/// Install a macOS scoped resolver so `*.fleet` lookups (from the host and its
+/// shared-network sandboxes) go to the cluster DNS at `dns_addr` ("ip:port"). Root;
+/// a no-op otherwise.
+pub fn install_resolver(dns_addr: &str) {
+    if !keg::network::is_root() {
+        tracing::warn!("not root; skipping /etc/resolver/fleet (sandboxes won't auto-resolve *.fleet)");
+        return;
+    }
+    let Some((ip, port)) = dns_addr.rsplit_once(':') else {
+        return;
+    };
+    let _ = std::fs::create_dir_all("/etc/resolver");
+    if std::fs::write("/etc/resolver/fleet", format!("nameserver {ip}\nport {port}\n")).is_ok() {
+        tracing::info!(dns = dns_addr, "installed /etc/resolver/fleet (*.fleet -> cluster DNS)");
+    }
+}
+
+/// Remove the scoped resolver (call on agent shutdown). Root.
+pub fn remove_resolver() {
+    if keg::network::is_root() {
+        let _ = std::fs::remove_file("/etc/resolver/fleet");
+    }
 }
 
 fn run(cmd: &str, args: &[&str]) -> std::io::Result<std::process::ExitStatus> {

@@ -12,10 +12,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 mod keg_runtime;
+mod logserver;
 mod net;
 mod remote;
 pub use keg_runtime::KegRuntime;
-pub use net::{Assignment, NetManager, NetRef};
+pub use logserver::serve_logs;
+pub use net::{install_resolver, remove_resolver, Assignment, NetManager, NetRef};
 pub use remote::{register_node, RemoteStore};
 
 /// The desired identity of a single sandbox (one replica of an App).
@@ -35,6 +37,7 @@ pub struct SandboxSpec {
 pub struct Running {
     pub name: String,
     pub app: String,
+    pub image: String,
     pub ready: bool,
 }
 
@@ -121,6 +124,35 @@ pub async fn reconcile(
         }
     }
 
+    // Service discovery: inject every service's endpoints as env, so a sandbox can
+    // reach peers by name (<SVC>_ENDPOINTS, plus <SVC>_SERVICE_HOST/PORT for the
+    // first). Static at start time; live/DNS-based discovery is a later add.
+    let mut disco: Vec<String> = Vec::new();
+    for svc in &store.list("Service", None).await?.items {
+        let key = svc.metadata.name.to_uppercase().replace('-', "_");
+        let eps: Vec<String> = svc
+            .status
+            .get("endpoints")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.get("address").and_then(|x| x.as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if eps.is_empty() {
+            continue;
+        }
+        disco.push(format!("{key}_ENDPOINTS={}", eps.join(",")));
+        if let Some((host, port)) = eps[0].rsplit_once(':') {
+            disco.push(format!("{key}_SERVICE_HOST={host}"));
+            disco.push(format!("{key}_SERVICE_PORT={port}"));
+        }
+    }
+    for spec in desired.values_mut() {
+        spec.env.extend(disco.iter().cloned());
+    }
+
     // Allocate + program network isolation (root; no-op otherwise), then stamp each
     // networked sandbox with its dedicated uid + IP env so it runs isolated.
     net.reconcile_alloc(&desired_nets);
@@ -154,19 +186,30 @@ pub async fn reconcile(
         }
     }
 
-    // Heartbeat + report this node's sandbox count on its own Node object (single
-    // writer). The heartbeat advances each cycle so the scheduler can detect a dead
-    // node (stale heartbeat) and reschedule its replicas. Bounded by the tick, so
-    // this is a heartbeat cadence, not a hot loop.
-    let count = rt.list().await.len() as u64;
-    if let Ok(mut n) = store.get("Node", "default", node).await {
-        n.status["sandbox_count"] = serde_json::json!(count);
-        n.status["ready"] = serde_json::json!(true);
-        n.status["heartbeat"] = serde_json::json!(now_secs());
-        let _ = store.update(n).await;
+    // Rolling update: if a running replica's image no longer matches the App's spec,
+    // recreate it (stop now -> started fresh next reconcile). At most one outdated
+    // replica per App per pass, so an update rolls rather than dropping everything.
+    let mut rolled: HashSet<String> = HashSet::new();
+    for r in &running {
+        if let Some(spec) = desired.get(&r.name) {
+            if r.image != spec.image && !rolled.contains(&r.app) {
+                rt.stop(&r.name).await?;
+                rolled.insert(r.app.clone());
+                actions += 1;
+            }
+        }
     }
+
+    // NB: heartbeats no longer touch the durable store — the run loop reports this
+    // node's liveness out-of-band (see `Heartbeat`), so at scale (§14) 5K nodes'
+    // per-tick heartbeats never become 5K Raft/disk writes.
     Ok(actions)
 }
+
+/// How the run loop reports this node's liveness each tick (node name + sandbox
+/// count). A remote agent POSTs `/heartbeat`; an in-process agent records to the
+/// control plane's in-memory liveness directly.
+pub type Heartbeat = Arc<dyn Fn(String, u64) + Send + Sync>;
 
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
@@ -178,25 +221,49 @@ pub fn now_secs() -> u64 {
 
 /// Run the reconcile loop: react to App changes immediately, and resync on a tick
 /// (belt-and-suspenders against missed events / crashes).
-pub async fn run(store: Arc<dyn Store>, rt: Arc<dyn Runtime>, node: String, resync: std::time::Duration) {
+pub async fn run(
+    store: Arc<dyn Store>,
+    rt: Arc<dyn Runtime>,
+    node: String,
+    resync: std::time::Duration,
+    heartbeat: Heartbeat,
+) {
     use futures::StreamExt;
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);
     let mut net = NetManager::new();
+    // Shutdown signals: restore networking (pf/accounts/aliases) on a clean exit.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     tracing::info!(node = %node, "agent reconcile loop started");
     loop {
+        let term = async {
+            match sigterm.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _ = tick.tick() => {}
             ev = watch.next() => {
                 if ev.is_none() { tracing::warn!("App watch closed; stopping reconcile loop"); break; }
             }
+            _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
+            _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
         match reconcile(&store, rt.as_ref(), &node, &mut net).await {
             Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile error: {e:#}"),
         }
+        // Report liveness out-of-band (off the durable store). Offloaded so a slow
+        // heartbeat POST never stalls the reconcile loop.
+        let count = rt.list().await.len() as u64;
+        let (hb, n) = (heartbeat.clone(), node.clone());
+        tokio::task::spawn_blocking(move || hb(n, count));
     }
+    tracing::info!(node = %node, "restoring node networking");
     net.teardown();
 }
 
@@ -215,6 +282,7 @@ impl Runtime for MockRuntime {
         self.running.lock().unwrap().push(Running {
             name: spec.name.clone(),
             app: spec.app.clone(),
+            image: spec.image.clone(),
             ready: true,
         });
         Ok(())
@@ -282,6 +350,48 @@ mod tests {
         assert_eq!(rt.list().await.len(), 0);
     }
 
+    /// Place an App on `node` with an explicit image (for update tests).
+    async fn place_app_img(store: &Arc<dyn Store>, name: &str, replicas: u32, node: &str, image: &str) {
+        let placement: BTreeMap<String, String> = (0..replicas)
+            .map(|i| (format!("{name}-{i}"), node.to_string()))
+            .collect();
+        let mut obj = Object::new("App", name).with_spec(&AppSpec {
+            image: image.into(),
+            replicas,
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": replicas, "placement": placement });
+        if let Ok(mut cur) = store.get("App", "default", name).await {
+            cur.spec = obj.spec;
+            cur.status = obj.status;
+            store.update(cur).await.unwrap();
+        } else {
+            store.create(obj).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn image_change_rolls_replicas_one_at_a_time() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let rt = MockRuntime::default();
+        ensure_node(&store, "node-a").await;
+        place_app_img(&store, "web", 3, "node-a", "web:1").await;
+
+        let mut net = NetManager::new();
+        reconcile(&store, &rt, "node-a", &mut net).await.unwrap();
+        assert_eq!(rt.list().await.iter().filter(|r| r.image == "web:1").count(), 3);
+
+        // update the image -> replicas roll one per reconcile, never all-down
+        place_app_img(&store, "web", 3, "node-a", "web:2").await;
+        for _ in 0..6 {
+            reconcile(&store, &rt, "node-a", &mut net).await.unwrap();
+            assert!(rt.list().await.len() >= 2, "at least 2 replicas stay up during the roll");
+        }
+        let imgs: Vec<String> = rt.list().await.into_iter().map(|r| r.image).collect();
+        assert_eq!(imgs.len(), 3);
+        assert!(imgs.iter().all(|i| i == "web:2"), "all replicas updated to web:2");
+    }
+
     #[tokio::test]
     async fn agent_runs_only_replicas_placed_on_it() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
@@ -306,15 +416,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agent_heartbeats_and_reports_its_node() {
+    async fn reconcile_does_not_write_the_node_status() {
+        // Heartbeats moved off the durable store (§14): reconcile runs the placed
+        // sandboxes but must NOT touch the Node object (that's per-tick churn the
+        // run loop now reports out-of-band via the Heartbeat callback).
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
+        let before = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
         place_app(&store, "web", 2, "node-a").await;
         reconcile(&store, &rt, "node-a", &mut NetManager::new()).await.unwrap();
-        let n = store.get("Node", "default", "node-a").await.unwrap();
-        assert_eq!(n.status["sandbox_count"], 2);
-        assert!(n.status.get("heartbeat").and_then(|v| v.as_u64()).unwrap_or(0) > 0);
+        assert_eq!(rt.list().await.len(), 2, "placed replicas ran");
+        let after = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
+        assert_eq!(before, after, "reconcile left the Node object untouched");
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ impl Runtime for KegRuntime {
                     Some(Running {
                         app: app_of(&i.name)?,
                         name: i.name,
+                        image: i.image,
                         ready: true,
                     })
                 })

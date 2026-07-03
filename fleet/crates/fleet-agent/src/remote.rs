@@ -5,17 +5,22 @@
 //! the control logic. (P3a polls via the resync tick; SSE watch is a later add.)
 
 use async_trait::async_trait;
+use fleet_api::client::build_agent;
+use fleet_api::resource::WatchEvent;
 use fleet_api::store::{Result as StoreResult, WatchStream};
 use fleet_api::{resolve, List, Object, Store, StoreError};
+use std::io::BufRead;
 
 pub struct RemoteStore {
     base: String,
+    agent: ureq::Agent,
 }
 
 impl RemoteStore {
     pub fn new(server: &str) -> Self {
         RemoteStore {
             base: server.trim_end_matches('/').to_string(),
+            agent: build_agent(),
         }
     }
 }
@@ -56,8 +61,9 @@ where
 impl Store for RemoteStore {
     async fn create(&self, obj: Object) -> StoreResult<Object> {
         let (base, p) = (self.base.clone(), plural(&obj.kind)?);
+        let agent = self.agent.clone();
         block(move || {
-            ureq::post(&format!("{base}/api/v1/{p}"))
+            agent.post(&format!("{base}/api/v1/{p}"))
                 .send_json(&obj)
                 .map_err(map_err)?
                 .into_json()
@@ -69,8 +75,9 @@ impl Store for RemoteStore {
     async fn get(&self, kind: &str, namespace: &str, name: &str) -> StoreResult<Object> {
         let (base, p) = (self.base.clone(), plural(kind)?);
         let (ns, name) = (namespace.to_string(), name.to_string());
+        let agent = self.agent.clone();
         block(move || {
-            ureq::get(&format!("{base}/api/v1/{p}/{ns}/{name}"))
+            agent.get(&format!("{base}/api/v1/{p}/{ns}/{name}"))
                 .call()
                 .map_err(map_err)?
                 .into_json()
@@ -82,12 +89,13 @@ impl Store for RemoteStore {
     async fn list(&self, kind: &str, namespace: Option<&str>) -> StoreResult<List> {
         let (base, p) = (self.base.clone(), plural(kind)?);
         let ns = namespace.map(str::to_string);
+        let agent = self.agent.clone();
         block(move || {
             let mut url = format!("{base}/api/v1/{p}");
             if let Some(n) = ns {
                 url.push_str(&format!("?namespace={n}"));
             }
-            ureq::get(&url)
+            agent.get(&url)
                 .call()
                 .map_err(map_err)?
                 .into_json()
@@ -99,8 +107,9 @@ impl Store for RemoteStore {
     async fn update(&self, obj: Object) -> StoreResult<Object> {
         let (base, p) = (self.base.clone(), plural(&obj.kind)?);
         let (ns, name) = (obj.metadata.namespace.clone(), obj.metadata.name.clone());
+        let agent = self.agent.clone();
         block(move || {
-            ureq::put(&format!("{base}/api/v1/{p}/{ns}/{name}"))
+            agent.put(&format!("{base}/api/v1/{p}/{ns}/{name}"))
                 .send_json(&obj)
                 .map_err(map_err)?
                 .into_json()
@@ -112,8 +121,9 @@ impl Store for RemoteStore {
     async fn delete(&self, kind: &str, namespace: &str, name: &str) -> StoreResult<Object> {
         let (base, p) = (self.base.clone(), plural(kind)?);
         let (ns, name) = (namespace.to_string(), name.to_string());
+        let agent = self.agent.clone();
         block(move || {
-            ureq::delete(&format!("{base}/api/v1/{p}/{ns}/{name}"))
+            agent.delete(&format!("{base}/api/v1/{p}/{ns}/{name}"))
                 .call()
                 .map_err(map_err)?
                 .into_json()
@@ -122,17 +132,47 @@ impl Store for RemoteStore {
         .await
     }
 
-    /// Poll-driven for now: never yields, so the reconcile loop runs on its resync
-    /// tick. A REST SSE watch (immediate reaction) is a later optimization.
-    fn watch(&self, _kind: &str) -> WatchStream {
-        Box::pin(futures::stream::pending())
+    /// Live tail over the apiserver's SSE watch, so the reconcile loop reacts to
+    /// changes immediately (the resync tick remains as a backstop). A background
+    /// thread reads `data:` lines, decodes [`WatchEvent`]s, and reconnects on drop.
+    fn watch(&self, kind: &str) -> WatchStream {
+        let Ok(p) = plural(kind) else {
+            return Box::pin(futures::stream::pending());
+        };
+        let base = self.base.clone();
+        let (tx, rx) = futures::channel::mpsc::unbounded::<WatchEvent>();
+        let agent = self.agent.clone();
+        std::thread::spawn(move || {
+            let url = format!("{base}/api/v1/{p}?watch=true");
+            loop {
+                if let Ok(resp) = agent.get(&url).call() {
+                    let reader = std::io::BufReader::new(resp.into_reader());
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        if let Some(data) = line.strip_prefix("data:") {
+                            if let Ok(ev) = serde_json::from_str::<WatchEvent>(data.trim()) {
+                                if tx.unbounded_send(ev).is_err() {
+                                    return; // receiver dropped
+                                }
+                            }
+                        }
+                    }
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1)); // reconnect backoff
+            }
+        });
+        Box::pin(rx)
     }
 }
 
 /// Register this node with the control plane (idempotent). Reports basic capacity;
 /// richer capacity + heartbeat/lease come with the scheduler phase.
-pub fn register_node(server: &str, name: &str) -> anyhow::Result<()> {
+pub fn register_node(server: &str, name: &str, address: &str) -> anyhow::Result<()> {
     let base = server.trim_end_matches('/');
+    let agent = build_agent();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get() as f64)
         .unwrap_or(1.0);
@@ -143,11 +183,12 @@ pub fn register_node(server: &str, name: &str) -> anyhow::Result<()> {
         "ready": true,
         "sandbox_count": 0,
         "heartbeat": crate::now_secs(),
+        "address": address,
     });
-    match ureq::post(&format!("{base}/api/v1/nodes")).send_json(&node) {
+    match agent.post(&format!("{base}/api/v1/nodes")).send_json(&node) {
         Ok(_) => tracing::info!(node = name, "registered with control plane"),
         Err(ureq::Error::Status(409, _)) => {
-            ureq::put(&format!("{base}/api/v1/nodes/default/{name}")).send_json(&node)?;
+            agent.put(&format!("{base}/api/v1/nodes/default/{name}")).send_json(&node)?;
             tracing::info!(node = name, "re-registered with control plane");
         }
         Err(e) => anyhow::bail!("registering node: {e}"),
