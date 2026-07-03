@@ -13,6 +13,14 @@ anyhow.workspace = true
 futures.workspace = true
 tracing.workspace = true
 tokio-stream.workspace = true
+async-trait.workspace = true
+ureq.workspace = true
+openraft.workspace = true
+uuid.workspace = true
+rcgen = "0.13"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

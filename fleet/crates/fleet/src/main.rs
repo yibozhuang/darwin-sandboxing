@@ -23,8 +23,10 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // Server carries many optional flags; fine for a CLI
 enum Cmd {
-    /// Run the control plane (apiserver). P0: in-memory store; Raft lands in P2.
+    /// Run the control plane (apiserver). In-memory, durable (--data-dir), or a
+    /// Raft consensus group (--raft).
     Server {
         /// Address to serve the API on.
         #[arg(long, default_value = "127.0.0.1:7070")]
@@ -33,6 +35,41 @@ enum Cmd {
         /// ephemeral in-memory control plane.
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
+        /// Run the control plane as a Raft consensus group (HA). Single-node until
+        /// peers are added.
+        #[arg(long)]
+        raft: bool,
+        /// This node's Raft id (must be unique across the cluster).
+        #[arg(long, default_value = "1")]
+        raft_id: u64,
+        /// Address peers use to reach this node (default: --listen).
+        #[arg(long)]
+        raft_addr: Option<String>,
+        /// Join an existing cluster via this control plane's API address instead of
+        /// bootstrapping a new one.
+        #[arg(long)]
+        join: Option<String>,
+        /// Admin bearer token — full access (clients send $FLEET_TOKEN).
+        #[arg(long, env = "FLEET_TOKEN")]
+        token: Option<String>,
+        /// Read the admin bearer token from this file (first line).
+        #[arg(long)]
+        token_file: Option<std::path::PathBuf>,
+        /// Read-only bearer token — GET only (repeatable).
+        #[arg(long = "viewer-token")]
+        viewer_tokens: Vec<String>,
+        /// Serve the API over HTTPS with this cert (PEM) + --tls-key.
+        #[arg(long)]
+        tls_cert: Option<std::path::PathBuf>,
+        /// Private key (PEM) for --tls-cert.
+        #[arg(long)]
+        tls_key: Option<std::path::PathBuf>,
+        /// Require a client cert signed by this CA (mutual TLS).
+        #[arg(long)]
+        tls_client_ca: Option<std::path::PathBuf>,
+        /// Serve cluster DNS (*.fleet) on this UDP address (e.g. 127.0.0.1:15353).
+        #[arg(long)]
+        dns: Option<String>,
         /// Also run a node agent in-process (single-machine dev; P1 vertical slice).
         #[arg(long)]
         agent: bool,
@@ -47,6 +84,13 @@ enum Cmd {
         /// This node's name (default: the machine hostname).
         #[arg(long)]
         node: Option<String>,
+        /// Address other components use to reach this node's log endpoint.
+        #[arg(long, default_value = "127.0.0.1")]
+        advertise: String,
+        /// Cluster DNS ("ip:port"); installs /etc/resolver/fleet so this node's
+        /// sandboxes resolve *.fleet (root).
+        #[arg(long)]
+        dns: Option<String>,
         /// Reconcile/poll interval, seconds.
         #[arg(long, default_value = "2")]
         resync: u64,
@@ -64,12 +108,67 @@ enum Cmd {
         #[arg(short, long)]
         file: std::path::PathBuf,
     },
+    /// Show an App's logs (each replica, from the node running it).
+    Logs { app: String },
+    /// Run a command inside one of an App's replicas.
+    Exec {
+        app: String,
+        #[arg(trailing_var_arg = true, required = true)]
+        command: Vec<String>,
+    },
     /// Show one resource's full detail + its related events.
     Describe { kind: String, name: String },
     /// Delete a resource by kind + name.
     Delete { kind: String, name: String },
     /// Set an App's replica count.
     Scale { app: String, replicas: u32 },
+    /// Generate a TLS PKI (CA + server + client certs) into a directory.
+    GenCerts {
+        #[arg(long, default_value = "certs")]
+        dir: std::path::PathBuf,
+        /// Extra DNS names / IPs the server cert is valid for (repeatable).
+        #[arg(long = "san")]
+        sans: Vec<String>,
+    },
+    /// Raft cluster status, or `raft remove <id>` to drop a node.
+    Raft {
+        #[command(subcommand)]
+        action: Option<RaftAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RaftAction {
+    /// Remove a node from the cluster's voter set.
+    Remove { id: u64 },
+}
+
+/// Ask an existing cluster (via the leader's API address) to admit this node.
+/// Retries a few times, since the leader starts replicating to us immediately and
+/// our own `/raft` endpoints need a moment to come up.
+async fn join_cluster(leader: String, id: u64, addr: String) {
+    let leader = leader.trim_end_matches('/').to_string();
+    for attempt in 1..=20 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let (leader, addr) = (leader.clone(), addr.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            fleet_api::client::build_agent()
+                .post(&format!("{leader}/raft/join"))
+                .send_json(serde_json::json!({ "id": id, "addr": addr }))
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.into_string().map_err(|e| e.to_string()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(body) if !body.contains("Err") => {
+                tracing::info!(id, "joined raft cluster");
+                return;
+            }
+            other => tracing::warn!(attempt, "join not yet accepted: {other:?}"),
+        }
+    }
+    tracing::error!(id, "gave up joining raft cluster");
 }
 
 /// The machine hostname, or a pid-based fallback.
@@ -96,20 +195,77 @@ async fn main() -> Result<()> {
         Cmd::Server {
             listen,
             data_dir,
+            raft,
+            raft_id,
+            raft_addr,
+            join,
+            token,
+            token_file,
+            viewer_tokens,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
+            dns,
             agent,
             mock_runtime,
         } => {
-            let store: Arc<dyn fleet_api::Store> = match data_dir {
-                Some(dir) => {
-                    std::fs::create_dir_all(&dir)?;
-                    tracing::info!(dir = %dir.display(), "durable store");
-                    Arc::new(fleet_api::MemoryStore::open(dir.join("store.json")))
-                }
-                None => Arc::new(fleet_api::MemoryStore::new()),
+            let tls = match (tls_cert, tls_key) {
+                (Some(cert), Some(key)) => Some(fleet_server::TlsOpts {
+                    cert,
+                    key,
+                    client_ca: tls_client_ca,
+                }),
+                (None, None) => None,
+                _ => anyhow::bail!("--tls-cert and --tls-key must be given together"),
             };
+            // API access control: admin token (--token / $FLEET_TOKEN / --token-file)
+            // + read-only viewer tokens. No tokens => open API.
+            let admin = token.or_else(|| {
+                token_file.and_then(|p| {
+                    std::fs::read_to_string(p)
+                        .ok()
+                        .map(|s| s.lines().next().unwrap_or("").trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+            });
+            let auth_cfg = if admin.is_some() || !viewer_tokens.is_empty() {
+                Some(fleet_server::AuthConfig::new(admin, viewer_tokens))
+            } else {
+                None
+            };
+            let mut raft_router = None;
+            let store: Arc<dyn fleet_api::Store> = if raft {
+                let advertise = raft_addr.unwrap_or_else(|| listen.clone());
+                let rs = fleet_server::raft::RaftStore::new(raft_id, data_dir.clone()).await?;
+                raft_router = Some(fleet_server::raft::api::router(rs.clone()));
+                // Skip bootstrap/join on a restart that already has persisted state.
+                if rs.raft.is_initialized().await.unwrap_or(false) {
+                    tracing::info!(id = raft_id, "resuming from persisted raft state");
+                } else {
+                    match join {
+                        None => rs.init_single(advertise).await?,
+                        Some(leader) => {
+                            tracing::info!(id = raft_id, %leader, "joining raft cluster");
+                            tokio::spawn(join_cluster(leader, raft_id, advertise));
+                        }
+                    }
+                }
+                tracing::info!(id = raft_id, "raft control plane");
+                rs as Arc<dyn fleet_api::Store>
+            } else if let Some(dir) = data_dir {
+                std::fs::create_dir_all(&dir)?;
+                tracing::info!(dir = %dir.display(), "durable store");
+                Arc::new(fleet_api::MemoryStore::open(dir.join("store.json")))
+            } else {
+                Arc::new(fleet_api::MemoryStore::new())
+            };
+            // In-memory node liveness (heartbeats never touch the durable store, §14);
+            // shared by the scheduler and the /heartbeat endpoint.
+            let liveness = fleet_server::liveness::Liveness::default();
             // The control plane always runs the scheduler (assigns App replicas to nodes).
             tokio::spawn(fleet_server::scheduler::run(
                 store.clone(),
+                liveness.clone(),
                 std::time::Duration::from_secs(5),
             ));
             // Allocate CIDRs for networks referenced by Apps.
@@ -117,6 +273,30 @@ async fn main() -> Result<()> {
                 store.clone(),
                 std::time::Duration::from_secs(5),
             ));
+            // Keep each App's Service endpoints in sync with its placement.
+            tokio::spawn(fleet_server::service::run(
+                store.clone(),
+                std::time::Duration::from_secs(5),
+            ));
+            // Reflect in-use namespaces as first-class Namespace objects.
+            tokio::spawn(fleet_server::namespace::run(
+                store.clone(),
+                std::time::Duration::from_secs(10),
+            ));
+            // Register custom kinds from ResourceDefinitions.
+            tokio::spawn(fleet_server::crd::run(
+                store.clone(),
+                std::time::Duration::from_secs(5),
+            ));
+            // Optional cluster DNS (*.fleet -> service endpoints).
+            if let Some(dns_addr) = dns {
+                let s = store.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = fleet_server::dns::serve(s, &dns_addr).await {
+                        tracing::error!("cluster DNS: {e:#}");
+                    }
+                });
+            }
             // Sweep expired events (1h TTL) so they stay bounded.
             tokio::spawn(fleet_server::events::sweep(
                 store.clone(),
@@ -135,22 +315,42 @@ async fn main() -> Result<()> {
                 } else {
                     Arc::new(fleet_agent::KegRuntime)
                 };
+                // In-process agent records liveness directly into the shared tracker.
+                let live = liveness.clone();
+                let hb: fleet_agent::Heartbeat =
+                    std::sync::Arc::new(move |node: String, count: u64| live.record(&node, count));
                 tokio::spawn(fleet_agent::run(
                     store.clone(),
                     rt,
                     "local".to_string(),
                     std::time::Duration::from_secs(2),
+                    hb,
                 ));
             }
-            fleet_server::serve(&listen, store).await?;
+            fleet_server::serve_with(&listen, store, raft_router, auth_cfg, tls, liveness).await?;
         }
         Cmd::Agent {
             node,
+            advertise,
+            dns,
             resync,
             mock_runtime,
         } => {
             let name = node.unwrap_or_else(default_node_name);
-            fleet_agent::register_node(&cli.server, &name)?;
+            // Point sandboxes' *.fleet lookups at the cluster DNS (root; no-op otherwise).
+            if let Some(d) = &dns {
+                fleet_agent::install_resolver(d);
+            }
+            // Serve this node's logs on an ephemeral port + advertise the address.
+            let dsbx_root = std::env::var("DSBX_ROOT")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| {
+                    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                        .join(".dsbx")
+                });
+            let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let port = fleet_agent::serve_logs(dsbx_root, name.clone(), sandbox_count.clone()).await?;
+            fleet_agent::register_node(&cli.server, &name, &format!("http://{advertise}:{port}"))?;
             let store: Arc<dyn fleet_api::Store> =
                 Arc::new(fleet_agent::RemoteStore::new(&cli.server));
             let rt: Arc<dyn fleet_agent::Runtime> = if mock_runtime {
@@ -158,8 +358,21 @@ async fn main() -> Result<()> {
             } else {
                 Arc::new(fleet_agent::KegRuntime)
             };
+            // Report liveness to the control plane's in-memory /heartbeat (never the
+            // durable store), so a fleet of nodes doesn't flood it with writes.
+            let hb_agent = fleet_api::client::build_agent();
+            let hb_server = cli.server.trim_end_matches('/').to_string();
+            let hb: fleet_agent::Heartbeat = std::sync::Arc::new(move |node: String, count: u64| {
+                sandbox_count.store(count, std::sync::atomic::Ordering::Relaxed);
+                let _ = hb_agent
+                    .post(&format!("{hb_server}/heartbeat"))
+                    .send_json(serde_json::json!({ "node": node, "sandbox_count": count }));
+            });
             tracing::info!(node = %name, server = %cli.server, "node agent starting");
-            fleet_agent::run(store, rt, name, std::time::Duration::from_secs(resync)).await;
+            fleet_agent::run(store, rt, name, std::time::Duration::from_secs(resync), hb).await;
+            if dns.is_some() {
+                fleet_agent::remove_resolver(); // run() returns on SIGTERM
+            }
         }
         // Client commands (synchronous REST over the apiserver).
         Cmd::Get { kind, name } => {
@@ -174,6 +387,10 @@ async fn main() -> Result<()> {
             }
             Client::new(&cli.server).apply(obj)?
         }
+        Cmd::Logs { app } => Client::new(&cli.server).logs(&app, &cli.namespace)?,
+        Cmd::Exec { app, command } => {
+            Client::new(&cli.server).exec(&app, &command, &cli.namespace)?
+        }
         Cmd::Describe { kind, name } => {
             Client::new(&cli.server).describe(&kind, &name, &cli.namespace)?
         }
@@ -182,6 +399,19 @@ async fn main() -> Result<()> {
         }
         Cmd::Scale { app, replicas } => {
             Client::new(&cli.server).scale(&app, replicas, &cli.namespace)?
+        }
+        Cmd::GenCerts { dir, sans } => {
+            fleet_server::tls::gen_certs(&dir, &sans)?;
+            println!("wrote CA + server + client certs to {}", dir.display());
+            println!("  server: fleet server --tls-cert {0}/server.pem --tls-key {0}/server-key.pem", dir.display());
+            println!("  mTLS:   add --tls-client-ca {}/ca.pem (clients present client.pem)", dir.display());
+        }
+        Cmd::Raft { action } => {
+            let c = Client::new(&cli.server);
+            match action {
+                None => c.raft_status()?,
+                Some(RaftAction::Remove { id }) => c.raft_remove(id)?,
+            }
         }
     }
     Ok(())

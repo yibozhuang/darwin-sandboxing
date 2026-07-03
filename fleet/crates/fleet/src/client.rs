@@ -8,12 +8,27 @@ use fleet_api::{resolve, List, Object};
 
 pub struct Client {
     base: String,
+    agent: ureq::Agent,
 }
 
 impl Client {
     pub fn new(server: &str) -> Self {
-        Client {
+        let c = Client {
             base: server.trim_end_matches('/').to_string(),
+            agent: fleet_api::client::build_agent(),
+        };
+        c.sync_kinds(); // learn any custom (ResourceDefinition) kinds from the server
+        c
+    }
+
+    /// Best-effort: register the server's kinds locally so custom resources resolve.
+    fn sync_kinds(&self) {
+        if let Ok(r) = self.agent.get(&format!("{}/api/v1/kinds", self.base)).call() {
+            if let Ok(kinds) = r.into_json::<Vec<fleet_api::kinds::KindInfo>>() {
+                for k in kinds {
+                    fleet_api::register(k);
+                }
+            }
         }
     }
 
@@ -32,12 +47,19 @@ impl Client {
         let plural = Self::plural(kind)?;
         let canon = resolve(kind).unwrap().kind;
         let items = match name {
-            Some(n) => vec![ureq::get(&self.item_url(&plural, ns, n))
+            Some(n) => vec![self.agent.get(&self.item_url(&plural, ns, n))
                 .call()
                 .map_err(nice)?
                 .into_json::<Object>()?],
             None => {
-                ureq::get(&format!("{}/api/v1/{plural}", self.base))
+                // Scope the list to the selected namespace for namespaced kinds;
+                // cluster-scoped kinds (Node, Namespace) list across the cluster.
+                let mut url = format!("{}/api/v1/{plural}", self.base);
+                if resolve(kind).map(|k| k.namespaced).unwrap_or(true) {
+                    url.push_str(&format!("?namespace={ns}"));
+                }
+                self.agent
+                    .get(&url)
                     .call()
                     .map_err(nice)?
                     .into_json::<List>()?
@@ -48,11 +70,131 @@ impl Client {
         Ok(())
     }
 
+    /// `exec <app> -- <cmd>` — run a command in one of the App's replicas.
+    pub fn exec(&self, app: &str, cmd: &[String], ns: &str) -> Result<()> {
+        let obj: Object = self.agent.get(&self.item_url(&Self::plural("App")?, ns, app))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let placement: std::collections::BTreeMap<String, String> = obj
+            .status
+            .get("placement")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (replica, node) = placement
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("{app} has no running replicas"))?;
+        let addr = self
+            .node_address(node)?
+            .ok_or_else(|| anyhow::anyhow!("node {node} has no address"))?;
+        let out = self.agent.post(&format!("{addr}/exec/{replica}"))
+            .send_json(cmd)
+            .map_err(nice)?
+            .into_string()
+            .unwrap_or_default();
+        print!("{out}");
+        Ok(())
+    }
+
+    /// The advertised address of a node, if any.
+    fn node_address(&self, node: &str) -> Result<Option<String>> {
+        let n: Object = self.agent.get(&self.item_url(&Self::plural("Node")?, "default", node))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        Ok(n.status.get("address").and_then(|v| v.as_str()).map(String::from))
+    }
+
+    /// `raft` — show the control plane's Raft cluster status.
+    pub fn raft_status(&self) -> Result<()> {
+        match self.agent.get(&format!("{}/raft/status", self.base)).call() {
+            Ok(r) => {
+                let s: serde_json::Value = r.into_json()?;
+                let g = |k: &str| s.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                println!("ID:      {}", g("id"));
+                println!("Role:    {}", g("state").as_str().unwrap_or("?"));
+                println!("Term:    {}", g("term"));
+                println!("Leader:  {}", g("leader"));
+                println!("LastLog: {}", g("lastLog"));
+                let members = g("members");
+                let m = members.as_array().map(|a| a.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                println!("Members: [{m}]");
+            }
+            Err(_) => println!("control plane is not running in --raft mode"),
+        }
+        Ok(())
+    }
+
+    /// `raft remove <id>` — drop a node from the cluster.
+    pub fn raft_remove(&self, id: u64) -> Result<()> {
+        let resp = self
+            .agent
+            .post(&format!("{}/raft/leave", self.base))
+            .send_json(serde_json::json!({ "id": id }))
+            .map_err(nice)?
+            .into_string()
+            .unwrap_or_default();
+        if resp.contains("Err") {
+            bail!("remove failed: {resp}");
+        }
+        println!("node {id} removed from the cluster");
+        Ok(())
+    }
+
+    /// `logs <app>` — fetch each replica's output from the node that runs it.
+    pub fn logs(&self, app: &str, ns: &str) -> Result<()> {
+        let obj: Object = self.agent.get(&self.item_url(&Self::plural("App")?, ns, app))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let placement: std::collections::BTreeMap<String, String> = obj
+            .status
+            .get("placement")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if placement.is_empty() {
+            println!("(no running replicas)");
+            return Ok(());
+        }
+        // node name -> advertised agent address
+        let nodes: List = self.agent.get(&format!("{}/api/v1/nodes", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let addr: std::collections::BTreeMap<String, String> = nodes
+            .items
+            .iter()
+            .filter_map(|n| {
+                Some((
+                    n.metadata.name.clone(),
+                    n.status.get("address")?.as_str()?.to_string(),
+                ))
+            })
+            .collect();
+
+        for (replica, node) in placement {
+            match addr.get(&node) {
+                Some(a) => match self.agent.get(&format!("{a}/logs/{replica}")).call() {
+                    Ok(r) => {
+                        let text = r.into_string().unwrap_or_default();
+                        for line in text.lines() {
+                            println!("[{replica}] {line}");
+                        }
+                    }
+                    Err(_) => println!("[{replica}] (logs unavailable on {node})"),
+                },
+                None => println!("[{replica}] (node {node} has no address)"),
+            }
+        }
+        Ok(())
+    }
+
     /// `describe <kind> <name>` — full detail of one object + its related events.
     pub fn describe(&self, kind: &str, name: &str, ns: &str) -> Result<()> {
         let plural = Self::plural(kind)?;
         let canon = resolve(kind).unwrap().kind;
-        let obj: Object = ureq::get(&self.item_url(&plural, ns, name))
+        let obj: Object = self.agent.get(&self.item_url(&plural, ns, name))
             .call()
             .map_err(nice)?
             .into_json()?;
@@ -70,7 +212,7 @@ impl Client {
             println!("Status:\n{}", indent(&obj.status));
         }
         // Related events (best-effort; empty if the events endpoint is unavailable).
-        if let Ok(list) = ureq::get(&format!("{}/api/v1/events", self.base))
+        if let Ok(list) = self.agent.get(&format!("{}/api/v1/events", self.base))
             .call()
             .and_then(|r| r.into_json::<List>().map_err(Into::into))
         {
@@ -109,10 +251,10 @@ impl Client {
             bail!("manifest is missing `metadata.name`");
         }
         let plural = Self::plural(&obj.kind)?;
-        match ureq::post(&format!("{}/api/v1/{plural}", self.base)).send_json(&obj) {
+        match self.agent.post(&format!("{}/api/v1/{plural}", self.base)).send_json(&obj) {
             Ok(_) => println!("{}/{} created", obj.kind, obj.metadata.name),
             Err(ureq::Error::Status(409, _)) => {
-                ureq::put(&self.item_url(&plural, &obj.metadata.namespace, &obj.metadata.name))
+                self.agent.put(&self.item_url(&plural, &obj.metadata.namespace, &obj.metadata.name))
                     .send_json(&obj)
                     .map_err(nice)?;
                 println!("{}/{} configured", obj.kind, obj.metadata.name);
@@ -124,7 +266,7 @@ impl Client {
 
     pub fn delete(&self, kind: &str, name: &str, ns: &str) -> Result<()> {
         let plural = Self::plural(kind)?;
-        ureq::delete(&self.item_url(&plural, ns, name))
+        self.agent.delete(&self.item_url(&plural, ns, name))
             .call()
             .map_err(nice)?;
         println!("{kind}/{name} deleted");
@@ -135,9 +277,9 @@ impl Client {
     pub fn scale(&self, name: &str, replicas: u32, ns: &str) -> Result<()> {
         let plural = Self::plural("App")?;
         let url = self.item_url(&plural, ns, name);
-        let mut obj: Object = ureq::get(&url).call().map_err(nice)?.into_json()?;
+        let mut obj: Object = self.agent.get(&url).call().map_err(nice)?.into_json()?;
         obj.spec["replicas"] = serde_json::json!(replicas);
-        ureq::put(&url).send_json(&obj).map_err(nice)?;
+        self.agent.put(&url).send_json(&obj).map_err(nice)?;
         println!("App/{name} scaled to {replicas}");
         Ok(())
     }
@@ -196,6 +338,33 @@ fn print_table(kind: &str, items: &[Object]) {
                     image,
                     age(o)
                 );
+            }
+        }
+        "ResourceDefinition" => {
+            println!("{:<20} {:<16} {:<18} AGE", "NAME", "KIND", "PLURAL");
+            for o in items {
+                let g = |k: &str| o.spec.get(k).and_then(|v| v.as_str()).unwrap_or("-");
+                println!("{:<20} {:<16} {:<18} {}", o.metadata.name, g("kind"), g("plural"), age(o));
+            }
+        }
+        "Namespace" => {
+            println!("{:<24} AGE", "NAME");
+            for o in items {
+                println!("{:<24} {}", o.metadata.name, age(o));
+            }
+        }
+        "Service" => {
+            println!("{:<18} {:<10} {:<6} ENDPOINTS", "NAME", "APP", "PORTS");
+            for o in items {
+                let app = o.spec.get("app").and_then(|v| v.as_str()).unwrap_or("-");
+                let ports = o
+                    .spec
+                    .get("ports")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|p| p.as_u64()).map(|p| p.to_string()).collect::<Vec<_>>().join(","))
+                    .unwrap_or_default();
+                let n = o.status.get("endpoints").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                println!("{:<18} {:<10} {:<6} {}", o.metadata.name, app, ports, n);
             }
         }
         "Network" => {

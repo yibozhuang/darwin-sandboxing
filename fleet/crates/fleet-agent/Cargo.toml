@@ -13,6 +13,7 @@ anyhow.workspace = true
 tracing.workspace = true
 futures.workspace = true
 ureq.workspace = true
+axum.workspace = true
 
 # The real node runtime wraps keg's engine (instance lifecycle over dsbx). Path
 # dep across the workspace boundary; only keg's lib is pulled, not its CLI bin.

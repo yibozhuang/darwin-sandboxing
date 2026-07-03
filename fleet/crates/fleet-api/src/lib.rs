@@ -4,10 +4,11 @@
 //! Raft-backed (P2) backend lives. Nothing here depends on the server, the agent,
 //! or the runtime — it's the contract they all share.
 
+pub mod client;
 pub mod kinds;
 pub mod resource;
 pub mod store;
 
-pub use kinds::{registry, resolve, KindInfo};
+pub use kinds::{register, registry, resolve, KindInfo};
 pub use resource::{Key, List, Metadata, Object, WatchEvent, DEFAULT_NAMESPACE};
 pub use store::{MemoryStore, Store, StoreError};
