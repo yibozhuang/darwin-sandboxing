@@ -48,6 +48,58 @@ impl Client {
         Ok(())
     }
 
+    /// `describe <kind> <name>` — full detail of one object + its related events.
+    pub fn describe(&self, kind: &str, name: &str, ns: &str) -> Result<()> {
+        let plural = Self::plural(kind)?;
+        let canon = resolve(kind).unwrap().kind;
+        let obj: Object = ureq::get(&self.item_url(&plural, ns, name))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        println!("Name:       {}", obj.metadata.name);
+        println!("Namespace:  {}", obj.metadata.namespace);
+        println!("Kind:       {}", obj.kind);
+        if !obj.metadata.labels.is_empty() {
+            println!("Labels:     {:?}", obj.metadata.labels);
+        }
+        println!("Age:        {}", age(&obj));
+        if !obj.spec.is_null() {
+            println!("Spec:\n{}", indent(&obj.spec));
+        }
+        if !obj.status.is_null() {
+            println!("Status:\n{}", indent(&obj.status));
+        }
+        // Related events (best-effort; empty if the events endpoint is unavailable).
+        if let Ok(list) = ureq::get(&format!("{}/api/v1/events", self.base))
+            .call()
+            .and_then(|r| r.into_json::<List>().map_err(Into::into))
+        {
+            let mut related: Vec<&Object> = list
+                .items
+                .iter()
+                .filter(|e| {
+                    e.spec.get("involvedObject").is_some_and(|i| {
+                        i.get("kind").and_then(|v| v.as_str()) == Some(canon.as_str())
+                            && i.get("name").and_then(|v| v.as_str()) == Some(name)
+                    })
+                })
+                .collect();
+            if !related.is_empty() {
+                related.sort_by_key(|e| e.metadata.creation_timestamp.clone());
+                println!("Events:");
+                for e in related {
+                    println!(
+                        "  {:<6} {:<14} {}",
+                        age(e),
+                        e.spec.get("reason").and_then(|v| v.as_str()).unwrap_or("-"),
+                        e.spec.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `apply -f <file>` — create, or update if it already exists.
     pub fn apply(&self, obj: Object) -> Result<()> {
         if obj.kind.is_empty() {
@@ -89,6 +141,16 @@ impl Client {
         println!("App/{name} scaled to {replicas}");
         Ok(())
     }
+}
+
+/// Pretty-print a JSON value indented two spaces (for `describe`).
+fn indent(v: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(v)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Turn a manifest (YAML or JSON) into an Object.
@@ -133,6 +195,39 @@ fn print_table(kind: &str, items: &[Object]) {
                     format!("{ready}/{want}"),
                     image,
                     age(o)
+                );
+            }
+        }
+        "Network" => {
+            println!("{:<20} {:<20} AGE", "NAME", "CIDR");
+            for o in items {
+                let cidr = o.status.get("cidr").and_then(|v| v.as_str()).unwrap_or("-");
+                println!("{:<20} {:<20} {}", o.metadata.name, cidr, age(o));
+            }
+        }
+        "Event" => {
+            println!("{:<6} {:<16} {:<18} MESSAGE", "AGE", "REASON", "OBJECT");
+            // oldest first so the newest is at the bottom (like a log)
+            let mut evs: Vec<&Object> = items.iter().collect();
+            evs.sort_by_key(|o| o.metadata.creation_timestamp.clone());
+            for o in evs {
+                let obj = o
+                    .spec
+                    .get("involvedObject")
+                    .map(|i| {
+                        format!(
+                            "{}/{}",
+                            i.get("kind").and_then(|v| v.as_str()).unwrap_or("?"),
+                            i.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+                        )
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{:<6} {:<16} {:<18} {}",
+                    age(o),
+                    o.spec.get("reason").and_then(|v| v.as_str()).unwrap_or("-"),
+                    obj,
+                    o.spec.get("message").and_then(|v| v.as_str()).unwrap_or("")
                 );
             }
         }

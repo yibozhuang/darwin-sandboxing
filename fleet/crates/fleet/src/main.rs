@@ -29,6 +29,10 @@ enum Cmd {
         /// Address to serve the API on.
         #[arg(long, default_value = "127.0.0.1:7070")]
         listen: String,
+        /// Persist state to this directory (durable across restarts). Omit for an
+        /// ephemeral in-memory control plane.
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
         /// Also run a node agent in-process (single-machine dev; P1 vertical slice).
         #[arg(long)]
         agent: bool,
@@ -60,6 +64,8 @@ enum Cmd {
         #[arg(short, long)]
         file: std::path::PathBuf,
     },
+    /// Show one resource's full detail + its related events.
+    Describe { kind: String, name: String },
     /// Delete a resource by kind + name.
     Delete { kind: String, name: String },
     /// Set an App's replica count.
@@ -89,19 +95,40 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Server {
             listen,
+            data_dir,
             agent,
             mock_runtime,
         } => {
-            let store: Arc<dyn fleet_api::Store> = Arc::new(fleet_api::MemoryStore::new());
+            let store: Arc<dyn fleet_api::Store> = match data_dir {
+                Some(dir) => {
+                    std::fs::create_dir_all(&dir)?;
+                    tracing::info!(dir = %dir.display(), "durable store");
+                    Arc::new(fleet_api::MemoryStore::open(dir.join("store.json")))
+                }
+                None => Arc::new(fleet_api::MemoryStore::new()),
+            };
             // The control plane always runs the scheduler (assigns App replicas to nodes).
             tokio::spawn(fleet_server::scheduler::run(
                 store.clone(),
                 std::time::Duration::from_secs(5),
             ));
+            // Allocate CIDRs for networks referenced by Apps.
+            tokio::spawn(fleet_server::network::run(
+                store.clone(),
+                std::time::Duration::from_secs(5),
+            ));
+            // Sweep expired events (1h TTL) so they stay bounded.
+            tokio::spawn(fleet_server::events::sweep(
+                store.clone(),
+                std::time::Duration::from_secs(3600),
+                std::time::Duration::from_secs(300),
+            ));
             if agent {
                 // Single-machine dev: an in-process agent for a node named "local".
                 let mut node = fleet_api::Object::new("Node", "local");
-                node.status = serde_json::json!({ "ready": true, "sandbox_count": 0 });
+                node.status = serde_json::json!({
+                    "ready": true, "sandbox_count": 0, "heartbeat": fleet_agent::now_secs(),
+                });
                 let _ = store.create(node).await;
                 let rt: Arc<dyn fleet_agent::Runtime> = if mock_runtime {
                     Arc::new(fleet_agent::MockRuntime::default())
@@ -146,6 +173,9 @@ async fn main() -> Result<()> {
                 obj.metadata.namespace = cli.namespace.clone();
             }
             Client::new(&cli.server).apply(obj)?
+        }
+        Cmd::Describe { kind, name } => {
+            Client::new(&cli.server).describe(&kind, &name, &cli.namespace)?
         }
         Cmd::Delete { kind, name } => {
             Client::new(&cli.server).delete(&kind, &name, &cli.namespace)?
