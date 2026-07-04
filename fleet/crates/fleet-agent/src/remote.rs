@@ -14,6 +14,11 @@ use std::io::BufRead;
 pub struct RemoteStore {
     base: String,
     agent: ureq::Agent,
+    /// When true, `watch` returns an empty stream instead of spawning an SSE thread —
+    /// the reconcile loop then runs on its resync tick only. Used for running many
+    /// agents in one process (scale testing) where a thread + connection per agent is
+    /// prohibitive; production agents watch for immediacy.
+    poll_only: bool,
 }
 
 impl RemoteStore {
@@ -21,7 +26,21 @@ impl RemoteStore {
         RemoteStore {
             base: server.trim_end_matches('/').to_string(),
             agent: build_agent(),
+            poll_only: false,
         }
+    }
+
+    /// A poll-only store: no background watch thread (see `poll_only`).
+    pub fn polling(server: &str) -> Self {
+        let mut s = Self::new(server);
+        s.poll_only = true;
+        s
+    }
+
+    /// A poll-only store over a caller-provided (shared) HTTP agent — lets many agents
+    /// in one process share a connection pool instead of one pool each (scale testing).
+    pub fn polling_with(server: &str, agent: ureq::Agent) -> Self {
+        RemoteStore { base: server.trim_end_matches('/').to_string(), agent, poll_only: true }
     }
 }
 
@@ -136,6 +155,9 @@ impl Store for RemoteStore {
     /// changes immediately (the resync tick remains as a backstop). A background
     /// thread reads `data:` lines, decodes [`WatchEvent`]s, and reconnects on drop.
     fn watch(&self, kind: &str) -> WatchStream {
+        if self.poll_only {
+            return Box::pin(futures::stream::pending());
+        }
         let Ok(p) = plural(kind) else {
             return Box::pin(futures::stream::pending());
         };

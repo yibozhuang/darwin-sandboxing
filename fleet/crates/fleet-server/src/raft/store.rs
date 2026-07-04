@@ -47,6 +47,13 @@ impl RaftStore {
                 election_timeout_min: 300,
                 election_timeout_max: 600,
                 heartbeat_interval: 100,
+                // Snapshot + purge often so the on-disk log stays small. The log store
+                // rewrites its file per append, so an unbounded log makes a write burst
+                // (e.g. thousands of nodes registering) O(n²); keeping the log short
+                // bounds that. Laggards that fall behind the purge point catch up via a
+                // snapshot install.
+                snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(1000),
+                max_in_snapshot_log_to_keep: 200,
                 ..Default::default()
             }
             .validate()?,
@@ -77,16 +84,21 @@ impl RaftStore {
         Ok(())
     }
 
-    /// Admit a new node: add it as a learner, then promote the voter set to include
-    /// it. Runs on the leader (a follower's apiserver forwards the join RPC there via
-    /// openraft's own ForwardToLeader on these membership writes).
-    pub async fn join(&self, id: NodeId, addr: String) -> anyhow::Result<()> {
+    /// Admit a new node. It's always added as a learner (receives replication + can
+    /// serve reads); if `voter` it's then promoted into the voter set (participates in
+    /// the write quorum). Learners scale reads without slowing writes; voters give
+    /// fault tolerance but enlarge the quorum (keep the voter count small: 3 or 5).
+    /// Runs on the leader (openraft forwards these membership writes if called on a
+    /// follower).
+    pub async fn join(&self, id: NodeId, addr: String, voter: bool) -> anyhow::Result<()> {
         self.raft.add_learner(id, BasicNode::new(addr), true).await?;
-        let mut voters: BTreeSet<NodeId> =
-            self.raft.metrics().borrow().membership_config.voter_ids().collect();
-        voters.insert(id);
-        self.raft.change_membership(voters, false).await?;
-        tracing::info!(id, "node joined raft cluster");
+        if voter {
+            let mut voters: BTreeSet<NodeId> =
+                self.raft.metrics().borrow().membership_config.voter_ids().collect();
+            voters.insert(id);
+            self.raft.change_membership(voters, false).await?;
+        }
+        tracing::info!(id, voter, "node joined raft cluster");
         Ok(())
     }
 

@@ -62,6 +62,11 @@ pub struct StateMachineStore {
     snapshot_idx: Arc<Mutex<u64>>,
     current_snapshot: Arc<Mutex<Option<StoredSnapshot>>>,
     persist: Option<std::path::PathBuf>,
+    /// Last time we wrote the full state to disk — the per-apply checkpoint is debounced
+    /// off this (serializing the whole state on every write is O(n) per write, i.e.
+    /// O(n²) over a ramp). The raft log covers writes between checkpoints; snapshots
+    /// force a checkpoint so disk is never behind the log's purge point.
+    last_save: Arc<Mutex<std::time::Instant>>,
 }
 
 impl Default for StateMachineStore {
@@ -73,6 +78,9 @@ impl Default for StateMachineStore {
             snapshot_idx: Arc::new(Mutex::new(0)),
             current_snapshot: Arc::new(Mutex::new(None)),
             persist: None,
+            last_save: Arc::new(Mutex::new(
+                std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            )),
         }
     }
 }
@@ -92,9 +100,20 @@ impl StateMachineStore {
         sm
     }
 
-    /// Atomically persist applied state + latest snapshot (best-effort).
-    fn save(&self) {
+    /// Atomically persist applied state + latest snapshot (best-effort). Per-apply
+    /// checkpoints (`force == false`) are debounced so a burst of writes doesn't
+    /// serialize the whole state every time; the raft log recovers writes since the
+    /// last checkpoint. Snapshot builds pass `force == true` so disk is current at the
+    /// point openraft may purge the log to.
+    fn save(&self, force: bool) {
         let Some(path) = &self.persist else { return };
+        {
+            let mut last = self.last_save.lock().unwrap();
+            if !force && last.elapsed() < std::time::Duration::from_millis(500) {
+                return;
+            }
+            *last = std::time::Instant::now();
+        }
         let p = Persisted {
             state: self.state.lock().unwrap().clone(),
             snapshot: self.current_snapshot.lock().unwrap().clone(),
@@ -220,7 +239,7 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
             meta: meta.clone(),
             data: data_bytes.clone(),
         });
-        self.save();
+        self.save(true);
         Ok(Snapshot {
             meta,
             snapshot: Box::new(Cursor::new(data_bytes)),
@@ -268,7 +287,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
                 responses.push(resp);
             }
         }
-        self.save();
+        self.save(false);
         for ev in events {
             let _ = self.bus.send(ev);
         }
@@ -298,7 +317,7 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
             meta: meta.clone(),
             data: bytes,
         });
-        self.save();
+        self.save(true); // just installed a full snapshot — persist it now
         Ok(())
     }
 

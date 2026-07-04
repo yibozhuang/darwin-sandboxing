@@ -1,0 +1,19 @@
+[package]
+name = "fleet-scaletest"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fleet-scaletest"
+path = "src/main.rs"
+
+[dependencies]
+fleet-api.workspace = true
+fleet-agent.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

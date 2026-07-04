@@ -642,6 +642,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-scaletest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fleet-agent",
+ "fleet-api",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "fleet-server"
 version = "0.1.0"
 dependencies = [

@@ -95,11 +95,19 @@ async fn write(
 struct JoinReq {
     id: NodeId,
     addr: String,
+    /// Promote into the voter set (write quorum). Default true; false = read-only
+    /// learner replica.
+    #[serde(default = "yes")]
+    voter: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 async fn join(
     State(s): State<Arc<RaftStore>>,
     Json(req): Json<JoinReq>,
 ) -> Json<Result<(), String>> {
-    Json(s.join(req.id, req.addr).await.map_err(|e| e.to_string()))
+    Json(s.join(req.id, req.addr, req.voter).await.map_err(|e| e.to_string()))
 }
