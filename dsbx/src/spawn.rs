@@ -41,6 +41,10 @@ pub fn spawn(policy: &Policy) -> Result<i32> {
             std::env::set_var(k, v);
         }
     }
+    // If the sandbox requested a per-sandbox bind IP, inject the bind() interposer
+    // so its processes bind that IP instead of the wildcard (co-location without
+    // port collisions). No-op unless DSBX_BIND_IP is set.
+    crate::interpose::maybe_inject(&policy.env);
 
     // Pre-build everything fork-unsafe.
     let c_profile = CString::new(profile.clone())?;
@@ -98,6 +102,10 @@ pub fn exec_in_place(policy: &Policy) -> Result<()> {
             std::env::set_var(k, v);
         }
     }
+    // If the sandbox requested a per-sandbox bind IP, inject the bind() interposer
+    // so its processes bind that IP instead of the wildcard (co-location without
+    // port collisions). No-op unless DSBX_BIND_IP is set.
+    crate::interpose::maybe_inject(&policy.env);
     let c_profile = CString::new(profile)?;
     let c_exec = CString::new(exec_path.to_string_lossy().as_bytes())?;
     let mut argv_owned: Vec<CString> = vec![c_exec.clone()];

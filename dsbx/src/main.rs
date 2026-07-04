@@ -6,6 +6,7 @@
 
 mod control;
 mod daemon;
+mod interpose;
 mod monitor;
 mod oci;
 mod policy;
@@ -252,6 +253,21 @@ background = false               # run in the background QoS tier (throttled CPU
 "#;
 
 fn main() {
+    // Hidden test helper: bind 0.0.0.0:<port> and print the address actually bound.
+    // Used by tests/interpose.rs to prove the bind interposer redirected the wildcard
+    // to $DSBX_BIND_IP. Handled before clap so it never appears in the CLI surface.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("__bindprobe") {
+        let port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        match std::net::TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => println!("bound {}", l.local_addr().unwrap()),
+            Err(e) => {
+                eprintln!("bindprobe: {e}");
+                exit(1);
+            }
+        }
+        return;
+    }
     if let Err(e) = real_main() {
         eprintln!("dsbx: {e:#}");
         exit(1);

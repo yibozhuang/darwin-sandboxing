@@ -288,6 +288,11 @@ async fn main() -> Result<()> {
                 store.clone(),
                 std::time::Duration::from_secs(5),
             ));
+            // Assign each node a /24 from 100.64.0.0/10 (per-sandbox IP IPAM).
+            tokio::spawn(fleet_server::subnet::run(
+                store.clone(),
+                std::time::Duration::from_secs(10),
+            ));
             // Optional cluster DNS (*.fleet -> service endpoints).
             if let Some(dns_addr) = dns {
                 let s = store.clone();
