@@ -1,0 +1,57 @@
+---
+name: keg-images
+description: Build, ship, and run sandboxed images with keg. Use when authoring a Dsbxfile, building/pushing/pulling images, running or debugging containers, standing up a local registry, or making self-contained (zero-setup) images. Covers the Dsbxfile instruction set, ${BUNDLE}/${MODEL_CACHE} expansion, credentials via env, and gotchas.
+compatibility: macOS. keg runs the dsbx binary; sandboxed builds/runs work without root.
+---
+
+# Build & run images with keg
+
+keg is a docker-like tool on dsbx: pure-Rust OCI Distribution v2 (build/push/pull), an image
+store (`~/.keg/store`), and containers. No shell-out, no external tooling.
+
+## The Dsbxfile
+
+Describes a workload's **identity + capabilities** (deploy-time controls like caps/mounts are
+`keg run` flags, not build instructions). macOS has no rootfs, so a build assembles a **bundle
+dir + a dsbx policy**, not a rootfs.
+
+| Instruction | Meaning |
+|---|---|
+| `TAG name:tag` | image tag (`--tag`/`-t` overrides) |
+| `FROM <image>` | reuse a base image's layers |
+| `COPY <src> <dest>` | copy a host path into the bundle |
+| `RUN <cmd>` | build-time step, **sandboxed** (net+exec allowed, writes confined to the bundle/caches) |
+| `ENV KEY=VALUE` | runtime env (**no inline `# comment` — the value swallows it**) |
+| `WORKDIR` / `CMD ["exec","a"]` | runtime cwd / command |
+| `ARG NAME=default` | build var, `${NAME}`, overridden by `--build-arg` |
+| `NETWORK` / `PORT <n>` | needs outbound network (all / only port n) |
+| `EXEC` / `GPU` | spawns other binaries / needs Metal |
+
+`keg run` expands **`${BUNDLE}`** (unpack dir) and **`${MODEL_CACHE}`** (a persistent, always-writable
+cache) in the policy/env, so images are location-independent. Exclude files with a `.dsbxignore`.
+
+## Common flow
+
+```sh
+keg build -f Dsbxfile [-t name:tag]          # -> local store  (also --build-arg K=V)
+keg run [opts] <tag> [cmd...]                # foreground; -d --name for a managed container
+keg ps / logs <n> / exec <n> <cmd> / stop|rm # container lifecycle
+keg push <tag> <registry>/<repo>:tag         # KEG_USER/KEG_PASS from env, never from disk
+keg pull <ref>                               # into the store
+```
+
+Run overrides: `-e K=V`, `-v /path[:ro]`, `--isolated`, `-p <port>`/`--network`, `--memory/--cpus`, `--gpu`.
+
+## Local registry & self-contained images
+
+- A **local registry** to push/pull without external services: `fleet/examples/00-registry` runs one
+  *as a fleet App* (pure-Rust OCI v2, `127.0.0.1:5001`). Handy for any e2e loop.
+- **Self-contained image:** `RUN` steps that build the workload's own runtime into `env/` so it
+  needs nothing on the host; large assets (weights) stay out of the image and are fetched into
+  `${MODEL_CACHE}` on first run. See `keg/examples/Dsbxfile.qwen`.
+
+## Gotchas
+
+- Port **5000 is macOS AirPlay** — pick another.
+- A **mutable tag** is cached: if you rebuild the same `name:tag`, consumers that already pulled
+  it keep the old copy until you `keg rmi <ref>` (or use a new tag).
