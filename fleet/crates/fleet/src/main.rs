@@ -273,12 +273,17 @@ async fn main() -> Result<()> {
             // --join implies raft (you can only join a consensus group).
             let raft = raft || join.is_some();
             let mut raft_router = None;
+            // Whether this node should run the (write-) controllers: only the Raft leader
+            // does, so an N-node control plane does 1× the scheduling work, not N×.
+            let is_leader: Arc<dyn Fn() -> bool + Send + Sync>;
             let store: Arc<dyn fleet_api::Store> = if raft {
                 let advertise = raft_addr.unwrap_or_else(|| listen.clone());
                 // Auto-derive a stable, unique node id from the advertised address so
                 // users almost never set --raft-id (and a restart keeps the same id).
                 let id = raft_id.unwrap_or_else(|| derive_raft_id(&advertise));
                 let rs = fleet_server::raft::RaftStore::new(id, data_dir.clone()).await?;
+                let leader_probe = rs.clone();
+                is_leader = Arc::new(move || leader_probe.is_leader());
                 raft_router = Some(fleet_server::raft::api::router(rs.clone()));
                 // Skip bootstrap/join on a restart that already has persisted state.
                 if rs.raft.is_initialized().await.unwrap_or(false) {
@@ -297,44 +302,53 @@ async fn main() -> Result<()> {
             } else if let Some(dir) = data_dir {
                 std::fs::create_dir_all(&dir)?;
                 tracing::info!(dir = %dir.display(), "durable store");
+                is_leader = Arc::new(|| true); // single node is always "leader"
                 Arc::new(fleet_api::MemoryStore::open(dir.join("store.json")))
             } else {
+                is_leader = Arc::new(|| true);
                 Arc::new(fleet_api::MemoryStore::new())
             };
             // In-memory node liveness (heartbeats never touch the durable store, §14);
             // shared by the scheduler and the /heartbeat endpoint.
             let liveness = fleet_server::liveness::Liveness::default();
-            // The control plane always runs the scheduler (assigns App replicas to nodes).
-            tokio::spawn(fleet_server::scheduler::run(
-                store.clone(),
-                liveness.clone(),
-                std::time::Duration::from_secs(5),
-            ));
-            // Allocate CIDRs for networks referenced by Apps.
-            tokio::spawn(fleet_server::network::run(
-                store.clone(),
-                std::time::Duration::from_secs(5),
-            ));
-            // Keep each App's Service endpoints in sync (overlay IPs from liveness).
-            tokio::spawn(fleet_server::service::run(
-                store.clone(),
-                liveness.clone(),
-                std::time::Duration::from_secs(5),
-            ));
-            // Reflect in-use namespaces as first-class Namespace objects.
-            tokio::spawn(fleet_server::namespace::run(
-                store.clone(),
-                std::time::Duration::from_secs(10),
-            ));
-            // Register custom kinds from ResourceDefinitions.
+
+            // Write-controllers (they mutate the store) run ONLY on the leader — a
+            // supervisor starts them when this node is leader and stops them on failover,
+            // so an N-node control plane does 1× the scheduling work, not N× (and
+            // followers don't churn on writes they'd only forward/reject). Registering
+            // custom kinds (crd) and serving DNS are local reads, so they run everywhere.
+            {
+                let (store, liveness, is_leader) = (store.clone(), liveness.clone(), is_leader.clone());
+                let secs = std::time::Duration::from_secs;
+                tokio::spawn(async move {
+                    let mut running: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+                    loop {
+                        match (is_leader(), running.is_empty()) {
+                            (true, true) => {
+                                running.push(tokio::spawn(fleet_server::scheduler::run(store.clone(), liveness.clone(), secs(5))));
+                                running.push(tokio::spawn(fleet_server::network::run(store.clone(), secs(5))));
+                                running.push(tokio::spawn(fleet_server::service::run(store.clone(), liveness.clone(), secs(5))));
+                                running.push(tokio::spawn(fleet_server::namespace::run(store.clone(), secs(10))));
+                                running.push(tokio::spawn(fleet_server::subnet::run(store.clone(), secs(10))));
+                                running.push(tokio::spawn(fleet_server::events::sweep(store.clone(), secs(3600), secs(300))));
+                                tracing::info!("leader: controllers started");
+                            }
+                            (false, false) => {
+                                for h in running.drain(..) {
+                                    h.abort();
+                                }
+                                tracing::info!("not leader: controllers stopped");
+                            }
+                            _ => {}
+                        }
+                        tokio::time::sleep(secs(1)).await;
+                    }
+                });
+            }
+            // Register custom kinds from ResourceDefinitions (local registry — all nodes).
             tokio::spawn(fleet_server::crd::run(
                 store.clone(),
                 std::time::Duration::from_secs(5),
-            ));
-            // Assign each node a /24 from 100.64.0.0/10 (per-sandbox IP IPAM).
-            tokio::spawn(fleet_server::subnet::run(
-                store.clone(),
-                std::time::Duration::from_secs(10),
             ));
             // Optional cluster DNS (*.fleet -> service endpoints).
             if let Some(dns_addr) = dns {
@@ -345,12 +359,6 @@ async fn main() -> Result<()> {
                     }
                 });
             }
-            // Sweep expired events (1h TTL) so they stay bounded.
-            tokio::spawn(fleet_server::events::sweep(
-                store.clone(),
-                std::time::Duration::from_secs(3600),
-                std::time::Duration::from_secs(300),
-            ));
             if agent {
                 // Single-machine dev: an in-process agent for a node named "local".
                 let mut node = fleet_api::Object::new("Node", "local");

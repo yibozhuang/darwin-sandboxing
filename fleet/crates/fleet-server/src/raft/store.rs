@@ -44,9 +44,13 @@ impl RaftStore {
         let config = Arc::new(
             Config {
                 cluster_name: "fleet".into(),
-                election_timeout_min: 300,
-                election_timeout_max: 600,
-                heartbeat_interval: 100,
+                // Generous election timeouts: under heavy load a busy leader may be slow
+                // to send Raft heartbeats, and tight timeouts (100/300ms) would depose it
+                // constantly — every election has a no-leader window where writes fail.
+                // Wider timeouts trade slightly slower failover for stability at scale.
+                election_timeout_min: 1500,
+                election_timeout_max: 3000,
+                heartbeat_interval: 500,
                 // Snapshot + purge often so the on-disk log stays small. The log store
                 // rewrites its file per append, so an unbounded log makes a write burst
                 // (e.g. thousands of nodes registering) O(n²); keeping the log short
@@ -82,6 +86,13 @@ impl RaftStore {
             Err(e) => tracing::debug!("raft already initialized: {e}"),
         }
         Ok(())
+    }
+
+    /// Is this node the current Raft leader? Controllers run only on the leader, so at
+    /// scale we don't pay N× the scheduler/controller cost (and followers don't churn
+    /// on writes that would just be forwarded/rejected).
+    pub fn is_leader(&self) -> bool {
+        self.raft.metrics().borrow().current_leader == Some(self.id)
     }
 
     /// Admit a new node. It's always added as a learner (receives replication + can

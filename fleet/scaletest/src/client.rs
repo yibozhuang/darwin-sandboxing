@@ -4,8 +4,41 @@
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
+/// One shared HTTP agent for all the tool's admin operations (deploy/scale/drain/metrics),
+/// so they reuse keep-alive connections instead of opening a fresh pool per call — which
+/// exhausts client ephemeral ports (os error 49) during a drain's retry storm.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build()
+    static A: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    A.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .max_idle_connections(128)
+            .max_idle_connections_per_host(128)
+            .build()
+    })
+    .clone()
+}
+
+/// GET an object, apply `edit`, PUT it — retrying on *any* transient failure (409
+/// conflicts from concurrent controller writes, or timeouts from a busy control plane),
+/// with backoff. Under a drain the scheduler rewrites the node repeatedly, so this may
+/// take several tries.
+fn get_edit_put(a: &ureq::Agent, url: &str, edit: impl Fn(&mut serde_json::Value)) -> Result<()> {
+    let mut last = String::new();
+    for attempt in 0..40u64 {
+        match a.get(url).call().and_then(|r| Ok(r.into_json::<serde_json::Value>()?)) {
+            Ok(mut obj) => {
+                edit(&mut obj);
+                match a.put(url).send_json(obj) {
+                    Ok(_) => return Ok(()),
+                    Err(e) => last = e.to_string(),
+                }
+            }
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(25 * (attempt + 1).min(20)));
+    }
+    anyhow::bail!("{url} did not settle after retries: {last}")
 }
 
 /// One metric value from the control plane's Prometheus `/metrics` (0.0 if absent).
@@ -81,41 +114,20 @@ pub fn scale_all(cp: &str, n: usize, replicas: u32) -> Result<()> {
     let a = agent();
     for i in 0..n {
         let url = format!("{cp}/api/v1/apps/default/app-{i:03}");
-        for _ in 0..8 {
-            let mut obj: serde_json::Value = a.get(&url).call()?.into_json()?;
-            obj["spec"]["replicas"] = serde_json::json!(replicas);
-            match a.put(&url).send_json(obj) {
-                Ok(_) => break,
-                Err(ureq::Error::Status(409, _)) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+        get_edit_put(&a, &url, |obj| obj["spec"]["replicas"] = serde_json::json!(replicas))?;
     }
     Ok(())
 }
 
 /// Set a node's cordon/drain flags directly over the API (fast for bulk ops), retrying
-/// on version conflict since the scheduler updates Node status concurrently.
+/// on conflict/timeout since the scheduler updates Node status concurrently.
 pub fn set_node_flags(cp: &str, node: &str, unschedulable: bool, draining: bool) -> Result<()> {
     let a = agent();
     let url = format!("{cp}/api/v1/nodes/default/{node}");
-    for _ in 0..8 {
-        let mut obj: serde_json::Value = a.get(&url).call()?.into_json()?;
+    get_edit_put(&a, &url, |obj| {
         obj["spec"]["unschedulable"] = serde_json::json!(unschedulable);
         obj["spec"]["draining"] = serde_json::json!(draining);
-        match a.put(&url).send_json(obj) {
-            Ok(_) => return Ok(()),
-            Err(ureq::Error::Status(409, _)) => {
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    anyhow::bail!("node {node} kept changing under concurrent updates")
+    })
 }
 
 /// Print the control plane's key scaling metrics.
