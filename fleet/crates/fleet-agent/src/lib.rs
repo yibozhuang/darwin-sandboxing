@@ -11,11 +11,16 @@ use fleet_api::Store;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+pub mod ingress;
 mod keg_runtime;
 mod logserver;
 mod net;
+mod netpolicy;
 mod remote;
 mod sandbox_ip;
+pub mod overlay;
+pub mod utun;
+pub use netpolicy::NetPolicy;
 pub use keg_runtime::KegRuntime;
 pub use logserver::serve_logs;
 // net still provides the *.fleet scoped-resolver install; its pf-isolation code
@@ -72,6 +77,7 @@ pub async fn reconcile(
     rt: &dyn Runtime,
     node: &str,
     ip: &mut SandboxIp,
+    pol: &mut NetPolicy,
 ) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
@@ -146,6 +152,41 @@ pub async fn reconcile(
         }
     }
 
+    // Network policy: compile declared NetworkPolicies into pf rules between overlay
+    // IPs and apply them (root; no-op otherwise). App->IPs come from Service endpoints.
+    let policies: Vec<(String, Vec<String>)> = store
+        .list("NetworkPolicy", None)
+        .await?
+        .items
+        .iter()
+        .filter_map(|p| {
+            let s: fleet_api::kinds::NetworkPolicySpec = serde_json::from_value(p.spec.clone()).ok()?;
+            Some((s.target, s.allow_from))
+        })
+        .collect();
+    if !policies.is_empty() {
+        let mut app_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for svc in &store.list("Service", None).await?.items {
+            let sp: fleet_api::kinds::ServiceSpec =
+                serde_json::from_value(svc.spec.clone()).unwrap_or_default();
+            let ips: Vec<String> = svc
+                .status
+                .get("endpoints")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.get("address").and_then(|x| x.as_str()))
+                        .filter_map(|a| a.split(':').next().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !ips.is_empty() {
+                app_ips.insert(sp.app, ips);
+            }
+        }
+        pol.apply(&policies, &app_ips);
+    }
+
     let have: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
     for (name, spec) in &desired {
         if !have.contains(name.as_str()) {
@@ -181,10 +222,10 @@ pub async fn reconcile(
     Ok(actions)
 }
 
-/// How the run loop reports this node's liveness each tick (node name + sandbox
-/// count). A remote agent POSTs `/heartbeat`; an in-process agent records to the
-/// control plane's in-memory liveness directly.
-pub type Heartbeat = Arc<dyn Fn(String, u64) + Send + Sync>;
+/// How the run loop reports this node's liveness each tick: node name, sandbox count,
+/// and the sandbox -> overlay-IP map (for building service endpoints). A remote agent
+/// POSTs `/heartbeat`; an in-process agent records to the CP's in-memory liveness.
+pub type Heartbeat = Arc<dyn Fn(String, u64, BTreeMap<String, String>) + Send + Sync>;
 
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
@@ -207,6 +248,7 @@ pub async fn run(
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);
     let mut ip = SandboxIp::new();
+    let mut pol = NetPolicy::new();
     // Shutdown signals: restore networking (pf/accounts/aliases) on a clean exit.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     tracing::info!(node = %node, "agent reconcile loop started");
@@ -227,19 +269,21 @@ pub async fn run(
             _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
             _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
-        match reconcile(&store, rt.as_ref(), &node, &mut ip).await {
+        match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol).await {
             Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile error: {e:#}"),
         }
-        // Report liveness out-of-band (off the durable store). Offloaded so a slow
-        // heartbeat POST never stalls the reconcile loop.
+        // Report liveness out-of-band (off the durable store) + the sandbox->IP map.
+        // Offloaded so a slow heartbeat POST never stalls the reconcile loop.
         let count = rt.list().await.len() as u64;
+        let ips = ip.assignments();
         let (hb, n) = (heartbeat.clone(), node.clone());
-        tokio::task::spawn_blocking(move || hb(n, count));
+        tokio::task::spawn_blocking(move || hb(n, count, ips));
     }
     tracing::info!(node = %node, "restoring node networking");
     ip.teardown();
+    pol.teardown();
 }
 
 /// In-memory runtime for tests: tracks a set of "running" sandboxes.
@@ -309,19 +353,19 @@ mod tests {
         ensure_node(&store, "node-a").await;
 
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 2);
 
         place_app(&store, "web", 3, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 3);
 
         place_app(&store, "web", 1, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 1);
 
         store.delete("App", "default", "web").await.unwrap();
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 0);
     }
 
@@ -353,13 +397,13 @@ mod tests {
         place_app_img(&store, "web", 3, "node-a", "web:1").await;
 
         let mut ip = SandboxIp::new();
-        reconcile(&store, &rt, "node-a", &mut ip).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new()).await.unwrap();
         assert_eq!(rt.list().await.iter().filter(|r| r.image == "web:1").count(), 3);
 
         // update the image -> replicas roll one per reconcile, never all-down
         place_app_img(&store, "web", 3, "node-a", "web:2").await;
         for _ in 0..6 {
-            reconcile(&store, &rt, "node-a", &mut ip).await.unwrap();
+            reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new()).await.unwrap();
             assert!(rt.list().await.len() >= 2, "at least 2 replicas stay up during the roll");
         }
         let imgs: Vec<String> = rt.list().await.into_iter().map(|r| r.image).collect();
@@ -384,7 +428,7 @@ mod tests {
         obj.status = serde_json::json!({ "replicas": 2, "placement": placement });
         store.create(obj).await.unwrap();
 
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
         let running = rt.list().await;
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].name, "web-0", "node-a runs only its placed replica");
@@ -400,7 +444,7 @@ mod tests {
         ensure_node(&store, "node-a").await;
         let before = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
         assert_eq!(rt.list().await.len(), 2, "placed replicas ran");
         let after = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
         assert_eq!(before, after, "reconcile left the Node object untouched");
@@ -412,7 +456,7 @@ mod tests {
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
         place_app(&store, "api", 2, "node-a").await;
-        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap(), 2);
-        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new()).await.unwrap(), 0);
+        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap(), 2);
+        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap(), 0);
     }
 }

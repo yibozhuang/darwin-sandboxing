@@ -59,6 +59,12 @@ impl SandboxIp {
         self.assigned.get(sandbox)
     }
 
+    /// The current sandbox -> IP map (reported in the heartbeat so the control plane
+    /// can build service endpoints from routable per-sandbox IPs).
+    pub fn assignments(&self) -> BTreeMap<String, String> {
+        self.assigned.clone()
+    }
+
     /// Alias assigned IPs on lo0, remove aliases for freed ones (root; no-op
     /// otherwise, so unprivileged dev still runs — just without real binding).
     pub fn apply(&mut self) {

@@ -39,6 +39,8 @@ fn builtins() -> Vec<KindInfo> {
         k("App", "apps", true),
         k("Service", "services", true),
         k("Network", "networks", true),
+        k("NetworkPolicy", "networkpolicies", true),
+        k("Ingress", "ingresses", true),
         k("Event", "events", true),
         k("ResourceDefinition", "resourcedefinitions", false),
     ]
@@ -131,6 +133,28 @@ pub struct ServiceSpec {
     pub app: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
+}
+
+/// An Ingress: expose a Service to the outside world. Each node runs a TCP gateway
+/// that listens on `port` and load-balances connections across the Service's replicas.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct IngressSpec {
+    /// External TCP port each node's gateway listens on.
+    pub port: u16,
+    /// The Service to forward to (its endpoints carry the target port).
+    pub service: String,
+}
+
+/// A NetworkPolicy: which Apps may reach `target`. A target named by any policy is
+/// default-deny inbound — only the `allow_from` Apps' sandboxes may connect. Apps
+/// with no policy stay open (default allow).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NetworkPolicySpec {
+    /// The App this policy protects.
+    pub target: String,
+    /// Apps allowed to reach the target (empty = deny all inbound to the target).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_from: Vec<String>,
 }
 
 impl Resources {

@@ -1,37 +1,19 @@
 //! The service controller. Every App with `ports` is its own Service: this keeps a
-//! `Service` object's `status.endpoints` in sync with where the App's replicas
-//! actually run (node address + port). Because dsbx sandboxes share the host
-//! network, a replica on node X is reachable at X's real IP:port across the fleet —
-//! so these endpoints are directly usable for cross-node service discovery
-//! (surfaced to sandboxes by the agent in P4c-2).
+//! `Service` object's `status.endpoints` in sync with where the App's replicas run.
+//! Endpoints are each replica's **overlay IP** (`100.64.N.h`) + port — the routable
+//! per-sandbox address the app binds via the interposer — reported by the agent in
+//! the heartbeat (in-memory liveness, §14). Cluster DNS + env discovery return these,
+//! so `<svc>.fleet` resolves to addresses reachable fleet-wide over the overlay.
 
+use crate::liveness::Liveness;
 use fleet_api::kinds::{AppSpec, ServiceSpec};
 use fleet_api::{Object, Store};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Host part of a node's advertised address ("http://host:port" -> "host").
-fn host_of(addr: &str) -> Option<String> {
-    addr.strip_prefix("http://")
-        .unwrap_or(addr)
-        .split(':')
-        .next()
-        .map(str::to_string)
-}
-
 /// Ensure a Service exists for each App with ports, with endpoints reflecting the
-/// current placement. Returns the number of Services created/updated.
-pub async fn reconcile_services(store: &Arc<dyn Store>) -> anyhow::Result<usize> {
-    let nodes = store.list("Node", None).await?;
-    let node_host: BTreeMap<String, String> = nodes
-        .items
-        .iter()
-        .filter_map(|n| {
-            let addr = n.status.get("address")?.as_str()?;
-            Some((n.metadata.name.clone(), host_of(addr)?))
-        })
-        .collect();
-
+/// current placement + reported overlay IPs. Returns the number created/updated.
+pub async fn reconcile_services(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let mut changed = 0;
     for app in &apps.items {
@@ -49,11 +31,12 @@ pub async fn reconcile_services(store: &Arc<dyn Store>) -> anyhow::Result<usize>
 
         let mut endpoints = Vec::new();
         for (replica, node) in &placement {
-            if let Some(host) = node_host.get(node) {
+            // The replica's overlay IP, as reported by its node in the heartbeat.
+            if let Some(ip) = live.sandbox_ip(node, replica) {
                 for port in &spec.ports {
                     endpoints.push(serde_json::json!({
                         "replica": replica,
-                        "address": format!("{host}:{port}"),
+                        "address": format!("{ip}:{port}"),
                     }));
                 }
             }
@@ -84,7 +67,7 @@ pub async fn reconcile_services(store: &Arc<dyn Store>) -> anyhow::Result<usize>
     Ok(changed)
 }
 
-pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
+pub async fn run(store: Arc<dyn Store>, live: Liveness, resync: std::time::Duration) {
     use tokio_stream::StreamExt;
     let mut apps = store.watch("App");
     let mut tick = tokio::time::interval(resync);
@@ -94,7 +77,7 @@ pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
             _ = tick.tick() => {}
             _ = apps.next() => {}
         }
-        if let Err(e) = reconcile_services(&store).await {
+        if let Err(e) = reconcile_services(&store, &live).await {
             tracing::warn!("service reconcile: {e:#}");
         }
     }
@@ -106,13 +89,10 @@ mod tests {
     use fleet_api::MemoryStore;
 
     #[tokio::test]
-    async fn builds_endpoints_from_placement() {
+    async fn builds_endpoints_from_reported_overlay_ips() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        // two nodes with advertised addresses
-        for (n, h) in [("a", "10.0.0.1"), ("b", "10.0.0.2")] {
-            let mut node = Object::new("Node", n);
-            node.status = serde_json::json!({ "address": format!("http://{h}:9000") });
-            store.create(node).await.unwrap();
+        for n in ["a", "b"] {
+            store.create(Object::new("Node", n)).await.unwrap();
         }
         // an app with a port, placed across both nodes
         let mut app = Object::new("App", "web").with_spec(&AppSpec {
@@ -124,12 +104,23 @@ mod tests {
         app.status = serde_json::json!({ "placement": { "web-0": "a", "web-1": "b" } });
         store.create(app).await.unwrap();
 
-        assert_eq!(reconcile_services(&store).await.unwrap(), 1);
+        // Nodes report their sandboxes' overlay IPs via the heartbeat.
+        let live = Liveness::default();
+        live.record("a", 1, [("web-0".to_string(), "100.64.0.2".to_string())].into());
+        live.record("b", 1, [("web-1".to_string(), "100.64.1.5".to_string())].into());
+
+        assert_eq!(reconcile_services(&store, &live).await.unwrap(), 1);
         let svc = store.get("Service", "default", "web").await.unwrap();
-        let eps = svc.status["endpoints"].as_array().unwrap();
-        let addrs: Vec<&str> = eps.iter().filter_map(|e| e["address"].as_str()).collect();
-        assert!(addrs.contains(&"10.0.0.1:8080") && addrs.contains(&"10.0.0.2:8080"));
-        // idempotent
-        assert_eq!(reconcile_services(&store).await.unwrap(), 0);
+        let addrs: Vec<&str> = svc.status["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["address"].as_str())
+            .collect();
+        assert!(
+            addrs.contains(&"100.64.0.2:8080") && addrs.contains(&"100.64.1.5:8080"),
+            "overlay-IP endpoints; got {addrs:?}"
+        );
+        assert_eq!(reconcile_services(&store, &live).await.unwrap(), 0); // idempotent
     }
 }

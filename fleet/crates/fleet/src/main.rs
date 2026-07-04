@@ -91,6 +91,10 @@ enum Cmd {
         /// sandboxes resolve *.fleet (root).
         #[arg(long)]
         dns: Option<String>,
+        /// Join the cross-node overlay (utun + UDP); needs root. Uses --advertise as
+        /// this node's reachable IP for peers.
+        #[arg(long)]
+        overlay: bool,
         /// Reconcile/poll interval, seconds.
         #[arg(long, default_value = "2")]
         resync: u64,
@@ -273,9 +277,10 @@ async fn main() -> Result<()> {
                 store.clone(),
                 std::time::Duration::from_secs(5),
             ));
-            // Keep each App's Service endpoints in sync with its placement.
+            // Keep each App's Service endpoints in sync (overlay IPs from liveness).
             tokio::spawn(fleet_server::service::run(
                 store.clone(),
+                liveness.clone(),
                 std::time::Duration::from_secs(5),
             ));
             // Reflect in-use namespaces as first-class Namespace objects.
@@ -322,8 +327,11 @@ async fn main() -> Result<()> {
                 };
                 // In-process agent records liveness directly into the shared tracker.
                 let live = liveness.clone();
-                let hb: fleet_agent::Heartbeat =
-                    std::sync::Arc::new(move |node: String, count: u64| live.record(&node, count));
+                let hb: fleet_agent::Heartbeat = std::sync::Arc::new(
+                    move |node: String, count: u64, ips: std::collections::BTreeMap<String, String>| {
+                        live.record(&node, count, ips)
+                    },
+                );
                 tokio::spawn(fleet_agent::run(
                     store.clone(),
                     rt,
@@ -338,6 +346,7 @@ async fn main() -> Result<()> {
             node,
             advertise,
             dns,
+            overlay,
             resync,
             mock_runtime,
         } => {
@@ -358,6 +367,19 @@ async fn main() -> Result<()> {
             fleet_agent::register_node(&cli.server, &name, &format!("http://{advertise}:{port}"))?;
             let store: Arc<dyn fleet_api::Store> =
                 Arc::new(fleet_agent::RemoteStore::new(&cli.server));
+            // Run ingress gateways (north-south TCP proxy per Ingress).
+            tokio::spawn(fleet_agent::ingress::run(
+                store.clone(),
+                std::time::Duration::from_secs(5),
+            ));
+            // Join the cross-node overlay (utun + UDP + peer sync) if requested.
+            if overlay {
+                tokio::spawn(fleet_agent::overlay::run_overlay(
+                    store.clone(),
+                    name.clone(),
+                    advertise.clone(),
+                ));
+            }
             let rt: Arc<dyn fleet_agent::Runtime> = if mock_runtime {
                 Arc::new(fleet_agent::MockRuntime::default())
             } else {
@@ -367,12 +389,14 @@ async fn main() -> Result<()> {
             // durable store), so a fleet of nodes doesn't flood it with writes.
             let hb_agent = fleet_api::client::build_agent();
             let hb_server = cli.server.trim_end_matches('/').to_string();
-            let hb: fleet_agent::Heartbeat = std::sync::Arc::new(move |node: String, count: u64| {
-                sandbox_count.store(count, std::sync::atomic::Ordering::Relaxed);
-                let _ = hb_agent
-                    .post(&format!("{hb_server}/heartbeat"))
-                    .send_json(serde_json::json!({ "node": node, "sandbox_count": count }));
-            });
+            let hb: fleet_agent::Heartbeat = std::sync::Arc::new(
+                move |node: String, count: u64, ips: std::collections::BTreeMap<String, String>| {
+                    sandbox_count.store(count, std::sync::atomic::Ordering::Relaxed);
+                    let _ = hb_agent.post(&format!("{hb_server}/heartbeat")).send_json(
+                        serde_json::json!({ "node": node, "sandbox_count": count, "sandbox_ips": ips }),
+                    );
+                },
+            );
             tracing::info!(node = %name, server = %cli.server, "node agent starting");
             fleet_agent::run(store, rt, name, std::time::Duration::from_secs(resync), hb).await;
             if dns.is_some() {

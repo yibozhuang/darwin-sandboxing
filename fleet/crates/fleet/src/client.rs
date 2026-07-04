@@ -353,6 +353,28 @@ fn print_table(kind: &str, items: &[Object]) {
                 println!("{:<24} {}", o.metadata.name, age(o));
             }
         }
+        "Ingress" => {
+            println!("{:<18} {:<8} {:<14} AGE", "NAME", "PORT", "SERVICE");
+            for o in items {
+                let port = o.spec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                let svc = o.spec.get("service").and_then(|v| v.as_str()).unwrap_or("-");
+                println!("{:<18} {:<8} {:<14} {}", o.metadata.name, port, svc, age(o));
+            }
+        }
+        "NetworkPolicy" => {
+            println!("{:<18} {:<12} {:<24} AGE", "NAME", "TARGET", "ALLOW-FROM");
+            for o in items {
+                let target = o.spec.get("target").and_then(|v| v.as_str()).unwrap_or("-");
+                let allow = o
+                    .spec
+                    .get("allow_from")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(deny all)".into());
+                println!("{:<18} {:<12} {:<24} {}", o.metadata.name, target, allow, age(o));
+            }
+        }
         "Service" => {
             println!("{:<18} {:<10} {:<6} ENDPOINTS", "NAME", "APP", "PORTS");
             for o in items {
