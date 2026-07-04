@@ -10,8 +10,10 @@ pub mod crd;
 pub mod dns;
 pub mod events;
 pub mod liveness;
+pub mod metrics;
 pub mod namespace;
 pub mod network;
+pub mod placement;
 pub mod raft;
 pub mod scheduler;
 pub mod service;
@@ -56,6 +58,7 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
             "/api/v1/:plural/:namespace/:name",
             get(get_one).put(update).delete(delete_one),
         )
+        .layer(axum::middleware::from_fn(crate::metrics::observe))
         .with_state(ApiState { store, liveness })
 }
 
@@ -67,11 +70,14 @@ struct Heartbeat {
     /// sandbox name -> overlay IP (so the service controller can build endpoints).
     #[serde(default)]
     sandbox_ips: std::collections::BTreeMap<String, String>,
+    /// replicas passing their health check (endpoints/status gate on this).
+    #[serde(default)]
+    ready: std::collections::BTreeSet<String>,
 }
 
 /// Record a node heartbeat in memory (never the durable store).
 async fn heartbeat(State(st): State<ApiState>, Json(hb): Json<Heartbeat>) -> impl IntoResponse {
-    st.liveness.record(&hb.node, hb.sandbox_count, hb.sandbox_ips);
+    st.liveness.record(&hb.node, hb.sandbox_count, hb.sandbox_ips, hb.ready);
     StatusCode::OK
 }
 
@@ -192,6 +198,8 @@ async fn metrics(State(st): State<ApiState>) -> impl IntoResponse {
     let sandboxes: u64 = nodes.iter().filter_map(|n| n.status.get("sandbox_count").and_then(|v| v.as_u64())).sum();
     let desired: u64 = apps.iter().filter_map(|a| a.status.get("replicas").and_then(|v| v.as_u64())).sum();
     let running: u64 = apps.iter().filter_map(|a| a.status.get("readyReplicas").and_then(|v| v.as_u64())).sum();
+    // Replicas the scheduler couldn't place (no fitting/ready node) — a key health signal.
+    let pending = desired.saturating_sub(running);
 
     let mut b = String::new();
     let g = |b: &mut String, name: &str, help: &str, v: u64| {
@@ -202,10 +210,12 @@ async fn metrics(State(st): State<ApiState>) -> impl IntoResponse {
     g(&mut b, "fleet_events", "Number of Events", events as u64);
     g(&mut b, "fleet_replicas_desired", "Desired App replicas", desired);
     g(&mut b, "fleet_replicas_ready", "Placed/ready App replicas", running);
+    g(&mut b, "fleet_replicas_pending", "Desired replicas not yet placed", pending);
     g(&mut b, "fleet_sandboxes", "Running sandboxes across nodes", sandboxes);
     b.push_str("# HELP fleet_nodes Nodes by readiness\n# TYPE fleet_nodes gauge\n");
     b.push_str(&format!("fleet_nodes{{state=\"ready\"}} {ready}\n"));
     b.push_str(&format!("fleet_nodes{{state=\"notready\"}} {}\n", nodes.len() - ready));
+    crate::metrics::render_http(&mut b);
     ([("content-type", "text/plain; version=0.0.4")], b)
 }
 

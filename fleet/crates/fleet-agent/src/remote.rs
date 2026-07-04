@@ -188,7 +188,12 @@ pub fn register_node(server: &str, name: &str, address: &str) -> anyhow::Result<
     match agent.post(&format!("{base}/api/v1/nodes")).send_json(&node) {
         Ok(_) => tracing::info!(node = name, "registered with control plane"),
         Err(ureq::Error::Status(409, _)) => {
-            agent.put(&format!("{base}/api/v1/nodes/default/{name}")).send_json(&node)?;
+            // Node already exists: merge our (agent-owned) status into it, preserving
+            // any operator-set spec (e.g. a cordon) across an agent restart.
+            let url = format!("{base}/api/v1/nodes/default/{name}");
+            let mut existing: Object = agent.get(&url).call()?.into_json()?;
+            existing.status = node.status;
+            agent.put(&url).send_json(&existing)?;
             tracing::info!(node = name, "re-registered with control plane");
         }
         Err(e) => anyhow::bail!("registering node: {e}"),

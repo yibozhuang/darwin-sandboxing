@@ -8,9 +8,10 @@
 use async_trait::async_trait;
 use fleet_api::kinds::AppSpec;
 use fleet_api::Store;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+mod health;
 pub mod ingress;
 mod keg_runtime;
 mod logserver;
@@ -37,6 +38,8 @@ pub struct SandboxSpec {
     pub namespace: String,
     pub image: String,
     pub env: Vec<String>,
+    /// Host paths shared read+write into the sandbox (persistent volumes).
+    pub mounts: Vec<String>,
     /// Dedicated uid for network isolation (assigned when the App is on a Network).
     pub uid: Option<u32>,
 }
@@ -59,6 +62,17 @@ pub trait Runtime: Send + Sync {
     async fn stop(&self, name: &str) -> anyhow::Result<()>;
 }
 
+/// The host directory backing one replica's named volume. Rooted at
+/// `$FLEET_VOLUME_ROOT` (default `$HOME/.fleet/volumes`); stable across restarts +
+/// reschedules to the same node, so a stateful replica keeps its data.
+fn volume_dir(app: &str, replica: &str, name: &str) -> std::path::PathBuf {
+    let root = std::env::var("FLEET_VOLUME_ROOT").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        format!("{home}/.fleet/volumes")
+    });
+    std::path::PathBuf::from(root).join(format!("{app}-{replica}")).join(name)
+}
+
 /// Read an App's `status.placement` ({replica-name → node-name}) written by the
 /// scheduler.
 fn placement(app: &fleet_api::Object) -> BTreeMap<String, String> {
@@ -72,12 +86,14 @@ fn placement(app: &fleet_api::Object) -> BTreeMap<String, String> {
 /// here, and report the node's sandbox count. Idempotent. The scheduler (control
 /// plane) owns App placement + status; the agent only runs its share and owns its
 /// own Node's status — so there are no multi-writer conflicts across nodes.
+#[allow(clippy::too_many_arguments)]
 pub async fn reconcile(
     store: &Arc<dyn Store>,
     rt: &dyn Runtime,
     node: &str,
     ip: &mut SandboxIp,
     pol: &mut NetPolicy,
+    hp: &mut health::Health,
 ) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
@@ -85,23 +101,44 @@ pub async fn reconcile(
 
     // Replicas the scheduler assigned to this node -> how to run them.
     let mut desired: BTreeMap<String, SandboxSpec> = BTreeMap::new();
+    let mut app_probes: BTreeMap<String, fleet_api::kinds::Probe> = BTreeMap::new();
+    let mut app_max_unavail: BTreeMap<String, u32> = BTreeMap::new();
     for app in &apps.items {
         let spec: AppSpec = serde_json::from_value(app.spec.clone()).unwrap_or_default();
+        if let Some(h) = &spec.health {
+            app_probes.insert(app.metadata.name.clone(), h.clone());
+        }
+        if let Some(mu) = spec.max_unavailable {
+            app_max_unavail.insert(app.metadata.name.clone(), mu);
+        }
         for (replica, home) in placement(app) {
             if home != node {
                 continue;
             }
-            desired.insert(
-                replica.clone(),
-                SandboxSpec {
-                    name: replica.clone(),
-                    app: app.metadata.name.clone(),
-                    namespace: app.metadata.namespace.clone(),
-                    image: spec.image.clone(),
-                    env: spec.env.clone(),
-                    uid: None,
-                },
-            );
+            let mut sb = SandboxSpec {
+                name: replica.clone(),
+                app: app.metadata.name.clone(),
+                namespace: app.metadata.namespace.clone(),
+                image: spec.image.clone(),
+                env: spec.env.clone(),
+                mounts: Vec::new(),
+                uid: None,
+            };
+            // Persistent volumes: a stable per-replica host dir, shared read+write, with
+            // its path exposed via env (survives restart + reschedule-to-same-node).
+            for vol in &spec.volumes {
+                let dir = volume_dir(&sb.app, &replica, &vol.name);
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let path = dir.to_string_lossy().into_owned();
+                    sb.mounts.push(path.clone());
+                    let key = vol.name.to_uppercase().replace('-', "_");
+                    sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
+                    if let Some(ev) = &vol.env {
+                        sb.env.push(format!("{ev}={path}"));
+                    }
+                }
+            }
+            desired.insert(replica.clone(), sb);
         }
     }
 
@@ -202,17 +239,70 @@ pub async fn reconcile(
         }
     }
 
-    // Rolling update: if a running replica's image no longer matches the App's spec,
-    // recreate it (stop now -> started fresh next reconcile). At most one outdated
-    // replica per App per pass, so an update rolls rather than dropping everything.
-    let mut rolled: HashSet<String> = HashSet::new();
-    for r in &running {
-        if let Some(spec) = desired.get(&r.name) {
-            if r.image != spec.image && !rolled.contains(&r.app) {
+    // Rolling update: recreate replicas whose image is outdated (stop now -> started
+    // fresh next reconcile), keeping at most `max_unavailable` (default 1) of an App's
+    // replicas down at once. Health-gated — a replica counts as available only when
+    // running AND ready, so a bad image can't take every replica down.
+    let running_names: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
+    let outdated_apps: BTreeSet<String> = running
+        .iter()
+        .filter(|r| desired.get(&r.name).is_some_and(|d| d.image != r.image))
+        .map(|r| r.app.clone())
+        .collect();
+    for app in &outdated_apps {
+        let budget = app_max_unavail.get(app).copied().unwrap_or(1).max(1) as usize;
+        let app_desired: Vec<&String> = desired
+            .keys()
+            .filter(|n| n.rsplit_once('-').map(|(a, _)| a) == Some(app.as_str()))
+            .collect();
+        let available = app_desired
+            .iter()
+            .filter(|n| running_names.contains(n.as_str()) && hp.is_ready(n))
+            .count();
+        let mut unavailable = app_desired.len().saturating_sub(available);
+        for r in &running {
+            if &r.app != app || unavailable >= budget {
+                continue;
+            }
+            if desired.get(&r.name).is_some_and(|d| d.image != r.image) {
                 rt.stop(&r.name).await?;
-                rolled.insert(r.app.clone());
+                unavailable += 1;
                 actions += 1;
             }
+        }
+    }
+
+    // Health: probe each running replica that declares a check (against its own IP),
+    // mark readiness (gates its Service endpoint, reported via the heartbeat), and
+    // restart replicas that fail repeatedly (self-heal). No-probe replicas are ready.
+    let live_now: BTreeSet<String> = rt.list().await.iter().map(|r| r.name.clone()).collect();
+    hp.retain(&live_now);
+    let mut probes = Vec::new();
+    for name in &live_now {
+        let app = name.rsplit_once('-').map(|(a, _)| a).unwrap_or("");
+        match app_probes.get(app) {
+            Some(p) => {
+                if let Some(addr) = ip.ip(name).cloned() {
+                    let (n, pr) = (name.clone(), p.clone());
+                    probes.push(async move {
+                        (n, health::probe(&addr, &pr, std::time::Duration::from_millis(800)).await)
+                    });
+                }
+            }
+            None => hp.record(name, true), // no probe -> ready
+        }
+    }
+    for (name, ok) in futures::future::join_all(probes).await {
+        hp.record(&name, ok);
+        let app = name.rsplit_once('-').map(|(a, _)| a).unwrap_or("");
+        let threshold = app_probes
+            .get(app)
+            .and_then(|p| p.failure_threshold)
+            .unwrap_or(health::DEFAULT_THRESHOLD);
+        if !hp.is_ready(&name) && hp.failing(&name, threshold) {
+            tracing::warn!(replica = %name, "health check failing; restarting");
+            let _ = rt.stop(&name).await; // reconcile restarts it next pass
+            actions += 1;
         }
     }
 
@@ -225,7 +315,7 @@ pub async fn reconcile(
 /// How the run loop reports this node's liveness each tick: node name, sandbox count,
 /// and the sandbox -> overlay-IP map (for building service endpoints). A remote agent
 /// POSTs `/heartbeat`; an in-process agent records to the CP's in-memory liveness.
-pub type Heartbeat = Arc<dyn Fn(String, u64, BTreeMap<String, String>) + Send + Sync>;
+pub type Heartbeat = Arc<dyn Fn(String, u64, BTreeMap<String, String>, Vec<String>) + Send + Sync>;
 
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
@@ -249,6 +339,7 @@ pub async fn run(
     let mut tick = tokio::time::interval(resync);
     let mut ip = SandboxIp::new();
     let mut pol = NetPolicy::new();
+    let mut hp = health::Health::default();
     // Shutdown signals: restore networking (pf/accounts/aliases) on a clean exit.
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     tracing::info!(node = %node, "agent reconcile loop started");
@@ -269,7 +360,7 @@ pub async fn run(
             _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
             _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
-        match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol).await {
+        match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol, &mut hp).await {
             Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile error: {e:#}"),
@@ -278,8 +369,9 @@ pub async fn run(
         // Offloaded so a slow heartbeat POST never stalls the reconcile loop.
         let count = rt.list().await.len() as u64;
         let ips = ip.assignments();
+        let ready = hp.ready_list();
         let (hb, n) = (heartbeat.clone(), node.clone());
-        tokio::task::spawn_blocking(move || hb(n, count, ips));
+        tokio::task::spawn_blocking(move || hb(n, count, ips, ready));
     }
     tracing::info!(node = %node, "restoring node networking");
     ip.teardown();
@@ -290,6 +382,7 @@ pub async fn run(
 #[derive(Default)]
 pub struct MockRuntime {
     running: std::sync::Mutex<Vec<Running>>,
+    started: std::sync::Mutex<Vec<SandboxSpec>>,
 }
 
 #[async_trait]
@@ -298,6 +391,7 @@ impl Runtime for MockRuntime {
         self.running.lock().unwrap().clone()
     }
     async fn start(&self, spec: &SandboxSpec) -> anyhow::Result<()> {
+        self.started.lock().unwrap().push(spec.clone());
         self.running.lock().unwrap().push(Running {
             name: spec.name.clone(),
             app: spec.app.clone(),
@@ -323,6 +417,40 @@ mod tests {
             n.status = serde_json::json!({ "ready": true, "sandbox_count": 0 });
             store.create(n).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn provisions_persistent_volumes() {
+        let tmp = std::env::temp_dir().join(format!("fleet-vol-{}", std::process::id()));
+        std::env::set_var("FLEET_VOLUME_ROOT", &tmp);
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        let mut obj = Object::new("App", "db").with_spec(&AppSpec {
+            image: "db:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "data".into(),
+                env: Some("PGDATA".into()),
+            }],
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "db-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        let rt = MockRuntime::default();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+
+        // a stable host dir was created + shared + exposed via env
+        let dir = tmp.join("db-db-0").join("data");
+        assert!(dir.exists(), "volume dir provisioned: {dir:?}");
+        let started = rt.started.lock().unwrap();
+        let spec = started.iter().find(|s| s.name == "db-0").unwrap();
+        assert!(spec.mounts.iter().any(|m| m.ends_with("db-db-0/data")), "mount: {:?}", spec.mounts);
+        assert!(spec.env.iter().any(|e| e.starts_with("PGDATA=")), "PGDATA set: {:?}", spec.env);
+        assert!(spec.env.iter().any(|e| e.starts_with("FLEET_VOLUME_DATA=")), "FLEET_VOLUME_DATA set");
+
+        std::fs::remove_dir_all(&tmp).ok();
+        std::env::remove_var("FLEET_VOLUME_ROOT");
     }
 
     /// Create/update an App whose replicas are all placed on `node` (as the
@@ -353,30 +481,42 @@ mod tests {
         ensure_node(&store, "node-a").await;
 
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
         assert_eq!(rt.list().await.len(), 2);
 
         place_app(&store, "web", 3, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
         assert_eq!(rt.list().await.len(), 3);
 
         place_app(&store, "web", 1, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
         assert_eq!(rt.list().await.len(), 1);
 
         store.delete("App", "default", "web").await.unwrap();
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
         assert_eq!(rt.list().await.len(), 0);
     }
 
     /// Place an App on `node` with an explicit image (for update tests).
     async fn place_app_img(store: &Arc<dyn Store>, name: &str, replicas: u32, node: &str, image: &str) {
+        place_app_img_mu(store, name, replicas, node, image, None).await
+    }
+
+    async fn place_app_img_mu(
+        store: &Arc<dyn Store>,
+        name: &str,
+        replicas: u32,
+        node: &str,
+        image: &str,
+        max_unavailable: Option<u32>,
+    ) {
         let placement: BTreeMap<String, String> = (0..replicas)
             .map(|i| (format!("{name}-{i}"), node.to_string()))
             .collect();
         let mut obj = Object::new("App", name).with_spec(&AppSpec {
             image: image.into(),
             replicas,
+            max_unavailable,
             ..Default::default()
         });
         obj.status = serde_json::json!({ "replicas": replicas, "placement": placement });
@@ -390,6 +530,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn max_unavailable_rolls_multiple_replicas_at_once() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let rt = MockRuntime::default();
+        ensure_node(&store, "node-a").await;
+        place_app_img_mu(&store, "web", 4, "node-a", "web:1", Some(2)).await;
+
+        let mut ip = SandboxIp::new();
+        let mut hp = health::Health::default();
+        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
+        assert_eq!(rt.list().await.len(), 4);
+
+        // update image with max_unavailable=2 -> two replicas roll down together
+        place_app_img_mu(&store, "web", 4, "node-a", "web:2", Some(2)).await;
+        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
+        assert_eq!(rt.list().await.len(), 2, "2 of 4 down at once (max_unavailable=2)");
+    }
+
+    #[tokio::test]
     async fn image_change_rolls_replicas_one_at_a_time() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let rt = MockRuntime::default();
@@ -397,13 +555,16 @@ mod tests {
         place_app_img(&store, "web", 3, "node-a", "web:1").await;
 
         let mut ip = SandboxIp::new();
-        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new()).await.unwrap();
+        // one persistent Health tracker (readiness must survive across passes so the
+        // health-gated roll can advance) — as run() keeps it across reconciles.
+        let mut hp = health::Health::default();
+        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
         assert_eq!(rt.list().await.iter().filter(|r| r.image == "web:1").count(), 3);
 
-        // update the image -> replicas roll one per reconcile, never all-down
+        // update the image -> replicas roll one per reconcile (health-gated), never all-down
         place_app_img(&store, "web", 3, "node-a", "web:2").await;
-        for _ in 0..6 {
-            reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new()).await.unwrap();
+        for _ in 0..8 {
+            reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
             assert!(rt.list().await.len() >= 2, "at least 2 replicas stay up during the roll");
         }
         let imgs: Vec<String> = rt.list().await.into_iter().map(|r| r.image).collect();
@@ -428,7 +589,7 @@ mod tests {
         obj.status = serde_json::json!({ "replicas": 2, "placement": placement });
         store.create(obj).await.unwrap();
 
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
         let running = rt.list().await;
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].name, "web-0", "node-a runs only its placed replica");
@@ -444,7 +605,7 @@ mod tests {
         ensure_node(&store, "node-a").await;
         let before = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap();
+        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
         assert_eq!(rt.list().await.len(), 2, "placed replicas ran");
         let after = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
         assert_eq!(before, after, "reconcile left the Node object untouched");
@@ -456,7 +617,7 @@ mod tests {
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
         place_app(&store, "api", 2, "node-a").await;
-        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap(), 2);
-        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new()).await.unwrap(), 0);
+        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap(), 2);
+        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap(), 0);
     }
 }

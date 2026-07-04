@@ -126,6 +126,12 @@ enum Cmd {
     Delete { kind: String, name: String },
     /// Set an App's replica count.
     Scale { app: String, replicas: u32 },
+    /// Mark a node unschedulable (keeps its existing replicas).
+    Cordon { node: String },
+    /// Make a cordoned/draining node schedulable again.
+    Uncordon { node: String },
+    /// Cordon a node and evict its replicas (reschedule them elsewhere).
+    Drain { node: String },
     /// Generate a TLS PKI (CA + server + client certs) into a directory.
     GenCerts {
         #[arg(long, default_value = "certs")]
@@ -188,11 +194,18 @@ fn default_node_name() -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    // Structured logging. RUST_LOG controls levels (default info); FLEET_LOG=json emits
+    // one JSON object per line (with span fields) for log aggregation, else a readable
+    // console format. Spans (http.request, scheduler, agent) attach context to each line.
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let json = std::env::var("FLEET_LOG").is_ok_and(|v| v == "json");
+    let sub = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
+    if json {
+        sub.json().flatten_event(true).init();
+    } else {
+        sub.init();
+    }
 
     let cli = Cli::parse();
     match cli.cmd {
@@ -328,8 +341,11 @@ async fn main() -> Result<()> {
                 // In-process agent records liveness directly into the shared tracker.
                 let live = liveness.clone();
                 let hb: fleet_agent::Heartbeat = std::sync::Arc::new(
-                    move |node: String, count: u64, ips: std::collections::BTreeMap<String, String>| {
-                        live.record(&node, count, ips)
+                    move |node: String,
+                          count: u64,
+                          ips: std::collections::BTreeMap<String, String>,
+                          ready: Vec<String>| {
+                        live.record(&node, count, ips, ready.into_iter().collect())
                     },
                 );
                 tokio::spawn(fleet_agent::run(
@@ -390,10 +406,13 @@ async fn main() -> Result<()> {
             let hb_agent = fleet_api::client::build_agent();
             let hb_server = cli.server.trim_end_matches('/').to_string();
             let hb: fleet_agent::Heartbeat = std::sync::Arc::new(
-                move |node: String, count: u64, ips: std::collections::BTreeMap<String, String>| {
+                move |node: String,
+                      count: u64,
+                      ips: std::collections::BTreeMap<String, String>,
+                      ready: Vec<String>| {
                     sandbox_count.store(count, std::sync::atomic::Ordering::Relaxed);
                     let _ = hb_agent.post(&format!("{hb_server}/heartbeat")).send_json(
-                        serde_json::json!({ "node": node, "sandbox_count": count, "sandbox_ips": ips }),
+                        serde_json::json!({ "node": node, "sandbox_count": count, "sandbox_ips": ips, "ready": ready }),
                     );
                 },
             );
@@ -428,6 +447,18 @@ async fn main() -> Result<()> {
         }
         Cmd::Scale { app, replicas } => {
             Client::new(&cli.server).scale(&app, replicas, &cli.namespace)?
+        }
+        Cmd::Cordon { node } => {
+            Client::new(&cli.server).cordon(&node, true, false)?;
+            println!("node/{node} cordoned (no new replicas; existing kept)");
+        }
+        Cmd::Uncordon { node } => {
+            Client::new(&cli.server).cordon(&node, false, false)?;
+            println!("node/{node} uncordoned");
+        }
+        Cmd::Drain { node } => {
+            Client::new(&cli.server).cordon(&node, true, true)?;
+            println!("node/{node} draining (replicas rescheduling elsewhere)");
         }
         Cmd::GenCerts { dir, sans } => {
             fleet_server::tls::gen_certs(&dir, &sans)?;
