@@ -1,0 +1,8 @@
+# The simplest thing you can deploy: an App = an image + a replica count.
+# The scheduler places the replicas on ready nodes; the agent runs each as a dsbx sandbox.
+kind: App
+metadata:
+  name: hello
+spec:
+  image: 127.0.0.1:5001/hello:1   # pushed to the in-cluster registry by run.sh
+  replicas: 3

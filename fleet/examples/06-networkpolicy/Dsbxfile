@@ -1,0 +1,5 @@
+# One HTTP image reused for db/api/web (each sets its own PORT via the App's env).
+TAG net-app:1
+COPY ./httpapp app/httpapp
+CMD ["${BUNDLE}/app/httpapp"]
+NETWORK

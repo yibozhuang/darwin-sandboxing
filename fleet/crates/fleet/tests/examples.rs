@@ -38,13 +38,24 @@ fn every_example_parses_and_applies() {
     let client = Client::new(&base);
 
     let dir = examples_dir();
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "yaml" || x == "yml"))
-        .collect();
+    // Each example is its own folder (NN-name/NN-name.yaml, plus a few extra manifests),
+    // so collect .yaml from the top level AND one level of subdirectories.
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    let is_manifest = |p: &std::path::Path| p.extension().is_some_and(|x| x == "yaml" || x == "yml");
+    for e in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())).flatten() {
+        let p = e.path();
+        if is_manifest(&p) {
+            files.push(p);
+        } else if p.is_dir() {
+            for e2 in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+                if is_manifest(&e2.path()) {
+                    files.push(e2.path());
+                }
+            }
+        }
+    }
     files.sort();
-    assert!(!files.is_empty(), "no example manifests found in {}", dir.display());
+    assert!(!files.is_empty(), "no example manifests found under {}", dir.display());
 
     let mut total = 0;
     for f in &files {

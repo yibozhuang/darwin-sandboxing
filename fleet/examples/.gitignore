@@ -1,0 +1,5 @@
+# Compiled example binaries (run.sh builds these with rustc) + local data.
+registry
+httpapp
+data/
+*.o

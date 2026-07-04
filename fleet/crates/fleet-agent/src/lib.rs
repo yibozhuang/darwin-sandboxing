@@ -60,6 +60,19 @@ pub trait Runtime: Send + Sync {
     async fn list(&self) -> Vec<Running>;
     async fn start(&self, spec: &SandboxSpec) -> anyhow::Result<()>;
     async fn stop(&self, name: &str) -> anyhow::Result<()>;
+
+    /// Garbage-collect: remove every sandbox this runtime manages that is NOT in `keep`
+    /// — moved/removed replicas AND stale *dead* records left by crashes or deleted Apps.
+    /// Default = stop the live ones (`list` is liveness-filtered); `KegRuntime` also
+    /// clears dead records so they don't accumulate.
+    async fn prune(&self, keep: &BTreeSet<String>) -> anyhow::Result<()> {
+        for r in self.list().await {
+            if !keep.contains(&r.name) {
+                let _ = self.stop(&r.name).await;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The host directory backing one replica's named volume. Rooted at
@@ -124,6 +137,9 @@ pub async fn reconcile(
                 mounts: Vec::new(),
                 uid: None,
             };
+            // Give each replica its identity: FLEET_REPLICA=<app>-<i>, FLEET_APP=<app>.
+            sb.env.push(format!("FLEET_REPLICA={replica}"));
+            sb.env.push(format!("FLEET_APP={}", app.metadata.name));
             // Persistent volumes: a stable per-replica host dir, shared read+write, with
             // its path exposed via env (survives restart + reschedule-to-same-node).
             for vol in &spec.volumes {
@@ -183,9 +199,17 @@ pub async fn reconcile(
     }
     ip.reconcile(&desired.keys().cloned().collect());
     ip.apply();
-    for (name, spec) in desired.iter_mut() {
-        if let Some(addr) = ip.ip(name) {
-            spec.env.push(format!("DSBX_BIND_IP={addr}"));
+    // Pin each sandbox to its per-sandbox IP ONLY when that IP is actually aliased —
+    // which requires root (`ip.apply()` no-ops otherwise). Without root there is no
+    // per-sandbox networking, so we leave DSBX_BIND_IP unset and the app binds the shared
+    // host loopback (like a keg sandbox) — reachable at 127.0.0.1, so single-node dev and
+    // the examples work with no sudo. (Trade-off: without root, co-located replicas of the
+    // same port would collide; the per-sandbox-IP layer that prevents that needs root.)
+    if keg::network::is_root() {
+        for (name, spec) in desired.iter_mut() {
+            if let Some(addr) = ip.ip(name) {
+                spec.env.push(format!("DSBX_BIND_IP={addr}"));
+            }
         }
     }
 
@@ -225,19 +249,27 @@ pub async fn reconcile(
     }
 
     let have: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
-    for (name, spec) in &desired {
-        if !have.contains(name.as_str()) {
-            rt.start(spec).await?;
-            actions += 1;
+    // Start missing replicas CONCURRENTLY, and isolate failures: one slow/failing start
+    // (e.g. an image whose registry is briefly down and whose pull retries) must not
+    // serialize ahead of — or abort — the others. So a local-image replica (like the
+    // registry itself) comes up immediately instead of waiting behind other replicas'
+    // retrying pulls. Failures are logged; the next reconcile retries them.
+    let starts = desired
+        .iter()
+        .filter(|(name, _)| !have.contains(name.as_str()))
+        .map(|(name, spec)| async move { (name.as_str(), rt.start(spec).await) });
+    for (name, res) in futures::future::join_all(starts).await {
+        match res {
+            Ok(()) => actions += 1,
+            Err(e) => tracing::warn!(replica = %name, "start failed (will retry): {e:#}"),
         }
     }
-    // stop anything running here that isn't assigned here anymore (moved / removed)
-    for r in &running {
-        if !desired.contains_key(&r.name) {
-            rt.stop(&r.name).await?;
-            actions += 1;
-        }
-    }
+    // GC: remove anything managed here that isn't assigned here anymore (moved / removed
+    // App) plus stale dead records — see Runtime::prune.
+    let keep: BTreeSet<String> = desired.keys().cloned().collect();
+    let removed = running.iter().filter(|r| !desired.contains_key(&r.name)).count();
+    let _ = rt.prune(&keep).await;
+    actions += removed;
 
     // Rolling update: recreate replicas whose image is outdated (stop now -> started
     // fresh next reconcile), keeping at most `max_unavailable` (default 1) of an App's
@@ -282,7 +314,15 @@ pub async fn reconcile(
         let app = name.rsplit_once('-').map(|(a, _)| a).unwrap_or("");
         match app_probes.get(app) {
             Some(p) => {
-                if let Some(addr) = ip.ip(name).cloned() {
+                // Probe the replica where it actually listens: its per-sandbox overlay IP
+                // when we have one (root), else the shared host loopback (same place the
+                // app binds without root — see the DSBX_BIND_IP note above).
+                let addr = if keg::network::is_root() {
+                    ip.ip(name).cloned()
+                } else {
+                    Some("127.0.0.1".to_string())
+                };
+                if let Some(addr) = addr {
                     let (n, pr) = (name.clone(), p.clone());
                     probes.push(async move {
                         (n, health::probe(&addr, &pr, std::time::Duration::from_millis(800)).await)
@@ -332,15 +372,31 @@ pub async fn run(
     heartbeat: Heartbeat,
 ) {
     use futures::StreamExt;
+
+    // The heartbeat runs in its OWN task, fully independent of the reconcile. The
+    // heartbeat is what keeps the node "ready"; the reconcile can be slow (image pulls
+    // retrying against a briefly-down registry, many replicas) and MUST NOT be able to
+    // starve it — a stalled reconcile that stops heartbeating makes the scheduler evict
+    // this node's work, cascading a transient hiccup into an outage. The reconcile
+    // publishes its latest sandbox→IP + ready snapshot; the heartbeat task reports it.
+    let snapshot = Arc::new(std::sync::Mutex::new((BTreeMap::<String, String>::new(), Vec::<String>::new())));
+    {
+        let (rt, hb, node, snap) = (rt.clone(), heartbeat.clone(), node.clone(), snapshot.clone());
+        let hb_period = resync.min(std::time::Duration::from_secs(5));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(hb_period);
+            loop {
+                tick.tick().await;
+                let count = rt.list().await.len() as u64;
+                let (ips, ready) = snap.lock().unwrap().clone();
+                let (hb, n) = (hb.clone(), node.clone());
+                tokio::task::spawn_blocking(move || hb(n, count, ips, ready));
+            }
+        });
+    }
+
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);
-    // Heartbeat on its own, faster cadence — DECOUPLED from the reconcile interval. The
-    // heartbeat is cheap (in-memory liveness on the control plane) and must stay well
-    // under the scheduler's liveness lease, while the reconcile (lists Apps/Services) is
-    // expensive and can run less often. Coupling them forces a bad trade: a long resync
-    // to save CPU would let the lease expire between beats and flap the node NotReady.
-    let hb_period = resync.min(std::time::Duration::from_secs(5));
-    let mut hb_tick = tokio::time::interval(hb_period);
     let mut ip = SandboxIp::new();
     let mut pol = NetPolicy::new();
     let mut hp = health::Health::default();
@@ -356,32 +412,21 @@ pub async fn run(
                 None => std::future::pending::<()>().await,
             }
         };
-        let mut do_reconcile = false;
         tokio::select! {
-            _ = tick.tick() => { do_reconcile = true; }
+            _ = tick.tick() => {}
             ev = watch.next() => {
                 if ev.is_none() { tracing::warn!("App watch closed; stopping reconcile loop"); break; }
-                do_reconcile = true;
             }
-            _ = hb_tick.tick() => {} // heartbeat-only wakeup (keep liveness fresh)
             _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
             _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
-        if do_reconcile {
-            match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol, &mut hp).await {
-                Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
-                Ok(_) => {}
-                Err(e) => tracing::warn!("reconcile error: {e:#}"),
-            }
+        match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol, &mut hp).await {
+            Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reconcile error: {e:#}"),
         }
-        // Report liveness out-of-band (off the durable store) every wakeup — cheap, and
-        // independent of the (possibly slow) reconcile. Offloaded so a slow heartbeat
-        // POST never stalls the loop.
-        let count = rt.list().await.len() as u64;
-        let ips = ip.assignments();
-        let ready = hp.ready_list();
-        let (hb, n) = (heartbeat.clone(), node.clone());
-        tokio::task::spawn_blocking(move || hb(n, count, ips, ready));
+        // Publish the latest snapshot for the heartbeat task.
+        *snapshot.lock().unwrap() = (ip.assignments(), hp.ready_list());
     }
     tracing::info!(node = %node, "restoring node networking");
     ip.teardown();

@@ -1,0 +1,16 @@
+# Extend the API with your own kind — no server rebuild. Apply a ResourceDefinition and
+# the new kind is immediately routable at /api/v1/<plural> with the same verbs, watch, and
+# `fleet get/apply` as the built-ins (spec/status are free-form JSON).
+---
+kind: ResourceDefinition
+metadata: { name: cronjobs }
+spec:
+  kind: CronJob
+  plural: cronjobs
+  namespaced: true
+---
+kind: CronJob                 # a custom object, served generically
+metadata: { name: nightly-report }
+spec:
+  schedule: "0 2 * * *"
+  image: reporter:1

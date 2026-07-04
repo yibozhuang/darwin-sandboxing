@@ -1,0 +1,14 @@
+# Namespaces group resources per team / environment. Most kinds are namespaced; client
+# commands take -n <namespace>.
+---
+kind: Namespace
+metadata: { name: team-payments }
+---
+kind: App
+metadata:
+  name: checkout
+  namespace: team-payments
+  labels: { team: payments, tier: frontend }
+spec:
+  image: 127.0.0.1:5001/checkout:1
+  replicas: 2

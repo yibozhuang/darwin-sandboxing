@@ -1,0 +1,12 @@
+# An image registry, running as a fleet App. Other examples push their images here and
+# the agent pulls them back — fleet hosting its own registry (dogfooding the whole stack).
+#
+# Bootstrap: the `keg-registry:1` image is built into the agent's LOCAL image store, so
+# the agent runs it WITHOUT pulling from a registry (you can't pull the registry from
+# itself). Every other app then goes through it.
+kind: App
+metadata:
+  name: registry
+spec:
+  image: keg-registry:1     # in the local store (built by up.sh / run.sh) — no pull
+  replicas: 1               # single instance; it binds 127.0.0.1:5001

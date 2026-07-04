@@ -1,0 +1,5 @@
+TAG checkout:1
+COPY ./app.sh app/app.sh
+CMD ["/bin/sh","${BUNDLE}/app/app.sh"]
+ENV PATH=/usr/bin:/bin
+EXEC

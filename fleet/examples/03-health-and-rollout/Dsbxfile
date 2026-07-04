@@ -1,0 +1,8 @@
+# The shared HTTP app, tagged with a version so we can demonstrate a rolling update.
+TAG api:1
+ARG VERSION=v1
+COPY ./httpapp app/httpapp
+ENV PORT=8080
+ENV MESSAGE=api ${VERSION}
+CMD ["${BUNDLE}/app/httpapp"]
+NETWORK
