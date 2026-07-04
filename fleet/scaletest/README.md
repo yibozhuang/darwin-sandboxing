@@ -59,65 +59,22 @@ or reschedule, scaling didn't converge).
   Raft, so we test the shipping code path, not a stub.
 - **This tests the control plane, not agent internals** (those have their own tests). The
   point is scale: heartbeats off the durable store, object count that scales with nodes
-  not sandboxes (DESIGN §14), and scheduling/rescheduling under churn.
-
-## What it has found (and we fixed)
-
-The tool earns its keep by surfacing real control-plane scaling bugs a small cluster
-never hits:
-
-- **Two O(n²) persistence costs.** The Raft state machine re-serialized the *entire*
-  state on every write, and the log store rewrote the *entire* log on every append —
-  so a burst of node registrations was quadratic and pinned the leader at one core.
-  Fixed: the state-machine checkpoint is debounced (the log recovers writes between
-  checkpoints), and the log is now append-only.
-- **Day-2 ops raced controllers.** `drain`/`scale` did a GET-then-PUT that conflicted
-  (409) with the scheduler's concurrent status updates under load. Fixed: retry on
-  conflict.
-- **Reads concentrated on the leader.** Pointing every agent at the leader made it the
-  sole read endpoint. The design answer — **learner replicas** (`fleet server --join
-  --learner`) plus spreading agent reads across members (and keeping the leader out of
-  the read rotation) — is what this tool exercises.
-- **Leadership churn under load.** A busy leader was slow to send Raft heartbeats and got
-  deposed constantly (300/600ms election timeouts); each election has a no-leader window
-  where writes fail. Widened to 1500/3000ms.
-- **Controllers ran on every voter.** N× the scheduling work + follower write churn.
-  Now leader-gated (a supervisor starts/stops them on failover).
-- **Scheduler didn't scale to thousands of nodes.** It scored *every* node for *every*
-  replica (O(replicas × nodes)); deploy timed out. Now it samples a bounded rotating
-  window of nodes (kube's percentageOfNodesToScore).
-- **Store writes scaled with sandbox activity.** The scheduler wrote each Node's status
-  on every sandbox_count change — thousands of Raft writes per pass at scale, starving
-  real scheduling and re-waking itself. Now it writes only on ready-state changes (§14).
-
-After these fixes: a 2000-node ramp went from *stalling ~600 registered* to **2000 ready
-in ~1.5s** (full drain/scale/churn gauntlet green), and **5000 nodes register in ~3.3s**
-with a stable HA control plane, deploy + drain converging in seconds.
-
-### The single-machine ceiling
-At 5K the limit stops being the control-plane *design* and becomes the **host**: this one
-box co-hosts 5000 reconciling agents (each parsing the full app list every resync) **and**
-the multi-process control plane, so CPU oversubscribes (load average >20) and the CP's
-write throughput throttles during bursts (e.g. a large scale-up). On a real fleet the
-agents live on 5000 separate machines. Backing the agents off (`--resync 20`+) frees host
-CPU and the CP converges — the tool is honest about which side is saturated (compare the
-`fleet server` vs `fleet-scaletest` CPU in `ps`).
+  not sandboxes, and scheduling/rescheduling under churn.
 
 ## Resources + host tuning (important for large runs)
 
 Each simulated node holds its own connections (one to a read replica, one to the leader
-for heartbeats), so 5K nodes ≈ **10K sockets** from this one process. On one machine you
-must widen two OS limits or you'll hit `Can't assign requested address` (client
-ephemeral-port exhaustion) and `Too many open files`:
+for heartbeats). On one machine you must widen two OS limits or you'll hit
+`Can't assign requested address` (client ephemeral-port exhaustion) and `Too many open files`:
 
 ```sh
 # file descriptors (this shell)
 ulimit -n 65535
 
 # ephemeral port range + fast TIME_WAIT recycling (macOS; needs sudo, system-wide)
-sudo sysctl -w net.inet.ip.portrange.first=5000     # ~60k ephemeral ports (was ~16k)
+sudo sysctl -w net.inet.ip.portrange.first=5000
 sudo sysctl -w net.inet.ip.portrange.hifirst=5000
-sudo sysctl -w net.inet.tcp.msl=1000                # TIME_WAIT ~2s (was ~30s)
+sudo sysctl -w net.inet.tcp.msl=1000
 ```
 
 RAM is a few hundred MB at 5K. Reduce `--nodes` (or raise `--resync` to lower heartbeat
