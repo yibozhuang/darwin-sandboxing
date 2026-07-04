@@ -2,7 +2,7 @@
 //! Node and records the placement in the App's status. It is the *single writer*
 //! of App status; agents read placement and run their share (and own their Node's
 //! status). Placement is stored compactly as one map per App (object count scales
-//! with Apps + Nodes, never with sandbox count — §14, Flaw #1).
+//! with Apps + Nodes, never with sandbox count — the scale model, docs/design.md).
 
 use crate::liveness::Liveness;
 use fleet_api::kinds::AppSpec;
@@ -22,7 +22,7 @@ fn now_secs() -> u64 {
 }
 
 /// A node is live if its heartbeat is fresh — from the in-memory liveness feed
-/// (per-tick, never the store — §14) or, as a fallback during the
+/// (per-tick, never the store — the scale model) or, as a fallback during the
 /// registration→first-heartbeat gap, from the stored `heartbeat` field.
 fn is_live(node: &Object, now: u64, live: &Liveness) -> bool {
     if live.fresh(&node.metadata.name, LEASE_TIMEOUT_SECS) {

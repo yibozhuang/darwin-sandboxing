@@ -308,8 +308,6 @@ async fn main() -> Result<()> {
                 is_leader = Arc::new(|| true);
                 Arc::new(fleet_api::MemoryStore::new())
             };
-            // In-memory node liveness (heartbeats never touch the durable store, §14);
-            // shared by the scheduler and the /heartbeat endpoint.
             let liveness = fleet_server::liveness::Liveness::default();
 
             // Write-controllers (they mutate the store) run ONLY on the leader — a

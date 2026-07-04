@@ -1,0 +1,125 @@
+# fleet design
+
+**fleet** is an orchestrator for running sandboxed processes (dsbx/keg) across a large
+fleet of bare-metal **macOS** machines — a control plane + node agent, all pure Rust,
+built to reach **5000 nodes × 100+ sandboxes each** with simple UX and no plugin soup.
+
+## One binary, three modes
+
+The same `fleet` binary is the whole system; only the flags differ:
+
+| Mode | Command | Role |
+|---|---|---|
+| **Control plane** | `fleet server` | apiserver + scheduler + controllers + Raft store |
+| **Node agent** | `fleet agent` | runs sandboxes on one node, reports status |
+| **Client** | `fleet` | `apply` / `get` / `logs` / `scale` … against the API |
+
+`fleet server --agent` runs both on one Mac (instant local dev); HA is `fleet server`
+on 3–5 nodes (Raft) plus N agents. Everything speaks **HTTP/REST + SSE** (axum on the
+server, a small HTTP client in the agent/CLI) — no gRPC, no external database.
+
+## Everything is a resource
+
+There is one generic, versioned object envelope; every kind — built-in or user-defined —
+shares the same storage, watch, and REST surface:
+
+```yaml
+kind: App
+metadata: { name: web, namespace: default, labels: {...}, resourceVersion: <n> }
+spec:   { ... }   # desired  — user-owned
+status: { ... }   # observed — system-owned
+```
+
+- **Built-in kinds:** `Node`, `App`, `Service`, `Network`, `NetworkPolicy`, `Ingress`,
+  `Namespace`, `Event`, `ResourceDefinition`, … (a Rust type + a registration).
+- **Runtime kinds (CRD analog):** POST a `ResourceDefinition` (name + JSON schema) and the
+  apiserver immediately serves generic CRUD + watch for it — no recompile.
+- **`resourceVersion` = the Raft log index** (monotonic, cluster-wide). It drives *watches*
+  (stream every change to a kind since version N) and *optimistic concurrency*
+  (compare-and-set on write).
+
+## Control plane (`fleet server`)
+
+A few in-process loops, not microservices:
+
+- **Raft store** (openraft) — the state machine maps `(kind, ns, name) → object`; the log
+  + snapshots persist to disk (append-only log, debounced snapshot). The leader serves
+  writes; followers + non-voting **learners** serve reads/watches, so reads scale without
+  enlarging the write quorum.
+- **apiserver** (axum) — generic REST for every kind + an SSE watch stream; `/metrics`,
+  `/healthz`, `/raft/*`.
+- **Controllers** — small reconcile loops: scheduler (place App replicas), service
+  (endpoints), network + subnet (IPAM), namespace, event-sweep, crd, DNS. They **run only
+  on the Raft leader** (a supervisor starts/stops them on failover), so an N-node control
+  plane does 1× the work, not N×.
+- **Liveness** — an in-memory heartbeat tracker the scheduler reads (see Scale model).
+
+## Node agent (`fleet agent`)
+
+The agent is authoritative for its node: the control plane says *what* should run; the
+agent decides *how*, self-heals, and reports reality — and keeps running if the control
+plane is briefly unreachable.
+
+- **Register + heartbeat.** Reports capacity/labels once; then sends a cheap heartbeat on
+  a fast timer (kept **decoupled** from the reconcile interval, so it stays well under the
+  liveness lease no matter how often it reconciles).
+- **Reconcile loop.** Reacts to desired-state changes (watch) + a resync tick; runs each
+  assigned replica via **keg's engine over dsbx** (fork+exec of the `dsbx` binary, which
+  double-forks so sandboxes outlive the agent), pulls/unpacks images, and self-heals.
+- **Networking.** Owns its node's per-sandbox IPs, the overlay tunnel, `pf` policy, and the
+  scoped DNS resolver — see **[networking.md](networking.md)**.
+
+## Scale model (the load-bearing invariant)
+
+> Target: 5000 nodes × 100+ sandboxes ≈ **500K sandboxes** — far beyond what a naive
+> one-object-per-sandbox design can hold, since a Raft KV bottlenecks on object count and
+> write rate. (Code comments call this the **scale model**.)
+
+Three rules make it fit:
+
+1. **Desired vs. observed split.** Desired state (specs) is small + low-churn → lives in
+   Raft. Observed state (status, metrics, logs) is huge + high-churn → streamed from
+   agents and held in memory, **never written per-tick to Raft.** This is the single most
+   important decision.
+2. **Object count scales with nodes + apps, never sandboxes.** Raft holds Apps, Nodes,
+   Services, Networks — and each App's replica placement as **one compact map in its
+   status** (`replica → node`), not one object per replica. The agent owns per-sandbox
+   identity. → tens of thousands of objects at 5K nodes, not hundreds of thousands.
+3. **Three tiers of state:**
+   - **Desired** → Raft (durable, consistent, low write rate).
+   - **Liveness / coarse status** → in-memory on each control-plane replica, rebuilt from
+     agent heartbeats. Heartbeats **never touch Raft** — only a *transition* (node down →
+     reschedule) writes. At 5K nodes this is the difference between thousands of
+     Raft/disk writes per second and zero.
+   - **Metrics / logs** → not in the control plane at all: Prometheus *pulls* per-node
+     metrics from each agent's own `/metrics`; logs stream on demand.
+
+The write path is single-leader (low rate → fine); if ever exceeded, shard node ownership
+across Raft groups. This model is exercised end-to-end by `fleet/scaletest`, which drives
+a real HA control plane to **5000 nodes on one machine**.
+
+## Scheduling
+
+Placement is decided **holistically for the whole cluster** (not per App): best-fit
+bin-pack + resource-balance + app-anti-affinity, weighted for current cluster load to
+maximize usable capacity while keeping apps available. Tunable cluster-wide via
+`FLEET_SCHED_*`; an App only controls *where* it's eligible (node-label selector) and its
+priority (+ preemption). See [api.md → Scheduling policy](api.md).
+
+## Security & tenancy
+
+- **mTLS** on every hop (`fleet gen-certs`; CA + server/client certs, rustls — no openssl).
+- **RBAC** — admin tokens mutate, viewer tokens are read-only; bearer token → role.
+- Sandboxes stay confined by **dsbx** (Seatbelt + UID drop + rlimits); the orchestrator
+  adds network policy + namespace tenancy on top.
+- **Trust boundary:** shared-kernel, *container-grade* multi-tenancy (fine for multi-team /
+  multi-workload within one org) — **not** VM-grade isolation for mutually-hostile tenants.
+  macOS has no cgroups, so resource isolation is monitor-and-signal (soft), mitigated by
+  per-namespace quotas at admission.
+
+## Failure behavior
+
+- **Node down** — its lease lapses; the scheduler reschedules its replicas onto live nodes.
+- **Leader loss** — Raft re-elects; controllers restart on the new leader.
+- **Agent restart** — sandboxes survive (detached supervisors); the agent re-derives its
+  networking from the control plane.
