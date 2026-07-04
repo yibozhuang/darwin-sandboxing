@@ -1,8 +1,7 @@
 # darwin-sandboxing
 
-Run and orchestrate workloads on macOS **bare-metal** (no VM) with real isolation and
-resource control, using **only public macOS APIs** — no kext, no XNU changes, no special
-entitlements. Pure Rust, top to bottom.
+Run and orchestrate workloads on macOS **bare-metal** with isolation and
+resource control.
 
 macOS has no namespaces or cgroups, so this is an honest approximation: confinement via
 the **Seatbelt** sandbox + UID drop, resources via `setrlimit` plus reactive
@@ -14,9 +13,9 @@ the **Seatbelt** sandbox + UID drop, resources via `setrlimit` plus reactive
 - **[`keg/`](keg/)** — the **image CLI**. Build a workload into an **OCI image**, move it
   through any registry (a pure-Rust OCI Distribution v2 client — no external tooling), and
   run it as a managed sandbox on dsbx.
-- **[`fleet/`](fleet/)** — the **orchestrator**. Deploy apps across many Macs with a
-  Kubernetes-like experience: scheduling, per-sandbox networking + overlay, services + DNS,
-  health, rollouts, persistent volumes, Raft HA, mTLS. Built for 5K+ nodes.
+- **[`fleet/`](fleet/)** — the **orchestrator**. Deploy apps across many Macs
+  scheduling, per-sandbox networking + overlay, services + DNS,
+  health, rollouts, volumes, Raft HA, mTLS.
 
 **dsbx** is the foundation; **keg** and **fleet** are independent tools built on it — use
 keg to package and run images on one machine, or fleet to orchestrate workloads across
@@ -51,8 +50,6 @@ spec: { image: myapp:1, replicas: 3, ports: [8080] }' | ./target/release/fleet a
 | Sandbox a process / write a policy | [`dsbx/README.md`](dsbx/README.md) |
 | Build + ship + run an image | [`keg/README.md`](keg/README.md) |
 | Orchestrate a fleet of Macs | [`fleet/README.md`](fleet/README.md) |
-| The orchestrator's REST API / CLI | [`fleet/docs/`](fleet/docs/) |
-| Architecture + networking model | [`fleet/DESIGN.md`](fleet/DESIGN.md), [`fleet/NETWORKING.md`](fleet/NETWORKING.md) |
 
 ## Layout
 
@@ -67,9 +64,6 @@ fleet/
     fleet          the CLI + server/agent entrypoints
   docs/            REST API (OpenAPI), CLI reference
 ```
-
-One Cargo workspace: `cargo build -p keg` stays lean (heavy server deps are pulled only
-by the fleet crates).
 
 ## Develop
 

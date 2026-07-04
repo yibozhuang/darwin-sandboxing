@@ -1,9 +1,7 @@
 # fleet
 
 An orchestrator for **macOS sandbox fleets** — deploy and run any app across many Macs
-with a Kubernetes-like experience, but macOS-native and built for scale (**5K+ nodes,
-100+ sandboxes/node**). Workloads run as [dsbx](../dsbx) sandboxes (no VM), packaged as
-[keg](../keg) OCI images. Pure Rust, single binary, no plugin zoo.
+Workloads run as [dsbx](../dsbx) sandboxes, packaged using [keg](../keg) as OCI images.
 
 ```
 ┌── fleet server ─────────────┐        ┌── fleet agent (node) ──┐
@@ -64,7 +62,7 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 - **Scheduling** — pluggable strategies (`spread`/`binpack`), node-label selectors,
   priority + preemption, resource-aware bin-packing, cordon/drain.
 - **Networking** — per-sandbox IPs (co-locate fixed-port replicas), a plain-UDP overlay
-  for cross-node reach, cluster DNS, `NetworkPolicy`, `Ingress`. See [NETWORKING.md](NETWORKING.md).
+  for cross-node reach, cluster DNS, `NetworkPolicy`, `Ingress`.
 - **Stateful** — node-local persistent volumes that survive restart/reschedule.
 - **Health & rollout** — TCP/HTTP probes, readiness-gated endpoints, self-heal, and
   health-gated rolling updates (`max_unavailable`).
@@ -76,9 +74,6 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 - [docs/cli.md](docs/cli.md) — CLI reference (every command + flags)
 - [docs/api.md](docs/api.md) — REST API surface (resource model, verbs, watch)
 - [docs/openapi.yaml](docs/openapi.yaml) — OpenAPI 3.1 spec for the REST API
-- [DESIGN.md](DESIGN.md) — architecture + the phased roadmap
-- [NETWORKING.md](NETWORKING.md) — the networking model (L0–L4)
-- [BACKLOG.md](BACKLOG.md) — what's done and what's next
 
 ## Layout
 

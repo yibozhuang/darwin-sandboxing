@@ -9,6 +9,8 @@ tokio.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
+schemars.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 tracing.workspace = true
@@ -23,5 +25,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rustls-pemfile = "2"
 
 [dev-dependencies]
+ureq.workspace = true
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

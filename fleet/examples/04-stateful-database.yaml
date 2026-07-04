@@ -1,0 +1,26 @@
+# A stateful workload with a persistent volume.
+#
+# `volumes` gives each replica a stable per-replica host directory that survives a
+# restart or a reschedule back to the same node. The agent creates the directory and
+# exposes its path two ways:
+#   - always as $FLEET_VOLUME_<NAME> (here $FLEET_VOLUME_DATA);
+#   - and, because `env: PGDATA` is set, as $PGDATA — so Postgres finds its data there.
+#
+# A stateful replica is sticky to its node (node-local storage). If the node dies, its
+# data is gone (like a local disk) and the scheduler emits a StatefulReplicaMoved
+# warning — replicate at the app layer (see 07-stateful-cluster.yaml) for HA.
+#
+#   fleet apply -f 04-stateful-database.yaml
+kind: App
+metadata:
+  name: db
+spec:
+  image: postgres:16
+  replicas: 1
+  ports: [5432]
+  resources:
+    cpu: 2.0
+    memory: 2147483648      # 2 GiB
+  volumes:
+    - name: data
+      env: PGDATA           # $PGDATA -> the persistent dir (plus $FLEET_VOLUME_DATA)

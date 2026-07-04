@@ -1,309 +1,443 @@
-openapi: 3.1.0
+components:
+  schemas:
+    AppSpec:
+      description: 'An App: the unit of work. Its own Service by default (name in cluster DNS).'
+      properties:
+        env:
+          items:
+            type: string
+          type: array
+        health:
+          $ref: '#/components/schemas/Probe'
+          description: 'Readiness/liveness probe: the agent checks each replica, gates its Service endpoint on readiness, and restarts a replica that fails repeatedly.'
+          nullable: true
+        image:
+          type: string
+        max_unavailable:
+          description: 'Rolling-update budget: how many of an App''s replicas may be unavailable at once during an image roll (default 1). Larger = faster rollout, less headroom.'
+          format: uint32
+          minimum: 0.0
+          nullable: true
+          type: integer
+        networks:
+          items:
+            type: string
+          type: array
+        placement:
+          additionalProperties:
+            type: string
+          description: Node label selector; empty = schedule anywhere.
+          type: object
+        ports:
+          items:
+            format: uint16
+            minimum: 0.0
+            type: integer
+          type: array
+        priority:
+          description: Scheduling priority (default 0). When capacity is scarce, higher-priority Apps are placed first, so they claim scarce nodes before lower-priority ones.
+          format: int32
+          nullable: true
+          type: integer
+        replicas:
+          default: 1
+          format: uint32
+          minimum: 0.0
+          type: integer
+        resources:
+          $ref: '#/components/schemas/Resources'
+        restart:
+          nullable: true
+          type: string
+        strategy:
+          description: 'Scheduling strategy (profile name): "spread" (default) or "binpack".'
+          nullable: true
+          type: string
+        volumes:
+          description: 'Persistent volumes: stable per-replica host directories that survive restart + reschedule-to-the-same-node (node-local storage; a replica is sticky to its node).'
+          items:
+            $ref: '#/components/schemas/VolumeMount'
+          type: array
+      required:
+      - image
+      type: object
+    IngressSpec:
+      description: 'An Ingress: expose a Service to the outside world. Each node runs a TCP gateway that listens on `port` and load-balances connections across the Service''s replicas.'
+      properties:
+        port:
+          description: External TCP port each node's gateway listens on.
+          format: uint16
+          minimum: 0.0
+          type: integer
+        service:
+          description: The Service to forward to (its endpoints carry the target port).
+          type: string
+      required:
+      - port
+      - service
+      type: object
+    List:
+      description: 'A list response: the items plus the revision to start a `watch` from.'
+      properties:
+        apiVersion:
+          type: string
+        items:
+          items:
+            $ref: '#/components/schemas/Object'
+          type: array
+        kind:
+          type: string
+        resource_version:
+          description: Watch from here to receive every change after this snapshot.
+          format: uint64
+          minimum: 0.0
+          type: integer
+      required:
+      - apiVersion
+      - items
+      - kind
+      - resource_version
+      type: object
+    Metadata:
+      description: Common header on every resource. `resource_version` is the cluster-global monotonic revision (the Raft log index in production) used for watches and optimistic concurrency; the system sets `uid`/`resource_version`/timestamps.
+      properties:
+        annotations:
+          additionalProperties:
+            type: string
+          type: object
+        creation_timestamp:
+          nullable: true
+          type: string
+        deletion_timestamp:
+          description: Present on objects pending deletion (for finalizers, later).
+          nullable: true
+          type: string
+        labels:
+          additionalProperties:
+            type: string
+          type: object
+        name:
+          type: string
+        namespace:
+          default: default
+          type: string
+        resource_version:
+          default: 0
+          description: Monotonic cluster revision. 0 on a client-submitted create.
+          format: uint64
+          minimum: 0.0
+          type: integer
+        uid:
+          nullable: true
+          type: string
+      required:
+      - name
+      type: object
+    NetworkPolicySpec:
+      description: 'A NetworkPolicy: which Apps may reach `target`. A target named by any policy is default-deny inbound — only the `allow_from` Apps'' sandboxes may connect. Apps with no policy stay open (default allow).'
+      properties:
+        allow_from:
+          description: Apps allowed to reach the target (empty = deny all inbound to the target).
+          items:
+            type: string
+          type: array
+        target:
+          description: The App this policy protects.
+          type: string
+      required:
+      - target
+      type: object
+    Object:
+      description: The storage + wire form of any resource.
+      properties:
+        apiVersion:
+          default: ''
+          type: string
+        kind:
+          default: ''
+          type: string
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+          default:
+            name: ''
+            namespace: ''
+            resource_version: 0
+        spec: true
+        status: true
+      type: object
+    Probe:
+      description: A health probe against a replica's own IP. A TCP connect to `port` is the readiness signal; if `path` is set, an HTTP GET of it expecting a 2xx. After `failure_threshold` consecutive failures the agent restarts the replica (self-heal).
+      properties:
+        failure_threshold:
+          format: uint32
+          minimum: 0.0
+          nullable: true
+          type: integer
+        path:
+          nullable: true
+          type: string
+        port:
+          format: uint16
+          minimum: 0.0
+          type: integer
+      required:
+      - port
+      type: object
+    Resources:
+      description: Compute resource request/limit for a workload.
+      properties:
+        cpu:
+          description: Whole/fractional cores (e.g. 0.5, 2).
+          format: double
+          nullable: true
+          type: number
+        gpu:
+          type: boolean
+        memory:
+          description: Bytes (accepts "512Mi"/"1Gi" via a parser later; raw bytes for now).
+          format: uint64
+          minimum: 0.0
+          nullable: true
+          type: integer
+      type: object
+    ServiceSpec:
+      description: 'A Service: a stable name for an App''s replicas. The service controller keeps `status.endpoints` in sync with where the replicas actually run.'
+      properties:
+        app:
+          description: The App whose replicas back this service.
+          type: string
+        ports:
+          items:
+            format: uint16
+            minimum: 0.0
+            type: integer
+          type: array
+      required:
+      - app
+      type: object
+    VolumeMount:
+      description: A persistent volume for a stateful App. The agent creates a stable directory per replica (`<root>/<app>-<replica>/<name>`), gives the sandbox read+write access, and exposes the path as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own config var — e.g. `PGDATA` — points at it). The directory persists across restarts.
+      properties:
+        env:
+          description: App env var to set to the volume's host path (e.g. "PGDATA"). Optional; `FLEET_VOLUME_<NAME>` is always injected regardless.
+          nullable: true
+          type: string
+        name:
+          description: Volume name (stable identity within the replica).
+          type: string
+      required:
+      - name
+      type: object
+  securitySchemes:
+    bearerAuth:
+      scheme: bearer
+      type: http
 info:
+  description: Uniform REST surface over every resource kind in fleet. Generated from the code (schemars); do not edit by hand — run `make openapi`.
   title: fleet control-plane API
-  description: >
-    Uniform REST surface over every resource kind in fleet, an orchestrator for macOS
-    sandbox fleets. Every kind shares the same object envelope and the same verbs.
   version: v1
-  license:
-    name: See repository
-
-servers:
-  - url: http://127.0.0.1:7070
-    description: Local control plane (default)
-
-security:
-  - bearerAuth: []
-  - {}   # open when no tokens are configured
-
-tags:
-  - name: resources
-    description: Generic CRUD + watch over any kind
-  - name: cluster
-    description: Health, metrics, node heartbeats
-
+openapi: 3.1.0
 paths:
   /api/v1/kinds:
     get:
-      tags: [resources]
-      summary: List registered kinds
       responses:
-        "200":
-          description: The kinds known to this server
+        '200':
           content:
             application/json:
               schema:
-                type: array
                 items:
                   type: object
-                  properties:
-                    kind: { type: string }
-                    plural: { type: string }
-                    namespaced: { type: boolean }
-
+                type: array
+          description: The kinds known to this server
+      summary: List registered kinds
   /api/v1/{plural}:
-    parameters:
-      - $ref: "#/components/parameters/Plural"
     get:
-      tags: [resources]
-      summary: List objects of a kind, or watch changes
       parameters:
-        - name: namespace
-          in: query
-          required: false
-          schema: { type: string }
-        - name: watch
-          in: query
-          required: false
-          description: If true, stream changes as Server-Sent Events instead of a snapshot.
-          schema: { type: boolean, default: false }
+      - in: query
+        name: namespace
+        required: false
+        schema:
+          type: string
+      - description: If true, stream changes as Server-Sent Events.
+        in: query
+        name: watch
+        required: false
+        schema:
+          default: false
+          type: boolean
       responses:
-        "200":
-          description: A list (or, with watch=true, a text/event-stream of objects)
+        '200':
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/List" }
+              schema:
+                $ref: '#/components/schemas/List'
             text/event-stream:
-              schema: { type: string }
-        "404": { $ref: "#/components/responses/Error" }
-    post:
-      tags: [resources]
-      summary: Create an object
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: "#/components/schemas/Object" }
-      responses:
-        "201":
-          description: Created
+              schema:
+                type: string
+          description: A list (or, with watch=true, an event-stream of objects)
+        '404':
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Object" }
-        "409": { $ref: "#/components/responses/Error" }
-        "400": { $ref: "#/components/responses/Error" }
-
-  /api/v1/{plural}/{namespace}/{name}:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+      summary: List objects of a kind, or watch changes
     parameters:
-      - $ref: "#/components/parameters/Plural"
-      - name: namespace
-        in: path
-        required: true
-        schema: { type: string }
-      - name: name
-        in: path
-        required: true
-        schema: { type: string }
-    get:
-      tags: [resources]
-      summary: Get one object
-      responses:
-        "200":
-          description: The object
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Object" }
-        "404": { $ref: "#/components/responses/Error" }
-    put:
-      tags: [resources]
-      summary: Replace an object
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions. Plus any registered via a ResourceDefinition.'
+      in: path
+      name: plural
+      required: true
+      schema:
+        type: string
+    post:
       requestBody:
-        required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/Object" }
+            schema:
+              $ref: '#/components/schemas/Object'
+        required: true
       responses:
-        "200":
-          description: Updated
+        '201':
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Object" }
-        "409": { $ref: "#/components/responses/Error" }
+              schema:
+                $ref: '#/components/schemas/Object'
+          description: Created
+        '400':
+          content:
+            application/json:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+        '409':
+          content:
+            application/json:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+      summary: Create an object
+  /api/v1/{plural}/{namespace}/{name}:
     delete:
-      tags: [resources]
-      summary: Delete an object
       responses:
-        "200": { description: Deleted }
-        "404": { $ref: "#/components/responses/Error" }
-
+        '200':
+          description: Deleted
+        '404':
+          content:
+            application/json:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+      summary: Delete an object
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+          description: The object
+        '404':
+          content:
+            application/json:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+      summary: Get one object
+    parameters:
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions. Plus any registered via a ResourceDefinition.'
+      in: path
+      name: plural
+      required: true
+      schema:
+        type: string
+    - in: path
+      name: namespace
+      required: true
+      schema:
+        type: string
+    - in: path
+      name: name
+      required: true
+      schema:
+        type: string
+    put:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Object'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Object'
+          description: Updated
+        '409':
+          content:
+            application/json:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+      summary: Replace an object
   /healthz:
     get:
-      tags: [cluster]
-      summary: Liveness probe
-      security: []
       responses:
-        "200":
+        '200':
+          content:
+            text/plain:
+              schema:
+                type: string
           description: ok
-          content:
-            text/plain: { schema: { type: string, example: ok } }
-
-  /metrics:
-    get:
-      tags: [cluster]
-      summary: Prometheus metrics
-      security: []
-      responses:
-        "200":
-          description: Metrics in Prometheus text format
-          content:
-            text/plain: { schema: { type: string } }
-
+      security:
+      - {}
+      summary: Liveness probe
   /heartbeat:
     post:
-      tags: [cluster]
-      summary: Node heartbeat (agents only; recorded in memory, never the store)
       requestBody:
-        required: true
         content:
           application/json:
             schema:
               type: object
-              properties:
-                node: { type: string }
-                sandbox_count: { type: integer }
-                sandbox_ips:
-                  type: object
-                  additionalProperties: { type: string }
-                ready:
-                  type: array
-                  items: { type: string }
+        required: true
       responses:
-        "200": { description: Recorded }
-
-components:
-  securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-
-  parameters:
-    Plural:
-      name: plural
-      in: path
-      required: true
-      description: The kind's plural (apps, services, ingresses, networkpolicies, nodes, ...)
-      schema: { type: string }
-
-  responses:
-    Error:
-      description: Error
-      content:
-        application/json:
-          schema:
-            type: object
-            properties:
-              error: { type: string }
-
-  schemas:
-    Metadata:
-      type: object
-      required: [name]
-      properties:
-        name: { type: string }
-        namespace: { type: string, default: default }
-        labels:
-          type: object
-          additionalProperties: { type: string }
-        annotations:
-          type: object
-          additionalProperties: { type: string }
-        uid: { type: string }
-        resourceVersion: { type: integer, description: Monotonic cluster revision }
-        creationTimestamp: { type: string, format: date-time }
-        deletionTimestamp: { type: string, format: date-time }
-
-    Object:
-      type: object
-      description: The envelope shared by every resource kind.
-      properties:
-        apiVersion: { type: string, default: v1 }
-        kind: { type: string }
-        metadata: { $ref: "#/components/schemas/Metadata" }
-        spec:
-          description: Desired state (user-owned). Shape depends on kind — see AppSpec etc.
-          type: object
-          additionalProperties: true
-        status:
-          description: Observed state (controller-owned).
-          type: object
-          additionalProperties: true
-
-    List:
-      type: object
-      properties:
-        kind: { type: string }
-        apiVersion: { type: string }
-        resourceVersion: { type: integer }
-        items:
-          type: array
-          items: { $ref: "#/components/schemas/Object" }
-
-    # --- example spec shapes (the `spec` field for these kinds) ---
-
-    AppSpec:
-      type: object
-      required: [image]
-      properties:
-        image: { type: string }
-        replicas: { type: integer, default: 1 }
-        ports:
-          type: array
-          items: { type: integer }
-        env:
-          type: array
-          items: { type: string, description: "KEY=VALUE" }
-        resources:
-          type: object
-          properties:
-            cpu: { type: number, description: cores }
-            memory: { type: integer, description: bytes }
-        strategy: { type: string, enum: [spread, binpack], default: spread }
-        priority: { type: integer, default: 0 }
-        placement:
-          type: object
-          description: Node-label selector
-          additionalProperties: { type: string }
-        max_unavailable: { type: integer, default: 1 }
-        health: { $ref: "#/components/schemas/Probe" }
-        volumes:
-          type: array
-          items: { $ref: "#/components/schemas/VolumeMount" }
-
-    Probe:
-      type: object
-      required: [port]
-      properties:
-        port: { type: integer }
-        path: { type: string, description: HTTP GET path expecting 2xx (else TCP connect) }
-        failure_threshold: { type: integer, default: 3 }
-
-    VolumeMount:
-      type: object
-      required: [name]
-      properties:
-        name: { type: string }
-        env: { type: string, description: App env var set to the volume's host path }
-
-    ServiceSpec:
-      type: object
-      properties:
-        app: { type: string }
-        ports:
-          type: array
-          items: { type: integer }
-
-    IngressSpec:
-      type: object
-      required: [port, service]
-      properties:
-        port: { type: integer }
-        service: { type: string }
-
-    NetworkPolicySpec:
-      type: object
-      required: [target]
-      properties:
-        target: { type: string }
-        allow_from:
-          type: array
-          items: { type: string }
+        '200':
+          description: Recorded
+      summary: Node heartbeat (agents only; in-memory, never the store)
+  /metrics:
+    get:
+      responses:
+        '200':
+          content:
+            text/plain:
+              schema:
+                type: string
+          description: Metrics in Prometheus text format
+      security:
+      - {}
+      summary: Prometheus metrics
+security:
+- bearerAuth: []
+- {}
+servers:
+- description: Local control plane (default)
+  url: http://127.0.0.1:7070

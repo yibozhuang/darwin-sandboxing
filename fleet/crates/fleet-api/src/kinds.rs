@@ -6,6 +6,7 @@
 //! which kinds are namespaced. New built-ins are added here; user-defined kinds
 //! arrive at runtime via a `ResourceDefinition` (P5) and are served generically.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -88,7 +89,7 @@ pub struct ResourceDefinitionSpec {
 // ---- typed built-in specs (P0 subset; grow per phase) ----
 
 /// Compute resource request/limit for a workload.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct Resources {
     /// Whole/fractional cores (e.g. 0.5, 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,7 +102,7 @@ pub struct Resources {
 }
 
 /// An App: the unit of work. Its own Service by default (name in cluster DNS).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct AppSpec {
     pub image: String,
     #[serde(default = "one")]
@@ -143,7 +144,7 @@ pub struct AppSpec {
 /// A health probe against a replica's own IP. A TCP connect to `port` is the readiness
 /// signal; if `path` is set, an HTTP GET of it expecting a 2xx. After `failure_threshold`
 /// consecutive failures the agent restarts the replica (self-heal).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct Probe {
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,7 +157,7 @@ pub struct Probe {
 /// replica (`<root>/<app>-<replica>/<name>`), gives the sandbox read+write access, and
 /// exposes the path as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own
 /// config var — e.g. `PGDATA` — points at it). The directory persists across restarts.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct VolumeMount {
     /// Volume name (stable identity within the replica).
     pub name: String,
@@ -172,7 +173,7 @@ fn one() -> u32 {
 
 /// A Service: a stable name for an App's replicas. The service controller keeps
 /// `status.endpoints` in sync with where the replicas actually run.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct ServiceSpec {
     /// The App whose replicas back this service.
     pub app: String,
@@ -182,7 +183,7 @@ pub struct ServiceSpec {
 
 /// An Ingress: expose a Service to the outside world. Each node runs a TCP gateway
 /// that listens on `port` and load-balances connections across the Service's replicas.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct IngressSpec {
     /// External TCP port each node's gateway listens on.
     pub port: u16,
@@ -193,7 +194,7 @@ pub struct IngressSpec {
 /// A NetworkPolicy: which Apps may reach `target`. A target named by any policy is
 /// default-deny inbound — only the `allow_from` Apps' sandboxes may connect. Apps
 /// with no policy stay open (default allow).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct NetworkPolicySpec {
     /// The App this policy protects.
     pub target: String,

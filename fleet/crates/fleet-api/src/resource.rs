@@ -5,6 +5,7 @@
 //! helpers that (de)serialize their spec into this envelope, so the store, watch,
 //! and REST layers stay fully generic and new kinds cost nothing.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -18,7 +19,7 @@ fn default_namespace() -> String {
 /// Common header on every resource. `resource_version` is the cluster-global
 /// monotonic revision (the Raft log index in production) used for watches and
 /// optimistic concurrency; the system sets `uid`/`resource_version`/timestamps.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct Metadata {
     pub name: String,
     #[serde(default = "default_namespace")]
@@ -40,7 +41,7 @@ pub struct Metadata {
 }
 
 /// The storage + wire form of any resource.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct Object {
     // Optional on input — the URL's plural is authoritative for the kind, so
     // clients may omit these; the apiserver fills them in.
@@ -96,7 +97,7 @@ pub struct Key {
 }
 
 /// A list response: the items plus the revision to start a `watch` from.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct List {
     pub kind: String,
     #[serde(rename = "apiVersion")]

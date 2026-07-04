@@ -1,0 +1,22 @@
+# Namespaces group resources (per team / per environment). Most kinds are namespaced;
+# a resource lives in `metadata.namespace` (default: "default"). Client commands take
+# `-n <namespace>`.
+#
+#   fleet apply -f 08-namespaces.yaml
+#   fleet get apps -n team-payments
+---
+kind: Namespace
+metadata:
+  name: team-payments
+---
+kind: App
+metadata:
+  name: checkout
+  namespace: team-payments
+  labels:
+    team: payments
+    tier: frontend
+spec:
+  image: checkout:1
+  replicas: 2
+  ports: [8080]

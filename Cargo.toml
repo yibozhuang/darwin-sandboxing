@@ -32,6 +32,7 @@ clap = { version = "4", features = ["derive", "env"] }
 uuid = { version = "1", features = ["v4"] }
 ureq = { version = "2", features = ["json"] }
 serde_norway = "0.9"
+schemars = "0.8"
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 
 fleet-api = { path = "fleet/crates/fleet-api" }

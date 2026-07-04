@@ -1,0 +1,31 @@
+# Locking down who can reach whom (Layer 3 policy).
+#
+# By default any sandbox can reach any other. A NetworkPolicy names a `target` App and
+# the `allow_from` Apps permitted to open new connections to it — the target becomes
+# default-deny for everyone else (enforced as pf rules between the sandboxes' overlay
+# IPs on each node). Established connections + the target's own outbound are unaffected.
+#
+# Here: only `api` may reach `db`; `web` (and anything else) is denied.
+#
+#   fleet apply -f 06-networkpolicy.yaml
+#   fleet get networkpolicies
+---
+kind: App
+metadata: { name: db }
+spec: { image: postgres:16, replicas: 1, ports: [5432] }
+---
+kind: App
+metadata: { name: api }
+spec: { image: api:1, replicas: 3, ports: [8080] }
+---
+kind: App
+metadata: { name: web }
+spec: { image: web:1, replicas: 3, ports: [80] }
+---
+kind: NetworkPolicy
+metadata:
+  name: db-lockdown
+spec:
+  target: db
+  allow_from: [api]         # only api -> db; web -> db is denied
+                            # (allow_from: [] would deny all inbound to db)
