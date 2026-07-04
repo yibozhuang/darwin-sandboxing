@@ -3,7 +3,7 @@
 //! `DYLD_INSERT_LIBRARIES`; inert unless the sandbox env sets `DSBX_BIND_IP`. When an
 //! app binds the IPv4 wildcard (`0.0.0.0`), we rewrite it to `DSBX_BIND_IP` so
 //! co-located sandboxes each land on their own address and never collide on a shared
-//! port — with zero changes to the app. The macOS stand-in for a per-pod IP (there is
+//! port — with zero changes to the app. The macOS stand-in for a per-sandbox IP (there is
 //! no network namespace to give each sandbox its own).
 //!
 //! `no_std` + libc FFI keeps it ~50 KB (no Rust runtime). We interpose via a

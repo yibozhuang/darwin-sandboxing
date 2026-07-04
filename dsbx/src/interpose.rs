@@ -1,6 +1,6 @@
 //! Bind-interposer injection. When a sandbox's env sets `DSBX_BIND_IP`, we make its
 //! processes bind that IP instead of the wildcard, so many sandboxes co-locate on a
-//! node without colliding on a shared port (the macOS stand-in for a per-pod IP).
+//! node without colliding on a shared port (the macOS stand-in for a per-sandbox IP).
 //! The interposer dylib is compiled by `build.rs` from `bindshim.rs` and embedded here; we drop it to a
 //! stable temp path once and point `DYLD_INSERT_LIBRARIES` at it before exec.
 

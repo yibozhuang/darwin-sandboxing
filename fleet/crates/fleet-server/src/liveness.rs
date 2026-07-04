@@ -30,6 +30,7 @@ struct NodeLive {
     last_seen: u64,
     sandbox_count: u64,
     sandbox_ips: BTreeMap<String, String>, // sandbox name -> overlay IP
+    ready: std::collections::BTreeSet<String>, // replicas passing their health check
 }
 
 #[derive(Clone, Default)]
@@ -38,10 +39,16 @@ pub struct Liveness {
 }
 
 impl Liveness {
-    pub fn record(&self, node: &str, sandbox_count: u64, sandbox_ips: BTreeMap<String, String>) {
+    pub fn record(
+        &self,
+        node: &str,
+        sandbox_count: u64,
+        sandbox_ips: BTreeMap<String, String>,
+        ready: std::collections::BTreeSet<String>,
+    ) {
         self.inner.lock().unwrap().insert(
             node.to_string(),
-            NodeLive { last_seen: now(), sandbox_count, sandbox_ips },
+            NodeLive { last_seen: now(), sandbox_count, sandbox_ips, ready },
         );
     }
 
@@ -65,5 +72,14 @@ impl Liveness {
             .unwrap()
             .get(node)
             .and_then(|n| n.sandbox_ips.get(sandbox).cloned())
+    }
+
+    /// Did `node` report `sandbox` as passing its health check this heartbeat?
+    pub fn replica_ready(&self, node: &str, sandbox: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(node)
+            .is_some_and(|n| n.ready.contains(sandbox))
     }
 }

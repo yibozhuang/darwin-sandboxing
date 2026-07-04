@@ -40,10 +40,12 @@ fn is_live(node: &Object, now: u64, live: &Liveness) -> bool {
 pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result<usize> {
     let now = now_secs();
     let all_nodes = store.list("Node", None).await?;
+    // Nodes that keep their existing replicas: live and not draining. A *draining*
+    // node is evicted — its placements are dropped in pass 1 and rescheduled elsewhere.
     let ready_nodes: Vec<String> = all_nodes
         .items
         .iter()
-        .filter(|n| is_live(n, now, live))
+        .filter(|n| is_live(n, now, live) && !draining(n))
         .map(|n| n.metadata.name.clone())
         .collect();
 
@@ -78,42 +80,45 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
         }
     }
 
-    // Capacity of each live node (cpu cores, memory bytes). A missing/zero value
-    // means "unknown" -> treated as unlimited (backward compatible; agents report
-    // real capacity, so limits apply when both request and capacity are set).
-    let caps: BTreeMap<String, (f64, u64)> = all_nodes
+    // Candidate nodes with capacity + labels (missing/zero capacity = unlimited, so
+    // limits apply only when both request and capacity are set — backward compatible).
+    // Allocation is seeded from still-valid placements in pass 1, then the pluggable
+    // placement framework (filters + weighted scorers) picks nodes in pass 2.
+    use crate::placement::{profile, Load, NodeInfo, Replica};
+    // Placement candidates: ready and *schedulable* (a cordoned node keeps its existing
+    // replicas — it's in ready_nodes — but takes no new ones, so it's dropped here).
+    let mut infos: Vec<NodeInfo> = all_nodes
         .items
         .iter()
-        .filter(|n| ready_nodes.contains(&n.metadata.name))
+        .filter(|n| ready_nodes.contains(&n.metadata.name) && !unschedulable(n))
         .map(|n| {
             let cpu = n.status.get("cpu_cores").and_then(|v| v.as_f64()).filter(|c| *c > 0.0);
             let mem = n.status.get("memory_bytes").and_then(|v| v.as_u64()).filter(|m| *m > 0);
-            (
+            NodeInfo::new(
                 n.metadata.name.clone(),
-                (cpu.unwrap_or(f64::MAX), mem.unwrap_or(u64::MAX)),
+                n.metadata.labels.clone(),
+                Load { cpu: cpu.unwrap_or(f64::MAX), mem: mem.unwrap_or(u64::MAX) },
             )
         })
         .collect();
-    // Running allocation per node (cpu, mem) + replica count, seeded from valid
-    // placements. The count spreads load when resource requests are absent/equal.
-    let mut alloc: BTreeMap<String, (f64, u64)> =
-        ready_nodes.iter().map(|n| (n.clone(), (0.0, 0))).collect();
-    let mut count: BTreeMap<String, usize> = ready_nodes.iter().map(|n| (n.clone(), 0)).collect();
+    let idx: BTreeMap<String, usize> =
+        infos.iter().enumerate().map(|(i, n)| (n.name.clone(), i)).collect();
 
     let apps = store.list("App", None).await?;
-    let requests: Vec<(f64, u64)> = apps
+    let specs: Vec<AppSpec> = apps
         .items
         .iter()
-        .map(|a| {
-            let s: AppSpec = serde_json::from_value(a.spec.clone()).unwrap_or_default();
-            (s.resources.cpu.unwrap_or(0.0), s.resources.memory.unwrap_or(0))
-        })
+        .map(|a| serde_json::from_value(a.spec.clone()).unwrap_or_default())
+        .collect();
+    let requests: Vec<Load> = specs
+        .iter()
+        .map(|s| Load { cpu: s.resources.cpu.unwrap_or(0.0), mem: s.resources.memory.unwrap_or(0) })
         .collect();
 
     // Pass 1: keep still-valid placements, accumulating their resource usage per node.
     let mut placements: Vec<BTreeMap<String, String>> = Vec::with_capacity(apps.items.len());
     for (i, app) in apps.items.iter().enumerate() {
-        let replicas = requests_replicas(app);
+        let replicas = specs[i].replicas;
         let name = &app.metadata.name;
         let mut placement: BTreeMap<String, String> = app
             .status
@@ -128,49 +133,103 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
             idx_ok && ready_nodes.contains(node)
         });
         for node in placement.values() {
-            if let Some(a) = alloc.get_mut(node) {
-                a.0 += requests[i].0;
-                a.1 += requests[i].1;
+            if let Some(&j) = idx.get(node) {
+                infos[j].place(name, requests[i]);
             }
-            *count.entry(node.clone()).or_insert(0) += 1;
         }
         placements.push(placement);
     }
 
-    // Pass 2: assign unplaced replicas to the least-loaded node that fits (bin-pack
-    // + spread). A replica that fits nowhere stays pending.
-    for (i, app) in apps.items.iter().enumerate() {
-        let (name, replicas) = (&app.metadata.name, requests_replicas(app));
-        let req = requests[i];
+    // Pass 2: assign unplaced replicas via the App's strategy profile (default spread).
+    // Higher-priority Apps are placed first, so they claim scarce capacity before
+    // lower-priority ones. A replica that fits nowhere / matches no node stays pending.
+    let mut order: Vec<usize> = (0..apps.items.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(specs[i].priority.unwrap_or(0)));
+    for i in order {
+        let app = &apps.items[i];
+        let (name, replicas) = (&app.metadata.name, specs[i].replicas);
+        let prof = profile(specs[i].strategy.as_deref().unwrap_or("spread"));
         for r in 0..replicas {
             let replica = format!("{name}-{r}");
             if placements[i].contains_key(&replica) {
                 continue;
             }
-            // Least-loaded fitting node: by used cpu, then by replica count (spread).
-            let best = ready_nodes
-                .iter()
-                .filter(|n| {
-                    let (ac, am) = alloc[*n];
-                    let (cc, cm) = caps[*n];
-                    ac + req.0 <= cc && am.saturating_add(req.1) <= cm
-                })
-                .min_by(|a, b| {
-                    alloc[*a]
-                        .0
-                        .partial_cmp(&alloc[*b].0)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then(count[*a].cmp(&count[*b]))
-                })
-                .cloned();
-            if let Some(node) = best {
-                let a = alloc.get_mut(&node).unwrap();
-                a.0 += req.0;
-                a.1 += req.1;
-                *count.get_mut(&node).unwrap() += 1;
-                placements[i].insert(replica, node);
+            let pending = Replica { app: name, req: requests[i], selector: &specs[i].placement };
+            if let Some(j) = prof.pick(&pending, &infos) {
+                infos[j].place(name, requests[i]);
+                placements[i].insert(replica, infos[j].name.clone());
             }
         }
+    }
+
+    // Preemption: a still-unplaced replica of a higher-priority App may evict one
+    // lower-priority replica to make room (the victim becomes pending and reschedules
+    // elsewhere / waits). Single-victim, best-effort — enough for the common case.
+    let node_idx: BTreeMap<String, usize> =
+        infos.iter().enumerate().map(|(j, n)| (n.name.clone(), j)).collect();
+    // currently-placed replicas per node index: (priority, app_index, replica, request)
+    let mut placed_on: BTreeMap<usize, Vec<(i32, usize, String, Load)>> = BTreeMap::new();
+    for (ai, pl) in placements.iter().enumerate() {
+        let prio = specs[ai].priority.unwrap_or(0);
+        for (rep, node) in pl {
+            if let Some(&j) = node_idx.get(node) {
+                placed_on.entry(j).or_default().push((prio, ai, rep.clone(), requests[ai]));
+            }
+        }
+    }
+    let mut preemptions: Vec<(usize, String, usize)> = Vec::new(); // (victim_app, victim_replica, taker_app)
+    let order2: Vec<usize> = {
+        let mut o: Vec<usize> = (0..apps.items.len()).collect();
+        o.sort_by_key(|&i| std::cmp::Reverse(specs[i].priority.unwrap_or(0)));
+        o
+    };
+    for i in order2 {
+        let prio = specs[i].priority.unwrap_or(0);
+        let name = apps.items[i].metadata.name.clone();
+        for r in 0..specs[i].replicas {
+            let replica = format!("{name}-{r}");
+            if placements[i].contains_key(&replica) {
+                continue;
+            }
+            // find a schedulable node where evicting one lower-priority victim fits us
+            // (index needed for both `infos` and `placed_on`, and we mutate infos[j])
+            #[allow(clippy::needless_range_loop)]
+            for j in 0..infos.len() {
+                let free_cpu = infos[j].cap.cpu - infos[j].used.cpu;
+                let free_mem = infos[j].cap.mem.saturating_sub(infos[j].used.mem);
+                let victim = placed_on.get(&j).and_then(|vs| {
+                    vs.iter().enumerate().find_map(|(pos, (vp, vai, vrep, vreq))| {
+                        (*vp < prio
+                            && free_cpu + vreq.cpu >= requests[i].cpu
+                            && free_mem.saturating_add(vreq.mem) >= requests[i].mem)
+                            .then(|| (pos, *vai, vrep.clone(), *vreq))
+                    })
+                });
+                if let Some((vpos, vai, vrep, vreq)) = victim {
+                    placements[vai].remove(&vrep);
+                    infos[j].used.cpu -= vreq.cpu;
+                    infos[j].used.mem = infos[j].used.mem.saturating_sub(vreq.mem);
+                    placed_on.get_mut(&j).unwrap().remove(vpos);
+                    infos[j].place(&name, requests[i]);
+                    placements[i].insert(replica.clone(), infos[j].name.clone());
+                    placed_on.entry(j).or_default().push((prio, i, replica.clone(), requests[i]));
+                    preemptions.push((vai, vrep, i));
+                    break;
+                }
+            }
+        }
+    }
+    for (vai, vrep, tai) in &preemptions {
+        crate::events::emit(
+            store,
+            "Warning",
+            "Preempted",
+            "App",
+            &apps.items[*vai].metadata.name,
+            &apps.items[*vai].metadata.namespace,
+            &format!("replica {vrep} preempted by higher-priority {}", apps.items[*tai].metadata.name),
+        )
+        .await;
     }
 
     // Write updated status per App (only on change) + emit a Scheduled event.
@@ -184,6 +243,29 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
             "readyReplicas": placed,
             "placement": placement,
         });
+        // A stateful replica that changed nodes lost its node-local volume data (the
+        // node it was on is gone). Surface it — the app layer must re-replicate.
+        if !specs[i].volumes.is_empty() {
+            let old: BTreeMap<String, String> = app
+                .status
+                .get("placement")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            for (replica, new_node) in placement {
+                if old.get(replica).is_some_and(|o| o != new_node) {
+                    crate::events::emit(
+                        store,
+                        "Warning",
+                        "StatefulReplicaMoved",
+                        "App",
+                        &app.metadata.name,
+                        &app.metadata.namespace,
+                        &format!("{replica} rescheduled to {new_node}; node-local volume data not migrated"),
+                    )
+                    .await;
+                }
+            }
+        }
         if app.status != new_status {
             let mut a: Object = app.clone();
             a.status = new_status;
@@ -202,6 +284,16 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
         }
     }
     Ok(changed)
+}
+
+/// Cordoned: `spec.unschedulable` — no new replicas placed here (existing kept).
+fn unschedulable(node: &Object) -> bool {
+    node.spec.get("unschedulable").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// Draining: `spec.draining` — existing replicas are evicted (rescheduled off).
+fn draining(node: &Object) -> bool {
+    node.spec.get("draining").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 fn requests_replicas(app: &Object) -> u32 {
@@ -327,6 +419,137 @@ mod tests {
         let on_a = p.values().filter(|n| *n == "a").count();
         let on_b = p.values().filter(|n| *n == "b").count();
         assert_eq!((on_a, on_b), (2, 2), "packed to capacity, spread evenly");
+    }
+
+    #[tokio::test]
+    async fn high_priority_preempts_a_running_low_priority_replica() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_cap(&store, "a", 2.0).await; // room for 2 x 1-cpu replicas
+        app_cpu(&store, "low", 2, 1.0).await; // fills the node first
+        schedule(&store, &Liveness::default()).await.unwrap();
+        assert_eq!(placement(&store.get("App", "default", "low").await.unwrap()).len(), 2);
+
+        // a high-priority app arrives needing 1 cpu -> must preempt a low replica
+        let hi = Object::new("App", "hi").with_spec(&AppSpec {
+            image: "x:1".into(),
+            replicas: 1,
+            resources: fleet_api::kinds::Resources { cpu: Some(1.0), ..Default::default() },
+            priority: Some(100),
+            ..Default::default()
+        });
+        store.create(hi).await.unwrap();
+        schedule(&store, &Liveness::default()).await.unwrap();
+
+        assert_eq!(placement(&store.get("App", "default", "hi").await.unwrap()).len(), 1, "hi placed");
+        assert_eq!(
+            placement(&store.get("App", "default", "low").await.unwrap()).len(),
+            1,
+            "one low-priority replica was preempted to make room"
+        );
+    }
+
+    #[tokio::test]
+    async fn higher_priority_apps_claim_scarce_capacity_first() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_cap(&store, "a", 2.0).await; // room for only 2 x 1-cpu replicas total
+        // low priority app wants 2; high priority app wants 2 -> only one can fit
+        app_cpu(&store, "low", 2, 1.0).await;
+        let hi = Object::new("App", "hi").with_spec(&AppSpec {
+            image: "x:1".into(),
+            replicas: 2,
+            resources: fleet_api::kinds::Resources { cpu: Some(1.0), ..Default::default() },
+            priority: Some(100),
+            ..Default::default()
+        });
+        store.create(hi).await.unwrap();
+
+        schedule(&store, &Liveness::default()).await.unwrap();
+        let hi_p = placement(&store.get("App", "default", "hi").await.unwrap());
+        let low_p = placement(&store.get("App", "default", "low").await.unwrap());
+        assert_eq!(hi_p.len(), 2, "high-priority app fully placed");
+        assert_eq!(low_p.len(), 0, "low-priority app left pending (scarce capacity)");
+    }
+
+    async fn app_strategy(store: &Arc<dyn Store>, name: &str, replicas: u32, cpu: f64, strategy: &str) {
+        store
+            .create(Object::new("App", name).with_spec(&AppSpec {
+                image: "x:1".into(),
+                replicas,
+                resources: fleet_api::kinds::Resources { cpu: Some(cpu), ..Default::default() },
+                strategy: Some(strategy.into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn binpack_strategy_fills_a_node_before_spreading() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_cap(&store, "a", 10.0).await;
+        node_cap(&store, "b", 10.0).await;
+        // binpack: 3 x 1-cpu replicas should pile onto ONE node
+        app_strategy(&store, "batch", 3, 1.0, "binpack").await;
+        schedule(&store, &Liveness::default()).await.unwrap();
+        let p = placement(&store.get("App", "default", "batch").await.unwrap());
+        let on_a = p.values().filter(|n| *n == "a").count();
+        let on_b = p.values().filter(|n| *n == "b").count();
+        assert!((on_a, on_b) == (3, 0) || (on_a, on_b) == (0, 3), "binpack packs one node: {on_a}/{on_b}");
+
+        // spread (default): 3 replicas balance across both nodes
+        app_strategy(&store, "web", 3, 1.0, "spread").await;
+        schedule(&store, &Liveness::default()).await.unwrap();
+        let p = placement(&store.get("App", "default", "web").await.unwrap());
+        let wa = p.values().filter(|n| *n == "a").count();
+        let wb = p.values().filter(|n| *n == "b").count();
+        assert!(wa >= 1 && wb >= 1, "spread uses both nodes: {wa}/{wb}");
+    }
+
+    async fn set_spec_flag(store: &Arc<dyn Store>, node: &str, key: &str, val: bool) {
+        let mut n = store.get("Node", "default", node).await.unwrap();
+        n.spec[key] = serde_json::json!(val);
+        store.update(n).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cordon_stops_new_placements_but_keeps_existing() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        node(&store, "b", true).await;
+        app(&store, "web", 2).await;
+        schedule(&store, &Liveness::default()).await.unwrap();
+        let before = placement(&store.get("App", "default", "web").await.unwrap());
+        assert_eq!(before.len(), 2);
+
+        // cordon 'a': its existing replica stays; scale-up goes only to 'b'.
+        set_spec_flag(&store, "a", "unschedulable", true).await;
+        let mut app = store.get("App", "default", "web").await.unwrap();
+        app.spec["replicas"] = serde_json::json!(4);
+        store.update(app).await.unwrap();
+        schedule(&store, &Liveness::default()).await.unwrap();
+        let after = placement(&store.get("App", "default", "web").await.unwrap());
+        assert_eq!(after.len(), 4, "all placed");
+        // any replica that was on 'a' before is still on 'a' (kept), new ones on 'b'
+        let on_a_new = after.iter().filter(|(_, n)| *n == "a").count();
+        let on_a_old = before.values().filter(|n| *n == "a").count();
+        assert_eq!(on_a_new, on_a_old, "cordon added no new replicas to a");
+    }
+
+    #[tokio::test]
+    async fn drain_evicts_replicas_to_other_nodes() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        node(&store, "b", true).await;
+        app(&store, "web", 4).await;
+        schedule(&store, &Liveness::default()).await.unwrap();
+        assert!(placement(&store.get("App", "default", "web").await.unwrap()).values().any(|n| n == "a"));
+
+        // drain 'a': its replicas move to 'b'.
+        set_spec_flag(&store, "a", "draining", true).await;
+        schedule(&store, &Liveness::default()).await.unwrap();
+        let p = placement(&store.get("App", "default", "web").await.unwrap());
+        assert_eq!(p.len(), 4, "all still placed");
+        assert!(p.values().all(|n| n == "b"), "everything drained off a -> b");
     }
 
     #[tokio::test]

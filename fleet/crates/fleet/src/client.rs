@@ -283,6 +283,17 @@ impl Client {
         println!("App/{name} scaled to {replicas}");
         Ok(())
     }
+
+    /// Set a node's scheduling state: `unschedulable` (cordon) + `draining` (evict).
+    pub fn cordon(&self, node: &str, unschedulable: bool, draining: bool) -> Result<()> {
+        let plural = Self::plural("Node")?;
+        let url = self.item_url(&plural, "default", node);
+        let mut obj: Object = self.agent.get(&url).call().map_err(nice)?.into_json()?;
+        obj.spec["unschedulable"] = serde_json::json!(unschedulable);
+        obj.spec["draining"] = serde_json::json!(draining);
+        self.agent.put(&url).send_json(&obj).map_err(nice)?;
+        Ok(())
+    }
 }
 
 /// Pretty-print a JSON value indented two spaces (for `describe`).
@@ -423,18 +434,22 @@ fn print_table(kind: &str, items: &[Object]) {
             }
         }
         "Node" => {
-            println!("{:<20} {:<8} {:<10} AGE", "NAME", "READY", "SANDBOXES");
+            println!("{:<20} {:<10} {:<14} {:<10} AGE", "NAME", "READY", "SCHEDULABLE", "SANDBOXES");
             for o in items {
                 let ready = o.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
-                let n = o
-                    .status
-                    .get("sandbox_count")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+                let n = o.status.get("sandbox_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                let sched = if o.spec.get("draining").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "Draining"
+                } else if o.spec.get("unschedulable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    "Cordoned"
+                } else {
+                    "Schedulable"
+                };
                 println!(
-                    "{:<20} {:<8} {:<10} {}",
+                    "{:<20} {:<10} {:<14} {:<10} {}",
                     o.metadata.name,
                     if ready { "Ready" } else { "NotReady" },
+                    sched,
                     n,
                     age(o)
                 );

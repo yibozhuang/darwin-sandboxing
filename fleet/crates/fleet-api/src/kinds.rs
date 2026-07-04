@@ -117,8 +117,53 @@ pub struct AppSpec {
     /// Node label selector; empty = schedule anywhere.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placement: BTreeMap<String, String>,
+    /// Scheduling strategy (profile name): "spread" (default) or "binpack".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
+    /// Scheduling priority (default 0). When capacity is scarce, higher-priority Apps
+    /// are placed first, so they claim scarce nodes before lower-priority ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    /// Persistent volumes: stable per-replica host directories that survive restart +
+    /// reschedule-to-the-same-node (node-local storage; a replica is sticky to its node).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeMount>,
+    /// Readiness/liveness probe: the agent checks each replica, gates its Service
+    /// endpoint on readiness, and restarts a replica that fails repeatedly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Probe>,
+    /// Rolling-update budget: how many of an App's replicas may be unavailable at once
+    /// during an image roll (default 1). Larger = faster rollout, less headroom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unavailable: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<String>,
+}
+
+/// A health probe against a replica's own IP. A TCP connect to `port` is the readiness
+/// signal; if `path` is set, an HTTP GET of it expecting a 2xx. After `failure_threshold`
+/// consecutive failures the agent restarts the replica (self-heal).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Probe {
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_threshold: Option<u32>,
+}
+
+/// A persistent volume for a stateful App. The agent creates a stable directory per
+/// replica (`<root>/<app>-<replica>/<name>`), gives the sandbox read+write access, and
+/// exposes the path as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own
+/// config var — e.g. `PGDATA` — points at it). The directory persists across restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct VolumeMount {
+    /// Volume name (stable identity within the replica).
+    pub name: String,
+    /// App env var to set to the volume's host path (e.g. "PGDATA"). Optional;
+    /// `FLEET_VOLUME_<NAME>` is always injected regardless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 fn one() -> u32 {

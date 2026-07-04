@@ -31,6 +31,11 @@ pub async fn reconcile_services(store: &Arc<dyn Store>, live: &Liveness) -> anyh
 
         let mut endpoints = Vec::new();
         for (replica, node) in &placement {
+            // Only replicas passing their health check receive traffic (no-probe
+            // replicas are reported ready by default, so they're always included).
+            if !live.replica_ready(node, replica) {
+                continue;
+            }
             // The replica's overlay IP, as reported by its node in the heartbeat.
             if let Some(ip) = live.sandbox_ip(node, replica) {
                 for port in &spec.ports {
@@ -104,10 +109,10 @@ mod tests {
         app.status = serde_json::json!({ "placement": { "web-0": "a", "web-1": "b" } });
         store.create(app).await.unwrap();
 
-        // Nodes report their sandboxes' overlay IPs via the heartbeat.
+        // Nodes report their sandboxes' overlay IPs + readiness via the heartbeat.
         let live = Liveness::default();
-        live.record("a", 1, [("web-0".to_string(), "100.64.0.2".to_string())].into());
-        live.record("b", 1, [("web-1".to_string(), "100.64.1.5".to_string())].into());
+        live.record("a", 1, [("web-0".to_string(), "100.64.0.2".to_string())].into(), ["web-0".to_string()].into());
+        live.record("b", 1, [("web-1".to_string(), "100.64.1.5".to_string())].into(), ["web-1".to_string()].into());
 
         assert_eq!(reconcile_services(&store, &live).await.unwrap(), 1);
         let svc = store.get("Service", "default", "web").await.unwrap();
