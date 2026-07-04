@@ -354,6 +354,15 @@ pub async fn reconcile(
 /// POSTs `/heartbeat`; an in-process agent records to the CP's in-memory liveness.
 pub type Heartbeat = Arc<dyn Fn(String, u64, BTreeMap<String, String>, Vec<String>) + Send + Sync>;
 
+/// Aborts a background task when dropped — used to tie the heartbeat task's lifetime to
+/// the agent's `run` future (dropped on normal exit or on abort).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Seconds since the Unix epoch.
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -380,10 +389,15 @@ pub async fn run(
     // this node's work, cascading a transient hiccup into an outage. The reconcile
     // publishes its latest sandbox→IP + ready snapshot; the heartbeat task reports it.
     let snapshot = Arc::new(std::sync::Mutex::new((BTreeMap::<String, String>::new(), Vec::<String>::new())));
-    {
+    // Bind the heartbeat task to this run: `_hb` aborts it when `run` returns OR is
+    // aborted (its future drops, dropping this guard). Without this, an aborted agent —
+    // e.g. a "killed" node in the scale test, which are in-process tasks — would leave a
+    // detached heartbeat task reporting the node alive forever, so death detection breaks.
+    // (A real node is a separate process; killing it stops everything regardless.)
+    let _hb = {
         let (rt, hb, node, snap) = (rt.clone(), heartbeat.clone(), node.clone(), snapshot.clone());
         let hb_period = resync.min(std::time::Duration::from_secs(5));
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             let mut tick = tokio::time::interval(hb_period);
             loop {
                 tick.tick().await;
@@ -392,8 +406,8 @@ pub async fn run(
                 let (hb, n) = (hb.clone(), node.clone());
                 tokio::task::spawn_blocking(move || hb(n, count, ips, ready));
             }
-        });
-    }
+        }))
+    };
 
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);

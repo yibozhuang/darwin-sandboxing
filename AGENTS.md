@@ -44,15 +44,17 @@ cross-reference each other).
 
 ```sh
 make release      # cargo build --workspace --release  -> target/release/{dsbx,keg,fleet}
-make test         # cargo test --workspace
-make lint         # clippy --all-targets -D warnings + rustfmt --check
-make check        # lint + test  (the CI gate — keep it green)
+make test         # cargo test --workspace  (unit + integration)
+cargo clippy --workspace --all-targets -- -D warnings   # must be clean
 make openapi      # regenerate fleet/docs/openapi.yaml from the code (schemars); a test
                   # asserts it's up to date. NOT a CLI command.
 ```
 
-Keep `cargo test --workspace` green and clippy clean before finishing. Some dsbx/keg
-tests need root (`make verify-root`); fleet tests don't.
+**The CI gate (`.github/workflows/ci.yml`) is `clippy -D warnings` + `cargo test --workspace`
++ a small scale smoke — keep those green.** Some dsbx/keg tests need root (`make verify-root`);
+fleet tests don't. Note: the codebase is **hand-formatted, not rustfmt-default**, so
+`cargo fmt --check` (and `make lint`/`make check`, which include it) will report diffs — CI does
+**not** run it. Don't `cargo fmt` the tree; it would reformat ~50 files against the house style.
 
 ## Hard rules / conventions
 

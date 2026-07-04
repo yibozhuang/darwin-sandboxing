@@ -18,8 +18,8 @@ One binary, three roles: `fleet server` (control plane), `fleet agent` (node), a
 ## Quickstart (single machine)
 
 ```sh
-make release                        # builds ./target/release/fleet (+ dsbx, keg)
-alias fleet=./target/release/fleet
+# Install the published binaries (see the repo root README) so `fleet` is on your PATH,
+# or build from source:  make release && alias fleet=./target/release/fleet
 
 # 1. Control plane + an in-process agent (dev mode), in one terminal:
 fleet server --agent

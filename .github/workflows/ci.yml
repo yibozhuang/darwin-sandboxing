@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test:
+    name: clippy + unit/integration tests
+    runs-on: macos-14 # arm64; this is a macOS-only project (Seatbelt, mach, utun)
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit + integration tests
+        run: cargo test --workspace # includes api/raft/controllers/examples/cli integration tests
+
+  scale-smoke:
+    name: scale smoke (control-plane gauntlet)
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries (fleet + scaletest)
+        run: cargo build --release -p fleet -p fleet-scaletest
+      - name: Run a modest scale test (no root needed)
+        run: |
+          ulimit -n 8192
+          ./target/release/fleet-scaletest \
+            --nodes 300 --apps 8 --replicas 6 \
+            --cp-nodes 3 --cp-learners 1 \
+            --ramp-batch 150 --ramp-delay-ms 40 \
+            --resync 8 --drain-pct 10 --churn-pct 10
+        # exits non-zero if the control plane fails to scale, place, reschedule,
+        # scale, or recover — the full day-2 gauntlet, just at CI-friendly size.
