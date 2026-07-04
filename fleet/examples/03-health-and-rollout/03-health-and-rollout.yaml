@@ -1,0 +1,18 @@
+# Health checks + safe rolling updates.
+#
+# `health` makes the agent probe each replica: a TCP connect is the readiness signal;
+# with `path`, an HTTP GET expecting 2xx. Effects: only passing replicas get traffic
+# (their Service endpoint is gated), and a replica that fails `failure_threshold` times
+# in a row is restarted (self-heal). `max_unavailable` bounds a rolling update.
+kind: App
+metadata:
+  name: api
+spec:
+  image: 127.0.0.1:5001/api:1
+  replicas: 1               # 1 binds loopback without sudo; scale to many with sudo
+  ports: [8080]
+  health:
+    port: 8080
+    path: /healthz          # omit `path` for a plain TCP-connect check
+    failure_threshold: 3
+  max_unavailable: 1

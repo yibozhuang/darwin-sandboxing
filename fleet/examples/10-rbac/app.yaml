@@ -1,0 +1,4 @@
+# A trivial App used only to test who may write. (RBAC is about the API, not the workload.)
+kind: App
+metadata: { name: rbac-demo }
+spec: { image: hello:1, replicas: 1 }

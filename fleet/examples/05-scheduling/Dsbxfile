@@ -1,0 +1,5 @@
+TAG worker:1
+COPY ./worker.sh app/worker.sh
+CMD ["/bin/sh","${BUNDLE}/app/worker.sh"]
+ENV PATH=/usr/bin:/bin
+EXEC

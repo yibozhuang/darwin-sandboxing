@@ -1,0 +1,7 @@
+# A tiny HTTP web app (the shared _shared/httpapp.rs, compiled by run.sh).
+TAG web:1
+COPY ./httpapp app/httpapp
+ENV PORT=8080
+ENV MESSAGE=hello from the web App on fleet
+CMD ["${BUNDLE}/app/httpapp"]
+NETWORK

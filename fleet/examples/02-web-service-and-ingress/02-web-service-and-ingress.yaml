@@ -1,0 +1,25 @@
+# Expose a web app to peers (Service) and to the outside (Ingress).
+#
+# An App with `ports` automatically gets a Service of the same name; its endpoints track
+# the ready replicas (each on its own overlay IP), and `web.fleet` resolves to them.
+# An Ingress puts a TCP gateway on every node that load-balances across the Service.
+#
+# NOTE on single-machine, no-sudo runs: without root there is no per-sandbox overlay IP,
+# so the one replica binds the shared loopback and is reachable at 127.0.0.1:8080 directly.
+# The Service endpoints + Ingress forwarding + multiple replicas need the per-sandbox IP
+# layer (run the agent with sudo — see README).
+---
+kind: App
+metadata:
+  name: web
+spec:
+  image: 127.0.0.1:5001/web:1
+  replicas: 1              # one replica binds 127.0.0.1:8080 without root; scale needs sudo
+  ports: [8080]            # -> a Service "web" is created automatically
+---
+kind: Ingress
+metadata:
+  name: web-in
+spec:
+  port: 8088               # each node's gateway listens here (forwards to the web Service)
+  service: web

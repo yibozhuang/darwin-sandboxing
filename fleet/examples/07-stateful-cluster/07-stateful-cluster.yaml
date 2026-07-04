@@ -1,0 +1,16 @@
+# A peer-to-peer stateful cluster (Redis Cluster, Cassandra, ...).
+#
+# This is the case that drives fleet's networking: every replica gets its OWN overlay IP
+# and binds its STANDARD ports, reachable fleet-wide over the overlay — so replicas gossip
+# peer-to-peer by IP:port whether co-located or spread across nodes. No port games. They
+# discover each other through the Service (redis.fleet). Each keeps its own volume; the
+# cluster replicates at the app layer, so a lost node degrades but doesn't lose data.
+kind: App
+metadata: { name: redis }
+spec:
+  image: 127.0.0.1:5001/cluster-node:1
+  replicas: 3               # co-located or spread — both work; they gossip over the overlay
+  ports: [6379, 16379]      # data + cluster-bus, on standard ports (no collisions)
+  volumes:
+    - name: data
+      env: DATA_DIR

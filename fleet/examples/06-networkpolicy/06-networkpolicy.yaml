@@ -1,0 +1,26 @@
+# Lock down who can reach whom (Layer 3 policy).
+#
+# By default any sandbox can reach any other. A NetworkPolicy names a `target` App and the
+# `allow_from` Apps allowed to open new connections to it — the target becomes default-deny
+# for everyone else (enforced as pf rules between the sandboxes' overlay IPs on each node).
+#
+# Here: only `api` may reach `db`; `web` (and anything else) is denied.
+---
+kind: App
+metadata: { name: db }
+spec: { image: 127.0.0.1:5001/net-app:1, replicas: 1, ports: [5432], env: ["PORT=5432","MESSAGE=db"] }
+---
+kind: App
+metadata: { name: api }
+spec: { image: 127.0.0.1:5001/net-app:1, replicas: 1, ports: [8080], env: ["PORT=8080","MESSAGE=api"] }
+---
+kind: App
+metadata: { name: web }
+spec: { image: 127.0.0.1:5001/net-app:1, replicas: 1, ports: [8081], env: ["PORT=8081","MESSAGE=web"] }
+---
+kind: NetworkPolicy
+metadata: { name: db-lockdown }
+spec:
+  target: db
+  allow_from: [api]         # only api -> db; web -> db is denied
+                            # (allow_from: [] would deny ALL inbound to db)

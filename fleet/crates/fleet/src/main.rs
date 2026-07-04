@@ -362,11 +362,39 @@ async fn main() -> Result<()> {
             }
             if agent {
                 // Single-machine dev: an in-process agent for a node named "local".
-                let mut node = fleet_api::Object::new("Node", "local");
-                node.status = serde_json::json!({
-                    "ready": true, "sandbox_count": 0, "heartbeat": fleet_agent::now_secs(),
-                });
-                let _ = store.create(node).await;
+                // Serve this node's logs on an ephemeral port + advertise it, so
+                // `fleet logs` works against a single-machine `fleet server --agent`.
+                let dsbx_root = std::env::var("DSBX_ROOT")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| {
+                        std::path::PathBuf::from(
+                            std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
+                        )
+                        .join(".dsbx")
+                    });
+                let sandbox_count =
+                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let log_port =
+                    fleet_agent::serve_logs(dsbx_root, "local".to_string(), sandbox_count).await?;
+                let address = format!("http://127.0.0.1:{log_port}");
+                // Upsert the node so a restart refreshes the log-server address (the port
+                // is ephemeral; a stale one from a previous run breaks `fleet logs`).
+                match store.get("Node", "default", "local").await {
+                    Ok(mut node) => {
+                        node.status["ready"] = serde_json::json!(true);
+                        node.status["address"] = serde_json::json!(address);
+                        node.status["heartbeat"] = serde_json::json!(fleet_agent::now_secs());
+                        let _ = store.update(node).await;
+                    }
+                    Err(_) => {
+                        let mut node = fleet_api::Object::new("Node", "local");
+                        node.status = serde_json::json!({
+                            "ready": true, "sandbox_count": 0,
+                            "heartbeat": fleet_agent::now_secs(), "address": address,
+                        });
+                        let _ = store.create(node).await;
+                    }
+                }
                 let rt: Arc<dyn fleet_agent::Runtime> = if mock_runtime {
                     Arc::new(fleet_agent::MockRuntime::default())
                 } else {

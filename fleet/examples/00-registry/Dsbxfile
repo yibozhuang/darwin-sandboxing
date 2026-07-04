@@ -1,0 +1,14 @@
+# Package the pure-Rust OCI registry binary as a keg image.
+#   rustc -O registry.rs -o registry        # build the binary first
+#   keg build -f Dsbxfile                    # -> keg-registry:1 in the local store
+TAG keg-registry:1
+COPY ./registry app/registry
+# 5000 is macOS AirPlay Receiver, so serve on 5001. (No inline comments on ENV lines —
+# the value would swallow them.)
+ENV PORT=5001
+# Persist blobs/manifests in the always-writable model cache (or override REGISTRY_ROOT).
+ENV REGISTRY_ROOT=${MODEL_CACHE}/keg-registry
+WORKDIR ${BUNDLE}
+CMD ["${BUNDLE}/app/registry"]
+# The registry binds a TCP port and serves clients.
+NETWORK

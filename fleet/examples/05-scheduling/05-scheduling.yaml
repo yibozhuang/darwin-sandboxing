@@ -1,0 +1,22 @@
+# Priority + node-label placement. (Placement STRATEGY is a cluster-wide scheduler
+# setting, not per-App — see ../docs/api.md.) Both apps run the same worker image.
+---
+# A low-priority batch job.
+kind: App
+metadata: { name: batch }
+spec:
+  image: 127.0.0.1:5001/worker:1
+  replicas: 3
+  priority: 0
+  resources: { cpu: 0.5 }
+---
+# A high-priority job constrained to GPU nodes via a node-label selector. With no
+# gpu-labelled node it stays PENDING (0 placed) — demonstrating the selector. Label a
+# node gpu=true and it schedules ahead of batch.
+kind: App
+metadata: { name: inference }
+spec:
+  image: 127.0.0.1:5001/worker:1
+  replicas: 2
+  priority: 100
+  placement: { gpu: "true" }

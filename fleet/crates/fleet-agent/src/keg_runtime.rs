@@ -21,16 +21,41 @@ fn app_of(name: &str) -> Option<String> {
     }
 }
 
+/// Where dsbx writes per-sandbox state (`<root>/<name>/state.json`).
+fn dsbx_state_root() -> std::path::PathBuf {
+    std::env::var("DSBX_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+                .join(".dsbx")
+        })
+}
+
+/// Is the sandbox's process actually alive? Reads dsbx's own state file (no subprocess);
+/// a missing file or an `exited`/`stopped` status counts as not alive.
+fn is_alive(name: &str) -> bool {
+    let path = dsbx_state_root().join(name).join("state.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string))
+        .is_some_and(|s| matches!(s.as_str(), "running" | "created" | "paused"))
+}
+
 #[async_trait]
 impl Runtime for KegRuntime {
     async fn list(&self) -> Vec<Running> {
-        // Read from keg's instance registry (a dir read, no subprocess). Readiness =
-        // "the instance exists" for now; real liveness (from the dsbx supervisor,
-        // event-driven — never polled per-reconcile) is a later phase. Polling
-        // `dsbx state` per instance here would both flap status and storm dsbx.
+        // Only report sandboxes that are actually ALIVE, so the reconcile recreates any
+        // whose process has died/gone (crash, host reboot, `dsbx delete`). Liveness comes
+        // from reading each sandbox's dsbx state file directly — a cheap file read, not a
+        // `dsbx state` subprocess per instance (which would storm dsbx at scale). An
+        // exited/missing sandbox is simply omitted -> desired-but-absent -> recreated.
         tokio::task::spawn_blocking(|| {
             keg::instance::list()
                 .into_iter()
+                .filter(|i| is_alive(&i.name))
                 .filter_map(|i| {
                     Some(Running {
                         app: app_of(&i.name)?,
@@ -55,6 +80,12 @@ impl Runtime for KegRuntime {
                 uid: s.uid,
                 ..Default::default()
             };
+            // Clear any stale record for this name first: start() is only called for a
+            // replica the runtime doesn't report as alive, so an existing record here is
+            // dead — remove it so create() doesn't fail with "already exists".
+            if keg::instance::get(&s.name).is_some() {
+                let _ = keg::instance::remove(&s.name, true);
+            }
             keg::instance::create(&s.name, &s.image, &opts).map(|_| ())
         })
         .await?;
@@ -63,6 +94,22 @@ impl Runtime for KegRuntime {
             Err(e) => tracing::warn!("start failed: {e:#}"),
         }
         r
+    }
+
+    async fn prune(&self, keep: &std::collections::BTreeSet<String>) -> anyhow::Result<()> {
+        // Remove every fleet-managed sandbox (alive OR dead — we look at all records, not
+        // just the liveness-filtered list) that is no longer desired here, so crashed /
+        // deleted-App records don't pile up.
+        let keep = keep.clone();
+        tokio::task::spawn_blocking(move || {
+            for i in keg::instance::list() {
+                if app_of(&i.name).is_some() && !keep.contains(&i.name) {
+                    let _ = keg::instance::remove(&i.name, true);
+                }
+            }
+        })
+        .await?;
+        Ok(())
     }
 
     async fn stop(&self, name: &str) -> anyhow::Result<()> {

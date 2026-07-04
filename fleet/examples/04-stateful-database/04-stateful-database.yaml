@@ -1,0 +1,13 @@
+# A stateful workload with a persistent volume.
+# `volumes` gives each replica a stable per-replica host dir that survives restart / a
+# reschedule back to the same node. Its path is exposed as $FLEET_VOLUME_<NAME> and (since
+# `env: DATA_DIR` is set) as $DATA_DIR — a real DB would point PGDATA/etc. at it.
+kind: App
+metadata:
+  name: db
+spec:
+  image: 127.0.0.1:5001/db:1
+  replicas: 1
+  volumes:
+    - name: data
+      env: DATA_DIR
