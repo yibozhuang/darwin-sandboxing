@@ -138,7 +138,7 @@ mod tests {
         }
         // AppSpec schema reflects the actual struct fields (drift-proof)
         let app_props = &schemas["AppSpec"]["properties"];
-        for f in ["image", "replicas", "strategy", "priority", "volumes", "health", "max_unavailable"] {
+        for f in ["image", "replicas", "priority", "volumes", "health", "max_unavailable"] {
             assert!(app_props.get(f).is_some(), "AppSpec.{f} in the generated schema");
         }
         // the kind list is generated from the registry (check the built-ins; the global

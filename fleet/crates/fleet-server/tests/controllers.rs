@@ -34,7 +34,7 @@ async fn controllers_reconcile_an_app_end_to_end() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let live = Liveness::default();
     let tick = Duration::from_millis(60);
-    tokio::spawn(scheduler::run(store.clone(), live.clone(), tick));
+    tokio::spawn(scheduler::run(store.clone(), live.clone(), tick, Default::default()));
     tokio::spawn(service::run(store.clone(), live.clone(), tick));
     tokio::spawn(network::run(store.clone(), tick));
     tokio::spawn(subnet::run(store.clone(), tick));

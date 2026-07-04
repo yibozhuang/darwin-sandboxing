@@ -1,4 +1,4 @@
-//! Per-sandbox IP allocation from the node's `/24` (NETWORKING.md step 2b). Each
+//! Per-sandbox IP allocation from the node's `/24` (docs/networking.md, "L0 · Addressing"). Each
 //! sandbox gets a stable IP in its node's subnet, aliased locally, and passed to
 //! dsbx as `DSBX_BIND_IP` — the bind() interposer then makes the app bind that IP,
 //! so many sandboxes co-locate on standard ports without collision. Aliases are on

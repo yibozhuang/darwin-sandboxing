@@ -127,7 +127,6 @@ spec:
   ports: [8080]
   resources: { cpu: 1.0, memory: 536870912 }   # 1 core, 512 MiB
   env: ["LOG=info"]
-  strategy: spread            # or "binpack"
   priority: 100               # higher = placed first under contention
   placement: { gpu: "true" }  # node-label selector
   max_unavailable: 1          # rolling-update budget

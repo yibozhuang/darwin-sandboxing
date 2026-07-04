@@ -78,6 +78,32 @@ object/kind), `409` (create conflict / version mismatch), `400` (bad body), `401
 
 `/healthz`, `/metrics`, and `/raft/*` are always open.
 
+## Scheduling policy
+
+Placement is decided **holistically by the control plane for the whole cluster** — it is
+*not* a per-App field. Each replica is scored on several weighted dimensions and placed on
+the best-fitting eligible node:
+
+- **bin-pack** (best-fit) — consolidate work onto fewer nodes so whole nodes stay free for
+  large / future workloads (this is what "maximize capacity" means: minimize stranded space);
+- **balanced allocation** — keep each node's CPU and memory utilization even, so a node
+  doesn't fill on one resource and strand the other;
+- **app anti-affinity** — spread an App's own replicas across nodes for availability.
+
+The blend is **load-adaptive**: with spare capacity, availability (spread) is weighted up;
+as the cluster fills, packing dominates so everything still fits. Out of the box this needs
+no configuration. Operators can tune the weights **cluster-wide** on `fleet server` via the
+environment (defaults in parentheses):
+
+| Variable | Effect | Default |
+|---|---|---|
+| `FLEET_SCHED_PACK` | bin-pack / consolidation weight | `1.0` |
+| `FLEET_SCHED_BALANCE` | CPU/memory balance weight | `0.5` |
+| `FLEET_SCHED_SPREAD` | app anti-affinity (availability) weight | `1.0` |
+
+An App still controls *where it is eligible* (node-label `placement` selector) and its
+scheduling `priority` (+ preemption) — but not the packing strategy.
+
 ## Extensibility
 
 Register a new kind at runtime by POSTing a `ResourceDefinition`; it immediately becomes

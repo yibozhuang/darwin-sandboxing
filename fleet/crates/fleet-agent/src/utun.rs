@@ -1,4 +1,4 @@
-//! macOS `utun` device — the overlay's tunnel interface (NETWORKING.md Appendix A.2).
+//! macOS `utun` device — the overlay's tunnel interface (docs/networking.md, "L1 · Reach").
 //! Created from code via the kernel-control socket; carries IP packets, each framed
 //! with a 4-byte protocol-family prefix (`htonl(AF_INET)`). Blocking `recv`/`send`;
 //! the overlay forwarder drives it from dedicated threads. Dropping the `Utun` closes
