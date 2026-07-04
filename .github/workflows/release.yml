@@ -1,0 +1,57 @@
+name: Release
+
+# Cut a release by pushing a tag, e.g.  git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the GitHub Release + upload assets
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: build universal binaries + publish
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries for both arches
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "$target" -p dsbx -p keg -p fleet
+          done
+
+      - name: Assemble universal binaries + tarball
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          DIST="darwin-sandboxing-${VERSION}-macos-universal"
+          mkdir -p "$DIST"
+          for bin in dsbx keg fleet; do
+            lipo -create -output "$DIST/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" \
+              "target/x86_64-apple-darwin/release/$bin"
+            chmod +x "$DIST/$bin"
+          done
+          cp README.md "$DIST/README.md"
+          tar -czf "${DIST}.tar.gz" "$DIST"
+          shasum -a 256 "${DIST}.tar.gz" | tee "${DIST}.tar.gz.sha256"
+          echo "--- universal binaries ---"
+          lipo -info "$DIST"/{dsbx,keg,fleet}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            darwin-sandboxing-*-macos-universal.tar.gz
+            darwin-sandboxing-*-macos-universal.tar.gz.sha256
+          generate_release_notes: true
+          fail_on_unmatched_files: true

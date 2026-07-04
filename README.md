@@ -21,26 +21,39 @@ the **Seatbelt** sandbox + UID drop, resources via `setrlimit` plus reactive
 keg to package and run images on one machine, or fleet to orchestrate workloads across
 many. Each stands alone; pick the layer you need.
 
+## Install
+
+Download the latest release — a **universal** macOS binary (Apple Silicon + Intel):
+
+```sh
+VERSION=v0.1.0
+curl -fsSL "https://github.com/yibozhuang/dsbx/releases/download/$VERSION/darwin-sandboxing-$VERSION-macos-universal.tar.gz" | tar -xz
+sudo install "darwin-sandboxing-$VERSION-macos-universal/"{dsbx,keg,fleet} /usr/local/bin/
+dsbx --version && keg --version && fleet --version
+```
+
+Binaries fetched this way (curl + tar, not a browser download) are not quarantined by
+Gatekeeper. Prefer to **build from source**? See [Develop](#develop) — outputs land in
+`./target/release/`.
+
 ## Quickstart
 
 ```sh
-make release
-
 # 1. Runtime only — sandbox a process directly:
-./target/release/dsbx spec > policy.toml
-./target/release/dsbx run -p policy.toml
+dsbx spec > policy.toml
+dsbx run -p policy.toml
 
 # 2. Image workflow — build + run a workload as an image:
-./target/release/keg init
-./target/release/keg build -f Dsbxfile
-./target/release/keg run myapp:1
+keg init
+keg build -f Dsbxfile
+keg run myapp:1
 
 # 3. Orchestrator — deploy across a (here, single-machine) cluster:
-./target/release/fleet server --agent &
+fleet server --agent &
 echo 'kind: App
 metadata: { name: web }
-spec: { image: myapp:1, replicas: 3, ports: [8080] }' | ./target/release/fleet apply -f -
-./target/release/fleet get apps
+spec: { image: myapp:1, replicas: 3, ports: [8080] }' | fleet apply -f -
+fleet get apps
 ```
 
 ## Where to look
@@ -68,12 +81,18 @@ fleet/
 ## Develop
 
 ```sh
+make release    # optimized build -> ./target/release/{dsbx,keg,fleet}
 make build      # debug build (workspace)
 make test       # unit + integration tests
-make lint       # clippy -D warnings + rustfmt check
+cargo clippy --workspace --all-targets -- -D warnings
 make coverage   # unit-test line coverage summary (needs cargo-llvm-cov)
 make help       # all targets
 ```
 
 Some tests need root (network overlay, pf, loopback aliases) and are `#[ignore]` by
 default; run them with `sudo -E cargo test -- --ignored`.
+
+**CI/CD** ([`.github/workflows/`](.github/workflows)): every PR runs clippy (`-D warnings`),
+the workspace tests, and a modest fleet scale smoke. Pushing a tag (`vX.Y.Z`) builds the
+universal binaries and publishes them to a GitHub Release. The code is **hand-formatted**
+(not rustfmt-default) — don't `cargo fmt` the tree.
