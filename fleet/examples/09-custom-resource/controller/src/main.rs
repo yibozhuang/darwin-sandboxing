@@ -38,8 +38,16 @@ fn reconcile(http: &ureq::Agent, server: &str) -> anyhow::Result<()> {
     let mut managed: BTreeSet<(String, String)> = BTreeSet::new();
     for cj in &cronjobs {
         let (ns, name) = (&cj.metadata.namespace, &cj.metadata.name);
-        let image = cj.spec.get("image").and_then(|v| v.as_str()).unwrap_or("hello:1");
-        let schedule = cj.spec.get("schedule").and_then(|v| v.as_str()).unwrap_or("");
+        let image = cj
+            .spec
+            .get("image")
+            .and_then(|v| v.as_str())
+            .unwrap_or("hello:1");
+        let schedule = cj
+            .spec
+            .get("schedule")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let app = format!("{name}-run");
         managed.insert((ns.clone(), app.clone()));
         ensure_app(http, server, ns, &app, image)?;
@@ -48,7 +56,8 @@ fn reconcile(http: &ureq::Agent, server: &str) -> anyhow::Result<()> {
         if cj.status != want {
             let mut updated = cj.clone();
             updated.status = want;
-            http.put(&format!("{server}/api/v1/cronjobs/{ns}/{name}")).send_json(&updated)?;
+            http.put(&format!("{server}/api/v1/cronjobs/{ns}/{name}"))
+                .send_json(&updated)?;
             println!("[{OWNER}] CronJob {ns}/{name} -> manages App {app} (schedule '{schedule}')");
         }
     }
@@ -57,7 +66,8 @@ fn reconcile(http: &ureq::Agent, server: &str) -> anyhow::Result<()> {
         let owned = a.metadata.labels.get("managedBy").map(String::as_str) == Some(OWNER);
         let key = (a.metadata.namespace.clone(), a.metadata.name.clone());
         if owned && !managed.contains(&key) {
-            http.delete(&format!("{server}/api/v1/apps/{}/{}", key.0, key.1)).call()?;
+            http.delete(&format!("{server}/api/v1/apps/{}/{}", key.0, key.1))
+                .call()?;
             println!("[{OWNER}] GC App {} (CronJob gone)", key.1);
         }
     }
@@ -65,7 +75,13 @@ fn reconcile(http: &ureq::Agent, server: &str) -> anyhow::Result<()> {
 }
 
 /// Create the managed App; if it already exists, update only when its image drifted.
-fn ensure_app(http: &ureq::Agent, server: &str, ns: &str, name: &str, image: &str) -> anyhow::Result<()> {
+fn ensure_app(
+    http: &ureq::Agent,
+    server: &str,
+    ns: &str,
+    name: &str,
+    image: &str,
+) -> anyhow::Result<()> {
     let mut app = Object::new("App", name);
     app.metadata.namespace = ns.to_string();
     app.metadata.labels.insert("managedBy".into(), OWNER.into());
@@ -73,12 +89,15 @@ fn ensure_app(http: &ureq::Agent, server: &str, ns: &str, name: &str, image: &st
     match http.post(&format!("{server}/api/v1/apps")).send_json(&app) {
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(409, _)) => {
-            let existing: Object =
-                http.get(&format!("{server}/api/v1/apps/{ns}/{name}")).call()?.into_json()?;
+            let existing: Object = http
+                .get(&format!("{server}/api/v1/apps/{ns}/{name}"))
+                .call()?
+                .into_json()?;
             if existing.spec.get("image") != app.spec.get("image") {
                 let mut u = existing;
                 u.spec = app.spec;
-                http.put(&format!("{server}/api/v1/apps/{ns}/{name}")).send_json(&u)?;
+                http.put(&format!("{server}/api/v1/apps/{ns}/{name}"))
+                    .send_json(&u)?;
             }
             Ok(())
         }

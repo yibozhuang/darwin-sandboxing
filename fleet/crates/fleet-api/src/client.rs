@@ -39,10 +39,15 @@ fn tls_config() -> Option<rustls::ClientConfig> {
         let _ = roots.add(c);
     }
     let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
-    match (std::env::var("FLEET_CLIENT_CERT"), std::env::var("FLEET_CLIENT_KEY")) {
+    match (
+        std::env::var("FLEET_CLIENT_CERT"),
+        std::env::var("FLEET_CLIENT_KEY"),
+    ) {
         (Ok(cert), Ok(key)) => {
             let key = std::fs::read(&key).ok().and_then(|d| {
-                rustls_pemfile::private_key(&mut std::io::BufReader::new(&d[..])).ok().flatten()
+                rustls_pemfile::private_key(&mut std::io::BufReader::new(&d[..]))
+                    .ok()
+                    .flatten()
             })?;
             builder.with_client_auth_cert(load_certs(&cert), key).ok()
         }

@@ -49,12 +49,18 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
     });
 
     let mut buf = [0u8; 2048];
-    let (n, _) = peer.recv_from(&mut buf).expect("peer should receive the forwarded packet");
+    let (n, _) = peer
+        .recv_from(&mut buf)
+        .expect("peer should receive the forwarded packet");
     // The payload is the raw IP packet; dest 100.64.251.42 at bytes 16..20, UDP proto.
     assert!(n >= 20, "got {n} bytes");
     assert_eq!(buf[0] >> 4, 4, "IPv4");
     assert_eq!(buf[9], 17, "UDP");
-    assert_eq!(&buf[16..20], &[100, 64, 251, 42], "dest 100.64.251.42 forwarded to its peer");
+    assert_eq!(
+        &buf[16..20],
+        &[100, 64, 251, 42],
+        "dest 100.64.251.42 forwarded to its peer"
+    );
 
     // routes auto-remove when the utun (inside `overlay`) drops; best-effort cleanup.
     let _ = std::process::Command::new("route")

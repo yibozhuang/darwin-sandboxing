@@ -3,9 +3,7 @@
 //! `serve_tls` runs the apiserver over HTTPS, optionally requiring a client cert
 //! signed by the CA (mTLS). All pure Rust (rcgen + rustls), no openssl shell-out.
 
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
-};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -37,13 +35,15 @@ pub fn gen_certs(dir: &Path, sans: &[String]) -> anyhow::Result<()> {
     let srv_key = KeyPair::generate()?;
     let mut srv = CertificateParams::new(vec![])?;
     srv.subject_alt_names = san_types;
-    srv.distinguished_name.push(DnType::CommonName, "fleet-server");
+    srv.distinguished_name
+        .push(DnType::CommonName, "fleet-server");
     let srv_cert = srv.signed_by(&srv_key, &ca_cert, &ca_key)?;
 
     // Client certificate (for mTLS), signed by the CA.
     let cli_key = KeyPair::generate()?;
     let mut cli = CertificateParams::new(vec![])?;
-    cli.distinguished_name.push(DnType::CommonName, "fleet-client");
+    cli.distinguished_name
+        .push(DnType::CommonName, "fleet-client");
     let cli_cert = cli.signed_by(&cli_key, &ca_cert, &ca_key)?;
 
     std::fs::write(dir.join("ca.pem"), ca_cert.pem())?;
@@ -88,7 +88,8 @@ pub async fn serve_tls(
                 roots.add(c)?;
             }
             let verifier =
-                rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots)).build()?;
+                rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+                    .build()?;
             builder
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(certs, key)?
@@ -124,10 +125,19 @@ mod tests {
     fn mints_a_usable_pki() {
         let dir = std::env::temp_dir().join(format!("fleet-tls-{}", std::process::id()));
         gen_certs(&dir, &["node-a.local".into(), "10.0.0.5".into()]).unwrap();
-        for f in ["ca.pem", "server.pem", "server-key.pem", "client.pem", "client-key.pem"] {
+        for f in [
+            "ca.pem",
+            "server.pem",
+            "server-key.pem",
+            "client.pem",
+            "client-key.pem",
+        ] {
             let p = dir.join(f);
             assert!(p.exists(), "{f} missing");
-            assert!(std::fs::read_to_string(&p).unwrap().contains("BEGIN"), "{f} not PEM");
+            assert!(
+                std::fs::read_to_string(&p).unwrap().contains("BEGIN"),
+                "{f} not PEM"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }

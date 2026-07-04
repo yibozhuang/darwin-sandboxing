@@ -13,7 +13,8 @@ use std::sync::Arc;
 pub async fn reconcile_definitions(store: &Arc<dyn Store>) -> anyhow::Result<usize> {
     let rds = store.list("ResourceDefinition", None).await?;
     for rd in &rds.items {
-        let spec: ResourceDefinitionSpec = serde_json::from_value(rd.spec.clone()).unwrap_or_default();
+        let spec: ResourceDefinitionSpec =
+            serde_json::from_value(rd.spec.clone()).unwrap_or_default();
         if spec.kind.is_empty() || spec.plural.is_empty() {
             continue;
         }

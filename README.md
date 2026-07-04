@@ -91,8 +91,3 @@ make help       # all targets
 
 Some tests need root (network overlay, pf, loopback aliases) and are `#[ignore]` by
 default; run them with `sudo -E cargo test -- --ignored`.
-
-**CI/CD** ([`.github/workflows/`](.github/workflows)): every PR runs clippy (`-D warnings`),
-the workspace tests, and a modest fleet scale smoke. Pushing a tag (`vX.Y.Z`) builds the
-universal binaries and publishes them to a GitHub Release. The code is **hand-formatted**
-(not rustfmt-default) — don't `cargo fmt` the tree.

@@ -14,7 +14,10 @@ use std::process::Command;
 
 /// Compile policies into a pf ruleset. `policies` is (target-app, allowed-source-apps);
 /// `app_ips` maps an App to its sandboxes' overlay IPs. Pure.
-pub fn compile(policies: &[(String, Vec<String>)], app_ips: &BTreeMap<String, Vec<String>>) -> String {
+pub fn compile(
+    policies: &[(String, Vec<String>)],
+    app_ips: &BTreeMap<String, Vec<String>>,
+) -> String {
     let mut s = String::new();
     for (target, allow) in policies {
         let targets = app_ips.get(target).cloned().unwrap_or_default();
@@ -53,7 +56,11 @@ impl NetPolicy {
     }
 
     /// Recompile + reload pf policy, but only when the ruleset changed.
-    pub fn apply(&mut self, policies: &[(String, Vec<String>)], app_ips: &BTreeMap<String, Vec<String>>) {
+    pub fn apply(
+        &mut self,
+        policies: &[(String, Vec<String>)],
+        app_ips: &BTreeMap<String, Vec<String>>,
+    ) {
         if !keg::network::is_root() {
             return;
         }
@@ -71,7 +78,10 @@ impl NetPolicy {
         let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
         let combined = format!("{base}\n# fleet network policy\n{rules}");
         let f = std::env::temp_dir().join("fleet-netpolicy.pf");
-        if std::fs::File::create(&f).and_then(|mut fh| fh.write_all(combined.as_bytes())).is_ok() {
+        if std::fs::File::create(&f)
+            .and_then(|mut fh| fh.write_all(combined.as_bytes()))
+            .is_ok()
+        {
             let _ = run(&["pfctl", "-f", &f.to_string_lossy()]);
         }
         self.last = rules;
@@ -121,9 +131,13 @@ mod tests {
         let rules = compile(&policies, &app_ips);
 
         // api -> db allowed
-        assert!(rules.contains("pass in quick inet proto tcp from 100.64.1.3 to 100.64.0.5 flags S/SA"));
+        assert!(
+            rules.contains("pass in quick inet proto tcp from 100.64.1.3 to 100.64.0.5 flags S/SA")
+        );
         // db default-deny
-        assert!(rules.contains("block drop in quick inet proto tcp from any to 100.64.0.5 flags S/SA"));
+        assert!(
+            rules.contains("block drop in quick inet proto tcp from any to 100.64.0.5 flags S/SA")
+        );
         // web is NOT granted a pass to db -> it's denied by the block
         assert!(!rules.contains("from 100.64.2.1 to 100.64.0.5"));
         // db has no policy targeting web/api, so they aren't blocked

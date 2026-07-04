@@ -57,7 +57,15 @@ pub async fn emit(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let ev = build_event(etype, reason, involved_kind, involved_name, namespace, message, nanos);
+    let ev = build_event(
+        etype,
+        reason,
+        involved_kind,
+        involved_name,
+        namespace,
+        message,
+        nanos,
+    );
     let _ = store.create(ev).await;
 }
 
@@ -91,7 +99,15 @@ mod tests {
 
     #[test]
     fn builds_event_object() {
-        let ev = build_event("Warning", "NodeNotReady", "Node", "node-a", "default", "expired", 0x1a2b);
+        let ev = build_event(
+            "Warning",
+            "NodeNotReady",
+            "Node",
+            "node-a",
+            "default",
+            "expired",
+            0x1a2b,
+        );
         assert_eq!(ev.kind, "Event");
         assert_eq!(ev.metadata.name, "nodenotready.1a2b");
         assert_eq!(ev.metadata.namespace, "default");

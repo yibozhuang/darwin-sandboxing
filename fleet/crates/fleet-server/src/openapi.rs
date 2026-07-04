@@ -30,7 +30,10 @@ fn error_response() -> Value {
 
 /// The full OpenAPI document as a JSON value.
 pub fn document() -> Value {
-    let plurals: Vec<String> = fleet_api::kinds::registry().into_iter().map(|k| k.plural).collect();
+    let plurals: Vec<String> = fleet_api::kinds::registry()
+        .into_iter()
+        .map(|k| k.plural)
+        .collect();
     let obj = json!({ "content": { "application/json": { "schema": ref_to("Object") } } });
 
     json!({
@@ -133,18 +136,46 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         // schemas derived from the Rust types are present
         let schemas = &doc["components"]["schemas"];
-        for s in ["AppSpec", "ServiceSpec", "IngressSpec", "NetworkPolicySpec", "Object"] {
-            assert!(schemas.get(s).is_some(), "schema {s} generated from the type");
+        for s in [
+            "AppSpec",
+            "ServiceSpec",
+            "IngressSpec",
+            "NetworkPolicySpec",
+            "Object",
+        ] {
+            assert!(
+                schemas.get(s).is_some(),
+                "schema {s} generated from the type"
+            );
         }
         // AppSpec schema reflects the actual struct fields (drift-proof)
         let app_props = &schemas["AppSpec"]["properties"];
-        for f in ["image", "replicas", "priority", "volumes", "health", "max_unavailable"] {
-            assert!(app_props.get(f).is_some(), "AppSpec.{f} in the generated schema");
+        for f in [
+            "image",
+            "replicas",
+            "priority",
+            "volumes",
+            "health",
+            "max_unavailable",
+        ] {
+            assert!(
+                app_props.get(f).is_some(),
+                "AppSpec.{f} in the generated schema"
+            );
         }
         // the kind list is generated from the registry (check the built-ins; the global
         // registry may gain custom kinds from parallel tests, so don't iterate it here)
-        let plural_desc = doc["paths"]["/api/v1/{plural}"]["parameters"][0]["description"].as_str().unwrap();
-        for plural in ["apps", "services", "ingresses", "networkpolicies", "nodes", "events"] {
+        let plural_desc = doc["paths"]["/api/v1/{plural}"]["parameters"][0]["description"]
+            .as_str()
+            .unwrap();
+        for plural in [
+            "apps",
+            "services",
+            "ingresses",
+            "networkpolicies",
+            "nodes",
+            "events",
+        ] {
             assert!(plural_desc.contains(plural), "plural {plural} documented");
         }
     }

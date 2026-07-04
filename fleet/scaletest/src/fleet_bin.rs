@@ -23,5 +23,7 @@ pub fn locate(override_path: Option<PathBuf>) -> Result<PathBuf> {
             }
         }
     }
-    anyhow::bail!("couldn't find the `fleet` binary; build it (`cargo build -p fleet`) or pass --fleet-bin")
+    anyhow::bail!(
+        "couldn't find the `fleet` binary; build it (`cargo build -p fleet`) or pass --fleet-bin"
+    )
 }

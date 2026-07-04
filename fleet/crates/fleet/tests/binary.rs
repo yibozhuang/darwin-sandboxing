@@ -11,7 +11,11 @@ use std::time::Duration;
 const BIN: &str = env!("CARGO_BIN_EXE_fleet");
 
 fn spawn_server() -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let addr = format!("127.0.0.1:{port}");
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -37,7 +41,10 @@ fn fleet(base: &str, args: &[&str]) -> (bool, String) {
         .args(args)
         .output()
         .expect("run fleet binary");
-    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
 }
 
 #[test]
@@ -48,7 +55,11 @@ fn fleet_binary_dispatches_commands() {
     let dir = std::env::temp_dir().join(format!("fleet-bin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("app.yaml");
-    std::fs::write(&manifest, "kind: App\nmetadata: {name: web}\nspec: {image: web:1, replicas: 2, ports: [8080]}\n").unwrap();
+    std::fs::write(
+        &manifest,
+        "kind: App\nmetadata: {name: web}\nspec: {image: web:1, replicas: 2, ports: [8080]}\n",
+    )
+    .unwrap();
     let (ok, _) = fleet(&base, &["apply", "-f", manifest.to_str().unwrap()]);
     assert!(ok, "apply succeeds");
 
@@ -64,7 +75,11 @@ fn fleet_binary_dispatches_commands() {
 
     // node + cordon/drain/uncordon
     let nodef = dir.join("node.yaml");
-    std::fs::write(&nodef, "kind: Node\nmetadata: {name: node-a}\nspec: {}\nstatus: {ready: true, sandbox_count: 0}\n").unwrap();
+    std::fs::write(
+        &nodef,
+        "kind: Node\nmetadata: {name: node-a}\nspec: {}\nstatus: {ready: true, sandbox_count: 0}\n",
+    )
+    .unwrap();
     assert!(fleet(&base, &["apply", "-f", nodef.to_str().unwrap()]).0);
     assert!(fleet(&base, &["cordon", "node-a"]).0);
     assert!(fleet(&base, &["drain", "node-a"]).0);

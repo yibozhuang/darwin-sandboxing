@@ -30,12 +30,20 @@ pub async fn reconcile_networks(store: &Arc<dyn Store>) -> anyhow::Result<usize>
     }
 
     let existing = store.list("Network", None).await?;
-    let existing_names: BTreeSet<String> =
-        existing.items.iter().map(|n| n.metadata.name.clone()).collect();
+    let existing_names: BTreeSet<String> = existing
+        .items
+        .iter()
+        .map(|n| n.metadata.name.clone())
+        .collect();
     let mut taken: BTreeSet<u8> = existing
         .items
         .iter()
-        .filter_map(|n| n.status.get("cidr").and_then(|v| v.as_str()).and_then(third_octet))
+        .filter_map(|n| {
+            n.status
+                .get("cidr")
+                .and_then(|v| v.as_str())
+                .and_then(third_octet)
+        })
         .collect();
 
     let mut created = 0;
@@ -100,13 +108,20 @@ mod tests {
         app_with_nets(&store, "web", &["frontend", "backend"]).await;
         app_with_nets(&store, "api", &["backend"]).await; // shares 'backend'
 
-        assert_eq!(reconcile_networks(&store).await.unwrap(), 2, "two networks created");
+        assert_eq!(
+            reconcile_networks(&store).await.unwrap(),
+            2,
+            "two networks created"
+        );
         // idempotent: already allocated
         assert_eq!(reconcile_networks(&store).await.unwrap(), 0);
 
         let fe = store.get("Network", "default", "frontend").await.unwrap();
         let be = store.get("Network", "default", "backend").await.unwrap();
-        let (fc, bc) = (fe.status["cidr"].as_str().unwrap(), be.status["cidr"].as_str().unwrap());
+        let (fc, bc) = (
+            fe.status["cidr"].as_str().unwrap(),
+            be.status["cidr"].as_str().unwrap(),
+        );
         assert!(fc.starts_with("127.30.") && bc.starts_with("127.30."));
         assert_ne!(fc, bc, "distinct networks get distinct CIDRs");
     }
@@ -123,7 +138,14 @@ mod tests {
         reconcile_networks(&store).await.unwrap();
 
         // pinned keeps .5; new gets some other free octet
-        assert_eq!(store.get("Network", "default", "pinned").await.unwrap().status["cidr"], "127.30.5.0/24");
+        assert_eq!(
+            store
+                .get("Network", "default", "pinned")
+                .await
+                .unwrap()
+                .status["cidr"],
+            "127.30.5.0/24"
+        );
         let new = store.get("Network", "default", "new").await.unwrap();
         assert_ne!(new.status["cidr"], "127.30.5.0/24");
     }

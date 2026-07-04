@@ -8,7 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn spawn_server() -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let addr = format!("127.0.0.1:{port}");
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -32,11 +36,14 @@ fn client_full_lifecycle() {
     let c = Client::new(&base);
 
     // apply (create) an App
-    let app = parse_manifest("kind: App\nmetadata: {name: web}\nspec: {image: web:1, replicas: 2}").unwrap();
+    let app = parse_manifest("kind: App\nmetadata: {name: web}\nspec: {image: web:1, replicas: 2}")
+        .unwrap();
     c.apply(app).unwrap();
 
     // apply again (update path)
-    let app2 = parse_manifest("kind: App\nmetadata: {name: web}\nspec: {image: web:2, replicas: 3}").unwrap();
+    let app2 =
+        parse_manifest("kind: App\nmetadata: {name: web}\nspec: {image: web:2, replicas: 3}")
+            .unwrap();
     c.apply(app2).unwrap();
 
     // get list + one, describe (these print; assert they succeed)
@@ -48,7 +55,10 @@ fn client_full_lifecycle() {
     c.scale("web", 5, "default").unwrap();
 
     // node lifecycle: apply a Node, cordon/uncordon it
-    let node = parse_manifest("kind: Node\nmetadata: {name: node-a}\nspec: {}\nstatus: {ready: true, sandbox_count: 0}").unwrap();
+    let node = parse_manifest(
+        "kind: Node\nmetadata: {name: node-a}\nspec: {}\nstatus: {ready: true, sandbox_count: 0}",
+    )
+    .unwrap();
     c.apply(node).unwrap();
     c.get("nodes", None, "default").unwrap();
     c.cordon("node-a", true, false).unwrap();
@@ -56,7 +66,10 @@ fn client_full_lifecycle() {
 
     // delete the App, then describing it errors
     c.delete("App", "web", "default").unwrap();
-    assert!(c.describe("App", "web", "default").is_err(), "describe of a deleted App errors");
+    assert!(
+        c.describe("App", "web", "default").is_err(),
+        "describe of a deleted App errors"
+    );
 }
 
 #[test]
@@ -74,6 +87,7 @@ fn client_reports_friendly_errors() {
 #[test]
 fn parse_manifest_rejects_garbage() {
     assert!(parse_manifest(": : not valid : :").is_err());
-    let ok = parse_manifest(r#"{"kind":"App","metadata":{"name":"x"},"spec":{"image":"a:1"}}"#).unwrap();
+    let ok =
+        parse_manifest(r#"{"kind":"App","metadata":{"name":"x"},"spec":{"image":"a:1"}}"#).unwrap();
     assert_eq!(ok.metadata.name, "x");
 }

@@ -12,7 +12,12 @@ use fleet::client::{parse_manifests, Client};
 #[command(name = "fleet", about = "Orchestrator for darwin sandboxes")]
 struct Cli {
     /// Control-plane API address for client commands (or $FLEET_SERVER).
-    #[arg(long, global = true, env = "FLEET_SERVER", default_value = "http://127.0.0.1:7070")]
+    #[arg(
+        long,
+        global = true,
+        env = "FLEET_SERVER",
+        default_value = "http://127.0.0.1:7070"
+    )]
     server: String,
     /// Namespace for client commands.
     #[arg(short, long, global = true, default_value = "default")]
@@ -111,10 +116,7 @@ enum Cmd {
         mock_runtime: bool,
     },
     /// List resources of a kind (optionally one by name).
-    Get {
-        kind: String,
-        name: Option<String>,
-    },
+    Get { kind: String, name: Option<String> },
     /// Create or update resources from a YAML/JSON manifest.
     Apply {
         #[arg(short, long)]
@@ -225,7 +227,9 @@ async fn main() -> Result<()> {
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     let json = std::env::var("FLEET_LOG").is_ok_and(|v| v == "json");
-    let sub = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
+    let sub = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false);
     if json {
         sub.json().flatten_event(true).init();
     } else {
@@ -272,7 +276,8 @@ async fn main() -> Result<()> {
                         .filter(|s| !s.is_empty())
                 })
             });
-            let auth_cfg = if admin.is_some() || !viewer_tokens.is_empty() || !ns_tokens.is_empty() {
+            let auth_cfg = if admin.is_some() || !viewer_tokens.is_empty() || !ns_tokens.is_empty()
+            {
                 let mut cfg = fleet_server::AuthConfig::new(admin, viewer_tokens);
                 // --ns-token <namespace>:<token> -> a tenant token scoped to that namespace.
                 for spec in ns_tokens {
@@ -280,7 +285,9 @@ async fn main() -> Result<()> {
                         Some((ns, tok)) if !ns.is_empty() && !tok.is_empty() => {
                             cfg = cfg.with_ns_token(ns, tok);
                         }
-                        _ => tracing::warn!(%spec, "ignoring --ns-token (expected namespace:token)"),
+                        _ => {
+                            tracing::warn!(%spec, "ignoring --ns-token (expected namespace:token)")
+                        }
                     }
                 }
                 Some(cfg)
@@ -333,7 +340,8 @@ async fn main() -> Result<()> {
             // followers don't churn on writes they'd only forward/reject). Registering
             // custom kinds (crd) and serving DNS are local reads, so they run everywhere.
             {
-                let (store, liveness, is_leader) = (store.clone(), liveness.clone(), is_leader.clone());
+                let (store, liveness, is_leader) =
+                    (store.clone(), liveness.clone(), is_leader.clone());
                 let secs = std::time::Duration::from_secs;
                 // Cluster-wide placement policy (capacity-maximizing defaults; tune via
                 // FLEET_SCHED_PACK / _BALANCE / _SPREAD). Not a per-App setting.
@@ -343,12 +351,34 @@ async fn main() -> Result<()> {
                     loop {
                         match (is_leader(), running.is_empty()) {
                             (true, true) => {
-                                running.push(tokio::spawn(fleet_server::scheduler::run(store.clone(), liveness.clone(), secs(5), sched_cfg)));
-                                running.push(tokio::spawn(fleet_server::network::run(store.clone(), secs(5))));
-                                running.push(tokio::spawn(fleet_server::service::run(store.clone(), liveness.clone(), secs(5))));
-                                running.push(tokio::spawn(fleet_server::namespace::run(store.clone(), secs(10))));
-                                running.push(tokio::spawn(fleet_server::subnet::run(store.clone(), secs(10))));
-                                running.push(tokio::spawn(fleet_server::events::sweep(store.clone(), secs(3600), secs(300))));
+                                running.push(tokio::spawn(fleet_server::scheduler::run(
+                                    store.clone(),
+                                    liveness.clone(),
+                                    secs(5),
+                                    sched_cfg,
+                                )));
+                                running.push(tokio::spawn(fleet_server::network::run(
+                                    store.clone(),
+                                    secs(5),
+                                )));
+                                running.push(tokio::spawn(fleet_server::service::run(
+                                    store.clone(),
+                                    liveness.clone(),
+                                    secs(5),
+                                )));
+                                running.push(tokio::spawn(fleet_server::namespace::run(
+                                    store.clone(),
+                                    secs(10),
+                                )));
+                                running.push(tokio::spawn(fleet_server::subnet::run(
+                                    store.clone(),
+                                    secs(10),
+                                )));
+                                running.push(tokio::spawn(fleet_server::events::sweep(
+                                    store.clone(),
+                                    secs(3600),
+                                    secs(300),
+                                )));
                                 tracing::info!("leader: controllers started");
                             }
                             (false, false) => {
@@ -389,8 +419,7 @@ async fn main() -> Result<()> {
                         )
                         .join(".dsbx")
                     });
-                let sandbox_count =
-                    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let log_port =
                     fleet_agent::serve_logs(dsbx_root, "local".to_string(), sandbox_count).await?;
                 let address = format!("http://127.0.0.1:{log_port}");
@@ -456,11 +485,14 @@ async fn main() -> Result<()> {
             let dsbx_root = std::env::var("DSBX_ROOT")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| {
-                    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-                        .join(".dsbx")
+                    std::path::PathBuf::from(
+                        std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()),
+                    )
+                    .join(".dsbx")
                 });
             let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let port = fleet_agent::serve_logs(dsbx_root, name.clone(), sandbox_count.clone()).await?;
+            let port =
+                fleet_agent::serve_logs(dsbx_root, name.clone(), sandbox_count.clone()).await?;
             fleet_agent::register_node(&cli.server, &name, &format!("http://{advertise}:{port}"))?;
             let store: Arc<dyn fleet_api::Store> =
                 Arc::new(fleet_agent::RemoteStore::new(&cli.server));
@@ -515,11 +547,18 @@ async fn main() -> Result<()> {
             // ResourceDefinition earlier in the file registers a kind used later, so we
             // wait for the server to pick it up before continuing.
             for mut obj in parse_manifests(&text)? {
-                if obj.metadata.namespace == fleet_api::DEFAULT_NAMESPACE && cli.namespace != "default" {
+                if obj.metadata.namespace == fleet_api::DEFAULT_NAMESPACE
+                    && cli.namespace != "default"
+                {
                     obj.metadata.namespace = cli.namespace.clone();
                 }
                 let new_plural = (obj.kind == "ResourceDefinition")
-                    .then(|| obj.spec.get("plural").and_then(|v| v.as_str()).map(String::from))
+                    .then(|| {
+                        obj.spec
+                            .get("plural")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                    })
                     .flatten();
                 client.apply(obj)?;
                 if let Some(plural) = new_plural {
@@ -565,8 +604,14 @@ async fn main() -> Result<()> {
         Cmd::GenCerts { dir, sans } => {
             fleet_server::tls::gen_certs(&dir, &sans)?;
             println!("wrote CA + server + client certs to {}", dir.display());
-            println!("  server: fleet server --tls-cert {0}/server.pem --tls-key {0}/server-key.pem", dir.display());
-            println!("  mTLS:   add --tls-client-ca {}/ca.pem (clients present client.pem)", dir.display());
+            println!(
+                "  server: fleet server --tls-cert {0}/server.pem --tls-key {0}/server-key.pem",
+                dir.display()
+            );
+            println!(
+                "  mTLS:   add --tls-client-ca {}/ca.pem (clients present client.pem)",
+                dir.display()
+            );
         }
         Cmd::Raft { action } => {
             let c = Client::new(&cli.server);

@@ -108,10 +108,19 @@ async fn run(args: Args) -> Result<()> {
     hr("phase 2: ramp agents");
     let t = Instant::now();
     let mut fleet = sim::Fleet::new(&cp, cluster.read_urls(), args.resync);
-    fleet.ramp(args.nodes, args.ramp_batch, Duration::from_millis(args.ramp_delay_ms)).await;
+    fleet
+        .ramp(
+            args.nodes,
+            args.ramp_batch,
+            Duration::from_millis(args.ramp_delay_ms),
+        )
+        .await;
     let ready = client::wait_ready_nodes(&cp, args.nodes, Duration::from_secs(180)).await;
     println!("{ready}/{} nodes ready in {:?}", args.nodes, t.elapsed());
-    anyhow::ensure!(ready >= args.nodes * 99 / 100, "control plane did not register the fleet");
+    anyhow::ensure!(
+        ready >= args.nodes * 99 / 100,
+        "control plane did not register the fleet"
+    );
 
     // -- phase 3: deploy apps ------------------------------------------------------
     hr("phase 3: deploy apps");
@@ -119,7 +128,10 @@ async fn run(args: Args) -> Result<()> {
     let want = args.apps as u32 * args.replicas;
     client::deploy_apps(&cp, args.apps, args.replicas)?;
     let placed = client::wait_placed(&cp, want, Duration::from_secs(400)).await;
-    println!("{placed}/{want} replicas placed + running in {:?}", t.elapsed());
+    println!(
+        "{placed}/{want} replicas placed + running in {:?}",
+        t.elapsed()
+    );
     anyhow::ensure!(placed >= want, "not all replicas were scheduled");
     client::snapshot(&cp).await;
 
@@ -132,7 +144,10 @@ async fn run(args: Args) -> Result<()> {
     // -- report --------------------------------------------------------------------
     hr("summary");
     client::snapshot(&cp).await;
-    println!("\n\x1b[1;32mPASS\x1b[0m — control plane scaled to {} nodes and stayed consistent.", ready);
+    println!(
+        "\n\x1b[1;32mPASS\x1b[0m — control plane scaled to {} nodes and stayed consistent.",
+        ready
+    );
     drop(cluster); // stops the control-plane processes
     Ok(())
 }
@@ -148,8 +163,14 @@ async fn ops_drain(cp: &str, args: &Args) -> Result<()> {
     }
     // all replicas should still be placed (moved onto the remaining nodes)
     let placed = client::wait_placed(cp, want, Duration::from_secs(300)).await;
-    println!("  {placed}/{want} replicas rescheduled off drained nodes in {:?}", t.elapsed());
-    anyhow::ensure!(placed >= want, "replicas did not fully reschedule after drain");
+    println!(
+        "  {placed}/{want} replicas rescheduled off drained nodes in {:?}",
+        t.elapsed()
+    );
+    anyhow::ensure!(
+        placed >= want,
+        "replicas did not fully reschedule after drain"
+    );
     for i in 0..n {
         client::set_node_flags(cp, &sim::node_name(i), false, false)?; // uncordon
     }
@@ -160,7 +181,10 @@ async fn ops_drain(cp: &str, args: &Args) -> Result<()> {
 /// Scale apps up then down and verify the control plane converges.
 async fn ops_scale(cp: &str, args: &Args) -> Result<()> {
     let bumped = args.replicas + 10;
-    println!("scaling all apps {} -> {} replicas...", args.replicas, bumped);
+    println!(
+        "scaling all apps {} -> {} replicas...",
+        args.replicas, bumped
+    );
     let t = Instant::now();
     client::scale_all(cp, args.apps, bumped)?;
     let want = args.apps as u32 * bumped;
@@ -186,7 +210,10 @@ async fn ops_churn(cp: &str, fleet: &mut sim::Fleet, args: &Args) -> Result<()> 
     // the control plane should notice (lease timeout) + drop them from ready
     let target = args.nodes - n;
     let ready = client::wait_ready_at_most(cp, target, Duration::from_secs(60)).await;
-    println!("  control plane saw {ready} ready after failure (expected ~{target}) in {:?}", t.elapsed());
+    println!(
+        "  control plane saw {ready} ready after failure (expected ~{target}) in {:?}",
+        t.elapsed()
+    );
     // work reschedules onto survivors
     let want = args.apps as u32 * args.replicas;
     let placed = client::wait_placed(cp, want, Duration::from_secs(300)).await;
@@ -198,7 +225,15 @@ async fn ops_churn(cp: &str, fleet: &mut sim::Fleet, args: &Args) -> Result<()> 
     // Wait for the *entire* fleet to come back before ending — a recovered agent can take
     // up to a resync interval to send its first heartbeat, so give it real time.
     let ready = client::wait_ready_nodes(cp, args.nodes, Duration::from_secs(300)).await;
-    println!("  {ready}/{} nodes ready after recovery in {:?}", args.nodes, t.elapsed());
-    anyhow::ensure!(ready >= args.nodes, "fleet did not fully recover ({ready}/{})", args.nodes);
+    println!(
+        "  {ready}/{} nodes ready after recovery in {:?}",
+        args.nodes,
+        t.elapsed()
+    );
+    anyhow::ensure!(
+        ready >= args.nodes,
+        "fleet did not fully recover ({ready}/{})",
+        args.nodes
+    );
     Ok(())
 }

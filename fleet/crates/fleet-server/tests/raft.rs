@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn app(name: &str, replicas: u32) -> Object {
-    Object::new("App", name).with_spec(&AppSpec { image: "web:1".into(), replicas, ..Default::default() })
+    Object::new("App", name).with_spec(&AppSpec {
+        image: "web:1".into(),
+        replicas,
+        ..Default::default()
+    })
 }
 
 /// A single-node Raft store, bootstrapped and ready to accept writes.
@@ -41,13 +45,19 @@ async fn raft_crud_through_consensus_and_persistence() {
         let rs = bootstrap(&dir, 1).await;
         let store: Arc<dyn Store> = rs.clone();
         create_with_retry(&store, app("web", 3)).await;
-        assert_eq!(store.get("App", "default", "web").await.unwrap().spec["replicas"], 3);
+        assert_eq!(
+            store.get("App", "default", "web").await.unwrap().spec["replicas"],
+            3
+        );
         assert_eq!(store.list("App", None).await.unwrap().items.len(), 1);
         // update + delete through the log
         let mut u = store.get("App", "default", "web").await.unwrap();
         u.spec["replicas"] = serde_json::json!(7);
         store.update(u).await.unwrap();
-        assert_eq!(store.get("App", "default", "web").await.unwrap().spec["replicas"], 7);
+        assert_eq!(
+            store.get("App", "default", "web").await.unwrap().spec["replicas"],
+            7
+        );
         // shut down cleanly so the snapshot/log flush to disk
         rs.raft.shutdown().await.unwrap();
     }
@@ -78,10 +88,16 @@ async fn raft_status_endpoint_reports_the_node() {
     let rs = bootstrap(&dir, 7).await;
 
     // serve the raft api router on a free port and query /raft/status
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let router = api::router(rs.clone());
     tokio::spawn(async move {
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
         axum::serve(l, router).await.unwrap();
     });
     let base = format!("http://127.0.0.1:{port}");
@@ -89,7 +105,10 @@ async fn raft_status_endpoint_reports_the_node() {
     for _ in 0..100 {
         let b = base.clone();
         if let Some(v) = tokio::task::spawn_blocking(move || {
-            ureq::get(&format!("{b}/raft/status")).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok())
+            ureq::get(&format!("{b}/raft/status"))
+                .call()
+                .ok()
+                .and_then(|r| r.into_json::<serde_json::Value>().ok())
         })
         .await
         .unwrap()
@@ -99,17 +118,26 @@ async fn raft_status_endpoint_reports_the_node() {
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    assert!(!status.is_null(), "GET /raft/status returned JSON: {status}");
+    assert!(
+        !status.is_null(),
+        "GET /raft/status returned JSON: {status}"
+    );
     rs.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn serve_raft(rs: Arc<RaftStore>, port: u16) {
-    let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(l, api::router(rs)).await;
     });
@@ -118,7 +146,10 @@ async fn serve_raft(rs: Arc<RaftStore>, port: u16) {
 async fn wait_http(url: &str) {
     for _ in 0..100 {
         let u = url.to_string();
-        if tokio::task::spawn_blocking(move || ureq::get(&u).call().is_ok()).await.unwrap() {
+        if tokio::task::spawn_blocking(move || ureq::get(&u).call().is_ok())
+            .await
+            .unwrap()
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -188,7 +219,10 @@ async fn raft_missing_object_is_not_found() {
     let _ = std::fs::remove_dir_all(&dir);
     let rs = bootstrap(&dir, 1).await;
     let store: Arc<dyn Store> = rs.clone();
-    assert!(matches!(store.get("App", "default", "nope").await, Err(StoreError::NotFound { .. })));
+    assert!(matches!(
+        store.get("App", "default", "nope").await,
+        Err(StoreError::NotFound { .. })
+    ));
     rs.raft.shutdown().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

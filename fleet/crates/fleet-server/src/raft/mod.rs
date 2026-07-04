@@ -35,8 +35,16 @@ pub enum Command {
 /// error — and maps straight back to `StoreError` (preserving 404/409 semantics).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CmdError {
-    AlreadyExists { kind: String, namespace: String, name: String },
-    NotFound { kind: String, namespace: String, name: String },
+    AlreadyExists {
+        kind: String,
+        namespace: String,
+        name: String,
+    },
+    NotFound {
+        kind: String,
+        namespace: String,
+        name: String,
+    },
     Conflict(String),
     Invalid(String),
 }

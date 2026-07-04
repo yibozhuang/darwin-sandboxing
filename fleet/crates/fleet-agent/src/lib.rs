@@ -17,13 +17,13 @@ mod keg_runtime;
 mod logserver;
 mod net;
 mod netpolicy;
+pub mod overlay;
 mod remote;
 mod sandbox_ip;
-pub mod overlay;
 pub mod utun;
-pub use netpolicy::NetPolicy;
 pub use keg_runtime::KegRuntime;
 pub use logserver::serve_logs;
+pub use netpolicy::NetPolicy;
 // net still provides the *.fleet scoped-resolver install; its pf-isolation code
 // (NetManager) is retained (re-exported) for the future NetworkPolicy layer.
 pub use net::{install_resolver, remove_resolver, Assignment, NetManager, NetRef};
@@ -83,7 +83,9 @@ fn volume_dir(app: &str, replica: &str, name: &str) -> std::path::PathBuf {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         format!("{home}/.fleet/volumes")
     });
-    std::path::PathBuf::from(root).join(format!("{app}-{replica}")).join(name)
+    std::path::PathBuf::from(root)
+        .join(format!("{app}-{replica}"))
+        .join(name)
 }
 
 /// Read an App's `status.placement` ({replica-name → node-name}) written by the
@@ -189,11 +191,12 @@ pub async fn reconcile(
 
     // Give each sandbox its own IP from the node's subnet + tell dsbx to bind it
     // (via the interposer), so co-located replicas don't collide on standard ports.
-    let subnet = store
-        .get("Node", "default", node)
-        .await
-        .ok()
-        .and_then(|n| n.status.get("subnet").and_then(|v| v.as_str()).map(String::from));
+    let subnet = store.get("Node", "default", node).await.ok().and_then(|n| {
+        n.status
+            .get("subnet")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    });
     if let Some(cidr) = &subnet {
         ip.set_subnet(cidr);
     }
@@ -221,7 +224,8 @@ pub async fn reconcile(
         .items
         .iter()
         .filter_map(|p| {
-            let s: fleet_api::kinds::NetworkPolicySpec = serde_json::from_value(p.spec.clone()).ok()?;
+            let s: fleet_api::kinds::NetworkPolicySpec =
+                serde_json::from_value(p.spec.clone()).ok()?;
             Some((s.target, s.allow_from))
         })
         .collect();
@@ -267,7 +271,10 @@ pub async fn reconcile(
     // GC: remove anything managed here that isn't assigned here anymore (moved / removed
     // App) plus stale dead records — see Runtime::prune.
     let keep: BTreeSet<String> = desired.keys().cloned().collect();
-    let removed = running.iter().filter(|r| !desired.contains_key(&r.name)).count();
+    let removed = running
+        .iter()
+        .filter(|r| !desired.contains_key(&r.name))
+        .count();
     let _ = rt.prune(&keep).await;
     actions += removed;
 
@@ -325,7 +332,10 @@ pub async fn reconcile(
                 if let Some(addr) = addr {
                     let (n, pr) = (name.clone(), p.clone());
                     probes.push(async move {
-                        (n, health::probe(&addr, &pr, std::time::Duration::from_millis(800)).await)
+                        (
+                            n,
+                            health::probe(&addr, &pr, std::time::Duration::from_millis(800)).await,
+                        )
                     });
                 }
             }
@@ -388,14 +398,22 @@ pub async fn run(
     // starve it — a stalled reconcile that stops heartbeating makes the scheduler evict
     // this node's work, cascading a transient hiccup into an outage. The reconcile
     // publishes its latest sandbox→IP + ready snapshot; the heartbeat task reports it.
-    let snapshot = Arc::new(std::sync::Mutex::new((BTreeMap::<String, String>::new(), Vec::<String>::new())));
+    let snapshot = Arc::new(std::sync::Mutex::new((
+        BTreeMap::<String, String>::new(),
+        Vec::<String>::new(),
+    )));
     // Bind the heartbeat task to this run: `_hb` aborts it when `run` returns OR is
     // aborted (its future drops, dropping this guard). Without this, an aborted agent —
     // e.g. a "killed" node in the scale test, which are in-process tasks — would leave a
     // detached heartbeat task reporting the node alive forever, so death detection breaks.
     // (A real node is a separate process; killing it stops everything regardless.)
     let _hb = {
-        let (rt, hb, node, snap) = (rt.clone(), heartbeat.clone(), node.clone(), snapshot.clone());
+        let (rt, hb, node, snap) = (
+            rt.clone(),
+            heartbeat.clone(),
+            node.clone(),
+            snapshot.clone(),
+        );
         let hb_period = resync.min(std::time::Duration::from_secs(5));
         AbortOnDrop(tokio::spawn(async move {
             let mut tick = tokio::time::interval(hb_period);
@@ -415,7 +433,8 @@ pub async fn run(
     let mut pol = NetPolicy::new();
     let mut hp = health::Health::default();
     // Shutdown signals: restore networking (pf/accounts/aliases) on a clean exit.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     tracing::info!(node = %node, "agent reconcile loop started");
     loop {
         let term = async {
@@ -507,16 +526,36 @@ mod tests {
         store.create(obj).await.unwrap();
 
         let rt = MockRuntime::default();
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
 
         // a stable host dir was created + shared + exposed via env
         let dir = tmp.join("db-db-0").join("data");
         assert!(dir.exists(), "volume dir provisioned: {dir:?}");
         let started = rt.started.lock().unwrap();
         let spec = started.iter().find(|s| s.name == "db-0").unwrap();
-        assert!(spec.mounts.iter().any(|m| m.ends_with("db-db-0/data")), "mount: {:?}", spec.mounts);
-        assert!(spec.env.iter().any(|e| e.starts_with("PGDATA=")), "PGDATA set: {:?}", spec.env);
-        assert!(spec.env.iter().any(|e| e.starts_with("FLEET_VOLUME_DATA=")), "FLEET_VOLUME_DATA set");
+        assert!(
+            spec.mounts.iter().any(|m| m.ends_with("db-db-0/data")),
+            "mount: {:?}",
+            spec.mounts
+        );
+        assert!(
+            spec.env.iter().any(|e| e.starts_with("PGDATA=")),
+            "PGDATA set: {:?}",
+            spec.env
+        );
+        assert!(
+            spec.env.iter().any(|e| e.starts_with("FLEET_VOLUME_DATA=")),
+            "FLEET_VOLUME_DATA set"
+        );
 
         std::fs::remove_dir_all(&tmp).ok();
         std::env::remove_var("FLEET_VOLUME_ROOT");
@@ -550,24 +589,66 @@ mod tests {
         ensure_node(&store, "node-a").await;
 
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(rt.list().await.len(), 2);
 
         place_app(&store, "web", 3, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(rt.list().await.len(), 3);
 
         place_app(&store, "web", 1, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(rt.list().await.len(), 1);
 
         store.delete("App", "default", "web").await.unwrap();
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(rt.list().await.len(), 0);
     }
 
     /// Place an App on `node` with an explicit image (for update tests).
-    async fn place_app_img(store: &Arc<dyn Store>, name: &str, replicas: u32, node: &str, image: &str) {
+    async fn place_app_img(
+        store: &Arc<dyn Store>,
+        name: &str,
+        replicas: u32,
+        node: &str,
+        image: &str,
+    ) {
         place_app_img_mu(store, name, replicas, node, image, None).await
     }
 
@@ -607,13 +688,35 @@ mod tests {
 
         let mut ip = SandboxIp::new();
         let mut hp = health::Health::default();
-        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+        )
+        .await
+        .unwrap();
         assert_eq!(rt.list().await.len(), 4);
 
         // update image with max_unavailable=2 -> two replicas roll down together
         place_app_img_mu(&store, "web", 4, "node-a", "web:2", Some(2)).await;
-        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
-        assert_eq!(rt.list().await.len(), 2, "2 of 4 down at once (max_unavailable=2)");
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.list().await.len(),
+            2,
+            "2 of 4 down at once (max_unavailable=2)"
+        );
     }
 
     #[tokio::test]
@@ -627,18 +730,49 @@ mod tests {
         // one persistent Health tracker (readiness must survive across passes so the
         // health-gated roll can advance) — as run() keeps it across reconciles.
         let mut hp = health::Health::default();
-        reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
-        assert_eq!(rt.list().await.iter().filter(|r| r.image == "web:1").count(), 3);
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.list()
+                .await
+                .iter()
+                .filter(|r| r.image == "web:1")
+                .count(),
+            3
+        );
 
         // update the image -> replicas roll one per reconcile (health-gated), never all-down
         place_app_img(&store, "web", 3, "node-a", "web:2").await;
         for _ in 0..8 {
-            reconcile(&store, &rt, "node-a", &mut ip, &mut NetPolicy::new(), &mut hp).await.unwrap();
-            assert!(rt.list().await.len() >= 2, "at least 2 replicas stay up during the roll");
+            reconcile(
+                &store,
+                &rt,
+                "node-a",
+                &mut ip,
+                &mut NetPolicy::new(),
+                &mut hp,
+            )
+            .await
+            .unwrap();
+            assert!(
+                rt.list().await.len() >= 2,
+                "at least 2 replicas stay up during the roll"
+            );
         }
         let imgs: Vec<String> = rt.list().await.into_iter().map(|r| r.image).collect();
         assert_eq!(imgs.len(), 3);
-        assert!(imgs.iter().all(|i| i == "web:2"), "all replicas updated to web:2");
+        assert!(
+            imgs.iter().all(|i| i == "web:2"),
+            "all replicas updated to web:2"
+        );
     }
 
     #[tokio::test]
@@ -658,10 +792,22 @@ mod tests {
         obj.status = serde_json::json!({ "replicas": 2, "placement": placement });
         store.create(obj).await.unwrap();
 
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
         let running = rt.list().await;
         assert_eq!(running.len(), 1);
-        assert_eq!(running[0].name, "web-0", "node-a runs only its placed replica");
+        assert_eq!(
+            running[0].name, "web-0",
+            "node-a runs only its placed replica"
+        );
     }
 
     #[tokio::test]
@@ -672,11 +818,30 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
-        let before = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
+        let before = store
+            .get("Node", "default", "node-a")
+            .await
+            .unwrap()
+            .metadata
+            .resource_version;
         place_app(&store, "web", 2, "node-a").await;
-        reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(rt.list().await.len(), 2, "placed replicas ran");
-        let after = store.get("Node", "default", "node-a").await.unwrap().metadata.resource_version;
+        let after = store
+            .get("Node", "default", "node-a")
+            .await
+            .unwrap()
+            .metadata
+            .resource_version;
         assert_eq!(before, after, "reconcile left the Node object untouched");
     }
 
@@ -686,7 +851,31 @@ mod tests {
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
         place_app(&store, "api", 2, "node-a").await;
-        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap(), 2);
-        assert_eq!(reconcile(&store, &rt, "node-a", &mut SandboxIp::new(), &mut NetPolicy::new(), &mut health::Health::default()).await.unwrap(), 0);
+        assert_eq!(
+            reconcile(
+                &store,
+                &rt,
+                "node-a",
+                &mut SandboxIp::new(),
+                &mut NetPolicy::new(),
+                &mut health::Health::default()
+            )
+            .await
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            reconcile(
+                &store,
+                &rt,
+                "node-a",
+                &mut SandboxIp::new(),
+                &mut NetPolicy::new(),
+                &mut health::Health::default()
+            )
+            .await
+            .unwrap(),
+            0
+        );
     }
 }

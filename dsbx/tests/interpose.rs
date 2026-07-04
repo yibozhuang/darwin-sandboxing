@@ -28,7 +28,9 @@ fn interposer_rebinds_wildcard_to_assigned_ip() {
     }
     let ip = "100.64.200.2";
     let port = "18080";
-    let _ = Command::new("ifconfig").args(["lo0", "alias", ip, "up"]).status();
+    let _ = Command::new("ifconfig")
+        .args(["lo0", "alias", ip, "up"])
+        .status();
 
     // A dsbx policy that runs the hidden `__bindprobe` (binds 0.0.0.0:<port>) with the
     // per-sandbox bind IP set — dsbx injects the interposer because DSBX_BIND_IP is set.
@@ -53,7 +55,9 @@ fn interposer_rebinds_wildcard_to_assigned_ip() {
         .output()
         .expect("run dsbx");
 
-    let _ = Command::new("ifconfig").args(["lo0", "-alias", ip]).status();
+    let _ = Command::new("ifconfig")
+        .args(["lo0", "-alias", ip])
+        .status();
     let _ = std::fs::remove_dir_all(&dir);
 
     let stdout = String::from_utf8_lossy(&out.stdout);

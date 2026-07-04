@@ -40,7 +40,11 @@ impl Inner {
     /// Persist the small metadata (O(1)).
     fn save_meta(&self) {
         let Some(path) = &self.path else { return };
-        let meta = Meta { last_purged: self.last_purged, committed: self.committed, vote: self.vote };
+        let meta = Meta {
+            last_purged: self.last_purged,
+            committed: self.committed,
+            vote: self.vote,
+        };
         if let Ok(bytes) = serde_json::to_vec(&meta) {
             let tmp = path.with_extension("mtmp");
             if std::fs::write(&tmp, &bytes).is_ok() {
@@ -52,8 +56,14 @@ impl Inner {
     /// Append new entries to the log file (O(new)) — the hot path. Each entry is one
     /// JSON line; the file grows until a purge/truncate rewrites it.
     fn append_entries(&self, new: &[Entry<TypeConfig>]) {
-        let Some(ep) = self.entries_path() else { return };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&ep) {
+        let Some(ep) = self.entries_path() else {
+            return;
+        };
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ep)
+        {
             for e in new {
                 if let Ok(mut line) = serde_json::to_vec(e) {
                     line.push(b'\n');
@@ -67,7 +77,9 @@ impl Inner {
     /// Rewrite the whole entries file from the in-memory log (O(n)) — only on the rare
     /// truncate (log conflict) / purge (post-snapshot compaction) paths.
     fn rewrite_entries(&self) {
-        let Some(ep) = self.entries_path() else { return };
+        let Some(ep) = self.entries_path() else {
+            return;
+        };
         let tmp = ep.with_extension("etmp");
         if let Ok(mut f) = std::fs::File::create(&tmp) {
             for e in self.log.values() {
@@ -115,7 +127,9 @@ impl LogStore {
             log,
             path: Some(path),
         };
-        LogStore { inner: Arc::new(Mutex::new(inner)) }
+        LogStore {
+            inner: Arc::new(Mutex::new(inner)),
+        }
     }
 }
 

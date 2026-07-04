@@ -35,7 +35,11 @@ pub async fn serve_logs(
         .route("/metrics", get(metrics))
         .route("/logs/:name", get(read_log))
         .route("/exec/:name", post(exec))
-        .with_state(LogState { dsbx_root, node, sandbox_count });
+        .with_state(LogState {
+            dsbx_root,
+            node,
+            sandbox_count,
+        });
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
     let port = listener.local_addr()?.port();
     tokio::spawn(async move {

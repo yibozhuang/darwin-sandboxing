@@ -21,9 +21,15 @@ mod tests {
     #[test]
     fn raft_id_is_stable_unique_and_nonzero() {
         // stable for the same address (survives restart)
-        assert_eq!(derive_raft_id("10.0.0.1:7070"), derive_raft_id("10.0.0.1:7070"));
+        assert_eq!(
+            derive_raft_id("10.0.0.1:7070"),
+            derive_raft_id("10.0.0.1:7070")
+        );
         // distinct addresses -> distinct ids
-        assert_ne!(derive_raft_id("10.0.0.1:7070"), derive_raft_id("10.0.0.2:7070"));
+        assert_ne!(
+            derive_raft_id("10.0.0.1:7070"),
+            derive_raft_id("10.0.0.2:7070")
+        );
         // never zero
         assert_ne!(derive_raft_id("10.0.0.1:7070"), 0);
     }

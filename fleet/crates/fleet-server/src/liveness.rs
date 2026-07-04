@@ -48,7 +48,12 @@ impl Liveness {
     ) {
         self.inner.lock().unwrap().insert(
             node.to_string(),
-            NodeLive { last_seen: now(), sandbox_count, sandbox_ips, ready },
+            NodeLive {
+                last_seen: now(),
+                sandbox_count,
+                sandbox_ips,
+                ready,
+            },
         );
     }
 
@@ -88,6 +93,11 @@ impl Liveness {
     /// sandbox_count to the store on every change (that would be a write per sandbox
     /// churn across every node — see scheduler).
     pub fn total_sandboxes(&self) -> u64 {
-        self.inner.lock().unwrap().values().map(|n| n.sandbox_count).sum()
+        self.inner
+            .lock()
+            .unwrap()
+            .values()
+            .map(|n| n.sandbox_count)
+            .sum()
     }
 }

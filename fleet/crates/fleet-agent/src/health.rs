@@ -107,11 +107,25 @@ mod tests {
     async fn tcp_probe_up_and_down() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let p = Probe { port, path: None, failure_threshold: None };
-        assert!(probe("127.0.0.1", &p, Duration::from_millis(500)).await, "listener up");
+        let p = Probe {
+            port,
+            path: None,
+            failure_threshold: None,
+        };
+        assert!(
+            probe("127.0.0.1", &p, Duration::from_millis(500)).await,
+            "listener up"
+        );
 
         drop(listener);
-        let dead = Probe { port, path: None, failure_threshold: None };
-        assert!(!probe("127.0.0.1", &dead, Duration::from_millis(500)).await, "nothing listening");
+        let dead = Probe {
+            port,
+            path: None,
+            failure_threshold: None,
+        };
+        assert!(
+            !probe("127.0.0.1", &dead, Duration::from_millis(500)).await,
+            "nothing listening"
+        );
     }
 }

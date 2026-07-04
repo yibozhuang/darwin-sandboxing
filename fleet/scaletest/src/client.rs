@@ -30,7 +30,11 @@ fn agent() -> ureq::Agent {
 fn get_edit_put(a: &ureq::Agent, url: &str, edit: impl Fn(&mut serde_json::Value)) -> Result<()> {
     let mut last = String::new();
     for attempt in 0..40u64 {
-        match a.get(url).call().and_then(|r| Ok(r.into_json::<serde_json::Value>()?)) {
+        match a
+            .get(url)
+            .call()
+            .and_then(|r| Ok(r.into_json::<serde_json::Value>()?))
+        {
             Ok(mut obj) => {
                 edit(&mut obj);
                 match a.put(url).send_json(obj) {
@@ -81,20 +85,32 @@ pub async fn wait_metric(cp: &str, name: &str, at_least: f64, timeout: Duration)
 
 /// Wait until at least `want` nodes are ready. Returns the count reached.
 pub async fn wait_ready_nodes(cp: &str, want: usize, timeout: Duration) -> usize {
-    poll(|| read_metric(cp, "fleet_nodes", Some("state=\"ready\"")) as usize >= want, timeout).await;
+    poll(
+        || read_metric(cp, "fleet_nodes", Some("state=\"ready\"")) as usize >= want,
+        timeout,
+    )
+    .await;
     read_metric(cp, "fleet_nodes", Some("state=\"ready\"")) as usize
 }
 
 /// Wait until ready nodes drop to at most `target` (used after killing agents).
 pub async fn wait_ready_at_most(cp: &str, target: usize, timeout: Duration) -> usize {
-    poll(|| (read_metric(cp, "fleet_nodes", Some("state=\"ready\"")) as usize) <= target, timeout).await;
+    poll(
+        || (read_metric(cp, "fleet_nodes", Some("state=\"ready\"")) as usize) <= target,
+        timeout,
+    )
+    .await;
     read_metric(cp, "fleet_nodes", Some("state=\"ready\"")) as usize
 }
 
 /// Wait until placed/ready replicas converge to exactly `want` (works for scale up,
 /// scale down, and reschedule — all settle at the desired total).
 pub async fn wait_placed(cp: &str, want: u32, timeout: Duration) -> u32 {
-    poll(|| read_metric(cp, "fleet_replicas_ready", None) as u32 == want, timeout).await;
+    poll(
+        || read_metric(cp, "fleet_replicas_ready", None) as u32 == want,
+        timeout,
+    )
+    .await;
     read_metric(cp, "fleet_replicas_ready", None) as u32
 }
 
@@ -107,7 +123,9 @@ pub fn deploy_apps(cp: &str, n: usize, replicas: u32) -> Result<()> {
             "metadata": { "name": format!("app-{i:03}") },
             "spec": { "image": "mock:1", "replicas": replicas, "ports": [8080] }
         });
-        a.post(&format!("{cp}/api/v1/apps")).send_json(body).with_context(|| format!("create app-{i:03}"))?;
+        a.post(&format!("{cp}/api/v1/apps"))
+            .send_json(body)
+            .with_context(|| format!("create app-{i:03}"))?;
     }
     Ok(())
 }
@@ -118,7 +136,9 @@ pub fn scale_all(cp: &str, n: usize, replicas: u32) -> Result<()> {
     let a = agent();
     for i in 0..n {
         let url = format!("{cp}/api/v1/apps/default/app-{i:03}");
-        get_edit_put(&a, &url, |obj| obj["spec"]["replicas"] = serde_json::json!(replicas))?;
+        get_edit_put(&a, &url, |obj| {
+            obj["spec"]["replicas"] = serde_json::json!(replicas)
+        })?;
     }
     Ok(())
 }

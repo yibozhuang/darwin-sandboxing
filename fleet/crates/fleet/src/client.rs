@@ -29,7 +29,11 @@ impl Client {
     /// Refresh the local kind registry from the server (picks up kinds registered via
     /// ResourceDefinitions). Best-effort.
     pub fn sync_kinds(&self) {
-        if let Ok(r) = self.agent.get(&format!("{}/api/v1/kinds", self.base)).call() {
+        if let Ok(r) = self
+            .agent
+            .get(&format!("{}/api/v1/kinds", self.base))
+            .call()
+        {
             if let Ok(kinds) = r.into_json::<Vec<fleet_api::kinds::KindInfo>>() {
                 for k in kinds {
                     fleet_api::register(k);
@@ -67,7 +71,9 @@ impl Client {
         let plural = Self::plural(kind)?;
         let canon = resolve(kind).unwrap().kind;
         let items = match name {
-            Some(n) => vec![self.agent.get(&self.item_url(&plural, ns, n))
+            Some(n) => vec![self
+                .agent
+                .get(&self.item_url(&plural, ns, n))
                 .call()
                 .map_err(nice)?
                 .into_json::<Object>()?],
@@ -92,7 +98,9 @@ impl Client {
 
     /// `exec <app> -- <cmd>` — run a command in one of the App's replicas.
     pub fn exec(&self, app: &str, cmd: &[String], ns: &str) -> Result<()> {
-        let obj: Object = self.agent.get(&self.item_url(&Self::plural("App")?, ns, app))
+        let obj: Object = self
+            .agent
+            .get(&self.item_url(&Self::plural("App")?, ns, app))
             .call()
             .map_err(nice)?
             .into_json()?;
@@ -108,7 +116,9 @@ impl Client {
         let addr = self
             .node_address(node)?
             .ok_or_else(|| anyhow::anyhow!("node {node} has no address"))?;
-        let out = self.agent.post(&format!("{addr}/exec/{replica}"))
+        let out = self
+            .agent
+            .post(&format!("{addr}/exec/{replica}"))
             .send_json(cmd)
             .map_err(nice)?
             .into_string()
@@ -119,11 +129,16 @@ impl Client {
 
     /// The advertised address of a node, if any.
     fn node_address(&self, node: &str) -> Result<Option<String>> {
-        let n: Object = self.agent.get(&self.item_url(&Self::plural("Node")?, "default", node))
+        let n: Object = self
+            .agent
+            .get(&self.item_url(&Self::plural("Node")?, "default", node))
             .call()
             .map_err(nice)?
             .into_json()?;
-        Ok(n.status.get("address").and_then(|v| v.as_str()).map(String::from))
+        Ok(n.status
+            .get("address")
+            .and_then(|v| v.as_str())
+            .map(String::from))
     }
 
     /// `raft` — show the control plane's Raft cluster status.
@@ -138,7 +153,15 @@ impl Client {
                 println!("Leader:  {}", g("leader"));
                 println!("LastLog: {}", g("lastLog"));
                 let members = g("members");
-                let m = members.as_array().map(|a| a.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+                let m = members
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
                 println!("Members: [{m}]");
             }
             Err(_) => println!("control plane is not running in --raft mode"),
@@ -164,7 +187,9 @@ impl Client {
 
     /// `logs <app>` — fetch each replica's output from the node that runs it.
     pub fn logs(&self, app: &str, ns: &str) -> Result<()> {
-        let obj: Object = self.agent.get(&self.item_url(&Self::plural("App")?, ns, app))
+        let obj: Object = self
+            .agent
+            .get(&self.item_url(&Self::plural("App")?, ns, app))
             .call()
             .map_err(nice)?
             .into_json()?;
@@ -178,7 +203,9 @@ impl Client {
             return Ok(());
         }
         // node name -> advertised agent address
-        let nodes: List = self.agent.get(&format!("{}/api/v1/nodes", self.base))
+        let nodes: List = self
+            .agent
+            .get(&format!("{}/api/v1/nodes", self.base))
             .call()
             .map_err(nice)?
             .into_json()?;
@@ -214,7 +241,9 @@ impl Client {
     pub fn describe(&self, kind: &str, name: &str, ns: &str) -> Result<()> {
         let plural = Self::plural(kind)?;
         let canon = resolve(kind).unwrap().kind;
-        let obj: Object = self.agent.get(&self.item_url(&plural, ns, name))
+        let obj: Object = self
+            .agent
+            .get(&self.item_url(&plural, ns, name))
             .call()
             .map_err(nice)?
             .into_json()?;
@@ -232,7 +261,9 @@ impl Client {
             println!("Status:\n{}", indent(&obj.status));
         }
         // Related events (best-effort; empty if the events endpoint is unavailable).
-        if let Ok(list) = self.agent.get(&format!("{}/api/v1/events", self.base))
+        if let Ok(list) = self
+            .agent
+            .get(&format!("{}/api/v1/events", self.base))
             .call()
             .and_then(|r| r.into_json::<List>().map_err(Into::into))
         {
@@ -274,10 +305,15 @@ impl Client {
         // Create via the namespaced route so the namespace is authoritative from the URL
         // (works for cluster admins AND namespace-scoped tenant tokens).
         let ns = &obj.metadata.namespace;
-        match self.agent.post(&format!("{}/api/v1/{plural}/{ns}", self.base)).send_json(&obj) {
+        match self
+            .agent
+            .post(&format!("{}/api/v1/{plural}/{ns}", self.base))
+            .send_json(&obj)
+        {
             Ok(_) => println!("{}/{} created", obj.kind, obj.metadata.name),
             Err(ureq::Error::Status(409, _)) => {
-                self.agent.put(&self.item_url(&plural, &obj.metadata.namespace, &obj.metadata.name))
+                self.agent
+                    .put(&self.item_url(&plural, &obj.metadata.namespace, &obj.metadata.name))
                     .send_json(&obj)
                     .map_err(nice)?;
                 println!("{}/{} configured", obj.kind, obj.metadata.name);
@@ -289,7 +325,8 @@ impl Client {
 
     pub fn delete(&self, kind: &str, name: &str, ns: &str) -> Result<()> {
         let plural = Self::plural(kind)?;
-        self.agent.delete(&self.item_url(&plural, ns, name))
+        self.agent
+            .delete(&self.item_url(&plural, ns, name))
             .call()
             .map_err(nice)?;
         println!("{kind}/{name} deleted");
@@ -318,7 +355,9 @@ impl Client {
     /// `scale <app> <replicas>` — patch an App's replica count.
     pub fn scale(&self, name: &str, replicas: u32, ns: &str) -> Result<()> {
         let url = self.item_url(&Self::plural("App")?, ns, name);
-        self.update_retry(&url, |obj| obj.spec["replicas"] = serde_json::json!(replicas))?;
+        self.update_retry(&url, |obj| {
+            obj.spec["replicas"] = serde_json::json!(replicas)
+        })?;
         println!("App/{name} scaled to {replicas}");
         Ok(())
     }
@@ -400,7 +439,8 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let image = o.spec.get("image").and_then(|v| v.as_str()).unwrap_or("-");
-                let _ = writeln!(out, 
+                let _ = writeln!(
+                    out,
                     "{:<20} {:<8} {:<28} {}",
                     o.metadata.name,
                     format!("{ready}/{want}"),
@@ -413,7 +453,14 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
             let _ = writeln!(out, "{:<20} {:<16} {:<18} AGE", "NAME", "KIND", "PLURAL");
             for o in items {
                 let g = |k: &str| o.spec.get(k).and_then(|v| v.as_str()).unwrap_or("-");
-                let _ = writeln!(out, "{:<20} {:<16} {:<18} {}", o.metadata.name, g("kind"), g("plural"), age(o));
+                let _ = writeln!(
+                    out,
+                    "{:<20} {:<16} {:<18} {}",
+                    o.metadata.name,
+                    g("kind"),
+                    g("plural"),
+                    age(o)
+                );
             }
         }
         "Namespace" => {
@@ -426,22 +473,49 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
             let _ = writeln!(out, "{:<18} {:<8} {:<14} AGE", "NAME", "PORT", "SERVICE");
             for o in items {
                 let port = o.spec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
-                let svc = o.spec.get("service").and_then(|v| v.as_str()).unwrap_or("-");
-                let _ = writeln!(out, "{:<18} {:<8} {:<14} {}", o.metadata.name, port, svc, age(o));
+                let svc = o
+                    .spec
+                    .get("service")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "{:<18} {:<8} {:<14} {}",
+                    o.metadata.name,
+                    port,
+                    svc,
+                    age(o)
+                );
             }
         }
         "NetworkPolicy" => {
-            let _ = writeln!(out, "{:<18} {:<12} {:<24} AGE", "NAME", "TARGET", "ALLOW-FROM");
+            let _ = writeln!(
+                out,
+                "{:<18} {:<12} {:<24} AGE",
+                "NAME", "TARGET", "ALLOW-FROM"
+            );
             for o in items {
                 let target = o.spec.get("target").and_then(|v| v.as_str()).unwrap_or("-");
                 let allow = o
                     .spec
                     .get("allow_from")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "(deny all)".into());
-                let _ = writeln!(out, "{:<18} {:<12} {:<24} {}", o.metadata.name, target, allow, age(o));
+                let _ = writeln!(
+                    out,
+                    "{:<18} {:<12} {:<24} {}",
+                    o.metadata.name,
+                    target,
+                    allow,
+                    age(o)
+                );
             }
         }
         "Service" => {
@@ -452,10 +526,25 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
                     .spec
                     .get("ports")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|p| p.as_u64()).map(|p| p.to_string()).collect::<Vec<_>>().join(","))
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| p.as_u64())
+                            .map(|p| p.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
                     .unwrap_or_default();
-                let n = o.status.get("endpoints").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                let _ = writeln!(out, "{:<18} {:<10} {:<6} {}", o.metadata.name, app, ports, n);
+                let n = o
+                    .status
+                    .get("endpoints")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let _ = writeln!(
+                    out,
+                    "{:<18} {:<10} {:<6} {}",
+                    o.metadata.name, app, ports, n
+                );
             }
         }
         "Network" => {
@@ -466,7 +555,11 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
             }
         }
         "Event" => {
-            let _ = writeln!(out, "{:<6} {:<16} {:<18} MESSAGE", "AGE", "REASON", "OBJECT");
+            let _ = writeln!(
+                out,
+                "{:<6} {:<16} {:<18} MESSAGE",
+                "AGE", "REASON", "OBJECT"
+            );
             // oldest first so the newest is at the bottom (like a log)
             let mut evs: Vec<&Object> = items.iter().collect();
             evs.sort_by_key(|o| o.metadata.creation_timestamp.clone());
@@ -482,7 +575,8 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
                         )
                     })
                     .unwrap_or_default();
-                let _ = writeln!(out, 
+                let _ = writeln!(
+                    out,
                     "{:<6} {:<16} {:<18} {}",
                     age(o),
                     o.spec.get("reason").and_then(|v| v.as_str()).unwrap_or("-"),
@@ -492,18 +586,41 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
             }
         }
         "Node" => {
-            let _ = writeln!(out, "{:<20} {:<10} {:<14} {:<10} AGE", "NAME", "READY", "SCHEDULABLE", "SANDBOXES");
+            let _ = writeln!(
+                out,
+                "{:<20} {:<10} {:<14} {:<10} AGE",
+                "NAME", "READY", "SCHEDULABLE", "SANDBOXES"
+            );
             for o in items {
-                let ready = o.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
-                let n = o.status.get("sandbox_count").and_then(|v| v.as_u64()).unwrap_or(0);
-                let sched = if o.spec.get("draining").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let ready = o
+                    .status
+                    .get("ready")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let n = o
+                    .status
+                    .get("sandbox_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let sched = if o
+                    .spec
+                    .get("draining")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     "Draining"
-                } else if o.spec.get("unschedulable").and_then(|v| v.as_bool()).unwrap_or(false) {
+                } else if o
+                    .spec
+                    .get("unschedulable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     "Cordoned"
                 } else {
                     "Schedulable"
                 };
-                let _ = writeln!(out, 
+                let _ = writeln!(
+                    out,
                     "{:<20} {:<10} {:<14} {:<10} {}",
                     o.metadata.name,
                     if ready { "Ready" } else { "NotReady" },
@@ -516,7 +633,8 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
         _ => {
             let _ = writeln!(out, "{:<24} {:<16} AGE", "NAME", "NAMESPACE");
             for o in items {
-                let _ = writeln!(out, 
+                let _ = writeln!(
+                    out,
                     "{:<24} {:<16} {}",
                     o.metadata.name,
                     o.metadata.namespace,
@@ -566,8 +684,9 @@ mod tests {
         assert_eq!(y.metadata.name, "web");
         assert_eq!(y.spec["image"], "x:1");
 
-        let j = parse_manifest(r#"{"kind":"App","metadata":{"name":"api"},"spec":{"image":"a:1"}}"#)
-            .unwrap();
+        let j =
+            parse_manifest(r#"{"kind":"App","metadata":{"name":"api"},"spec":{"image":"a:1"}}"#)
+                .unwrap();
         assert_eq!(j.metadata.name, "api");
     }
 
@@ -580,7 +699,12 @@ mod tests {
 
     #[test]
     fn renders_app_table() {
-        let app = obj("App", "web", serde_json::json!({"image":"web:1","replicas":3}), serde_json::json!({"readyReplicas":2}));
+        let app = obj(
+            "App",
+            "web",
+            serde_json::json!({"image":"web:1","replicas":3}),
+            serde_json::json!({"readyReplicas":2}),
+        );
         let out = render_table("App", &[app]);
         assert!(out.contains("NAME") && out.contains("READY") && out.contains("IMAGE"));
         assert!(out.contains("web") && out.contains("2/3") && out.contains("web:1"));
@@ -589,24 +713,59 @@ mod tests {
     #[test]
     fn renders_node_ingress_and_empty() {
         assert!(render_table("App", &[]).contains("No App found"));
-        let node = obj("Node", "node-a", serde_json::json!({"unschedulable":true}), serde_json::json!({"ready":true,"sandbox_count":5}));
+        let node = obj(
+            "Node",
+            "node-a",
+            serde_json::json!({"unschedulable":true}),
+            serde_json::json!({"ready":true,"sandbox_count":5}),
+        );
         let out = render_table("Node", &[node]);
-        assert!(out.contains("node-a") && out.contains("Ready") && out.contains("Cordoned") && out.contains('5'));
-        let drain = obj("Node", "node-b", serde_json::json!({"draining":true}), serde_json::json!({"ready":true}));
+        assert!(
+            out.contains("node-a")
+                && out.contains("Ready")
+                && out.contains("Cordoned")
+                && out.contains('5')
+        );
+        let drain = obj(
+            "Node",
+            "node-b",
+            serde_json::json!({"draining":true}),
+            serde_json::json!({"ready":true}),
+        );
         assert!(render_table("Node", &[drain]).contains("Draining"));
-        let ing = obj("Ingress", "in", serde_json::json!({"port":9090,"service":"web"}), serde_json::Value::Null);
+        let ing = obj(
+            "Ingress",
+            "in",
+            serde_json::json!({"port":9090,"service":"web"}),
+            serde_json::Value::Null,
+        );
         let out = render_table("Ingress", &[ing]);
         assert!(out.contains("9090") && out.contains("web"));
     }
 
     #[test]
     fn renders_policy_service_and_unknown_kind() {
-        let np = obj("NetworkPolicy", "lock", serde_json::json!({"target":"db","allow_from":["api"]}), serde_json::Value::Null);
+        let np = obj(
+            "NetworkPolicy",
+            "lock",
+            serde_json::json!({"target":"db","allow_from":["api"]}),
+            serde_json::Value::Null,
+        );
         let out = render_table("NetworkPolicy", &[np]);
         assert!(out.contains("db") && out.contains("api"));
-        let deny = obj("NetworkPolicy", "shut", serde_json::json!({"target":"db"}), serde_json::Value::Null);
+        let deny = obj(
+            "NetworkPolicy",
+            "shut",
+            serde_json::json!({"target":"db"}),
+            serde_json::Value::Null,
+        );
         assert!(render_table("NetworkPolicy", &[deny]).contains("deny all"));
-        let svc = obj("Service", "web", serde_json::json!({"app":"web","ports":[8080]}), serde_json::json!({"endpoints":[{"address":"x"}]}));
+        let svc = obj(
+            "Service",
+            "web",
+            serde_json::json!({"app":"web","ports":[8080]}),
+            serde_json::json!({"endpoints":[{"address":"x"}]}),
+        );
         let out = render_table("Service", &[svc]);
         assert!(out.contains("web") && out.contains("8080"));
         // an unknown kind falls back to the generic NAME/NAMESPACE table
