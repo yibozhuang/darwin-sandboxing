@@ -4,8 +4,12 @@
 //! plane records it here (a plain map), and the scheduler reads liveness from memory.
 //! The durable `Node` record keeps only slow-changing data (capacity, address) and
 //! is written on registration + on ready/not-ready transitions, not per tick.
+//!
+//! The heartbeat also carries each node's sandbox → overlay-IP map (bounded by
+//! sandboxes-per-node), so the service controller can build endpoints from the
+//! routable per-sandbox IPs without per-sandbox durable objects (also §14).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 fn now() -> u64 {
@@ -22,25 +26,44 @@ pub struct Beat {
 }
 
 #[derive(Clone, Default)]
+struct NodeLive {
+    last_seen: u64,
+    sandbox_count: u64,
+    sandbox_ips: BTreeMap<String, String>, // sandbox name -> overlay IP
+}
+
+#[derive(Clone, Default)]
 pub struct Liveness {
-    inner: Arc<Mutex<HashMap<String, Beat>>>,
+    inner: Arc<Mutex<HashMap<String, NodeLive>>>,
 }
 
 impl Liveness {
-    pub fn record(&self, node: &str, sandbox_count: u64) {
+    pub fn record(&self, node: &str, sandbox_count: u64, sandbox_ips: BTreeMap<String, String>) {
         self.inner.lock().unwrap().insert(
             node.to_string(),
-            Beat { last_seen: now(), sandbox_count },
+            NodeLive { last_seen: now(), sandbox_count, sandbox_ips },
         );
     }
 
     pub fn beat(&self, node: &str) -> Option<Beat> {
-        self.inner.lock().unwrap().get(node).copied()
+        self.inner.lock().unwrap().get(node).map(|n| Beat {
+            last_seen: n.last_seen,
+            sandbox_count: n.sandbox_count,
+        })
     }
 
     /// Fresh (< `timeout` seconds old) heartbeat for `node`?
     pub fn fresh(&self, node: &str, timeout: u64) -> bool {
         self.beat(node)
             .is_some_and(|b| now().saturating_sub(b.last_seen) < timeout)
+    }
+
+    /// The overlay IP a `node` reported for one of its sandboxes, if any.
+    pub fn sandbox_ip(&self, node: &str, sandbox: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(node)
+            .and_then(|n| n.sandbox_ips.get(sandbox).cloned())
     }
 }

@@ -614,6 +614,7 @@ dependencies = [
  "fleet-api",
  "futures",
  "keg",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

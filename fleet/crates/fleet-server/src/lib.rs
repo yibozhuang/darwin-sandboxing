@@ -64,11 +64,14 @@ struct Heartbeat {
     node: String,
     #[serde(default)]
     sandbox_count: u64,
+    /// sandbox name -> overlay IP (so the service controller can build endpoints).
+    #[serde(default)]
+    sandbox_ips: std::collections::BTreeMap<String, String>,
 }
 
 /// Record a node heartbeat in memory (never the durable store).
 async fn heartbeat(State(st): State<ApiState>, Json(hb): Json<Heartbeat>) -> impl IntoResponse {
-    st.liveness.record(&hb.node, hb.sandbox_count);
+    st.liveness.record(&hb.node, hb.sandbox_count, hb.sandbox_ips);
     StatusCode::OK
 }
 
