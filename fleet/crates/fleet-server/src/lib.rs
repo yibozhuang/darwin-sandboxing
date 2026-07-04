@@ -218,7 +218,7 @@ async fn metrics(State(st): State<ApiState>) -> impl IntoResponse {
     let events = st.store.list("Event", None).await.map(|l| l.items.len()).unwrap_or(0);
 
     let ready = nodes.iter().filter(|n| n.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false)).count();
-    let sandboxes: u64 = nodes.iter().filter_map(|n| n.status.get("sandbox_count").and_then(|v| v.as_u64())).sum();
+    let sandboxes: u64 = st.liveness.total_sandboxes();
     let desired: u64 = apps.iter().filter_map(|a| a.status.get("replicas").and_then(|v| v.as_u64())).sum();
     let running: u64 = apps.iter().filter_map(|a| a.status.get("readyReplicas").and_then(|v| v.as_u64())).sum();
     // Replicas the scheduler couldn't place (no fitting/ready node) — a key health signal.

@@ -148,16 +148,35 @@ pub struct Profile {
 impl Profile {
     /// Index of the best feasible node for `replica`, or `None` if none fits.
     pub fn pick(&self, replica: &Replica, nodes: &[NodeInfo]) -> Option<usize> {
-        nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| self.filters.iter().all(|f| f.feasible(replica, n)))
-            .max_by(|(_, a), (_, b)| {
-                self.weight(replica, a)
-                    .partial_cmp(&self.weight(replica, b))
+        self.pick_sampled(replica, nodes, nodes.len(), 0)
+    }
+
+    /// Like `pick`, but only considers `sample` nodes starting at `offset` (wrapping) —
+    /// so placement is O(replicas × sample), not O(replicas × nodes). At thousands of
+    /// nodes, scoring every node for every replica is the scheduler's bottleneck;
+    /// sampling a bounded window (with a rotating offset so replicas still spread across
+    /// the whole fleet) keeps it fast while staying good enough. Kubernetes'
+    /// percentageOfNodesToScore does the same.
+    pub fn pick_sampled(
+        &self,
+        replica: &Replica,
+        nodes: &[NodeInfo],
+        sample: usize,
+        offset: usize,
+    ) -> Option<usize> {
+        let n = nodes.len();
+        if n == 0 {
+            return None;
+        }
+        let take = sample.clamp(1, n);
+        (0..take)
+            .map(|k| (offset + k) % n)
+            .filter(|&j| self.filters.iter().all(|f| f.feasible(replica, &nodes[j])))
+            .max_by(|&a, &b| {
+                self.weight(replica, &nodes[a])
+                    .partial_cmp(&self.weight(replica, &nodes[b]))
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .map(|(i, _)| i)
     }
 
     fn weight(&self, replica: &Replica, node: &NodeInfo) -> f64 {

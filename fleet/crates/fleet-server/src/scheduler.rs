@@ -49,15 +49,17 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
         .map(|n| n.metadata.name.clone())
         .collect();
 
-    // Sync each Node's durable ready flag + sandbox_count to the live reality — but
-    // only on a *change* (never per-tick), so heartbeats don't touch the store.
+    // Sync each Node's durable ready flag to live reality — but only on a *ready-state
+    // change*, never on sandbox_count churn. Writing per-sandbox-count would make store
+    // writes scale with sandbox activity across every node (thousands of Raft writes per
+    // pass at scale), starving real scheduling and re-waking this loop via the Node
+    // watch. sandbox_count rides along when we already write (a ready flip); its live
+    // value lives in Liveness, and /metrics reads it from there.
     for n in &all_nodes.items {
         let alive = is_live(n, now, live);
         let stored_ready = n.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
         let live_sc = live.beat(&n.metadata.name).map(|b| b.sandbox_count);
-        let stored_sc = n.status.get("sandbox_count").and_then(|v| v.as_u64());
-        let sc_changed = live_sc.is_some() && live_sc != stored_sc;
-        if alive == stored_ready && !sc_changed {
+        if alive == stored_ready {
             continue;
         }
         let mut nn = n.clone();
@@ -145,6 +147,11 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
     // lower-priority ones. A replica that fits nowhere / matches no node stays pending.
     let mut order: Vec<usize> = (0..apps.items.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(specs[i].priority.unwrap_or(0)));
+    // Score only a bounded sample of nodes per replica (kube's percentageOfNodesToScore)
+    // so placement stays fast at thousands of nodes; a rotating offset spreads replicas
+    // across the whole fleet. Small clusters sample every node (no behavior change).
+    let sample = infos.len().min(256.max(infos.len() / 20));
+    let mut offset = 0usize;
     for i in order {
         let app = &apps.items[i];
         let (name, replicas) = (&app.metadata.name, specs[i].replicas);
@@ -155,9 +162,13 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
                 continue;
             }
             let pending = Replica { app: name, req: requests[i], selector: &specs[i].placement };
-            if let Some(j) = prof.pick(&pending, &infos) {
+            // A node-selector may match only a few nodes; a random sample could miss them
+            // all, so scan every node when a selector is set (the selector keeps it cheap).
+            let s = if specs[i].placement.is_empty() { sample } else { infos.len() };
+            if let Some(j) = prof.pick_sampled(&pending, &infos, s, offset) {
                 infos[j].place(name, requests[i]);
                 placements[i].insert(replica, infos[j].name.clone());
+                offset = offset.wrapping_add(s.max(1)); // move the window each placement
             }
         }
     }

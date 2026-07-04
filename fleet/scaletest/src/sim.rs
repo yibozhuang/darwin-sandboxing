@@ -74,13 +74,22 @@ impl Fleet {
         }
     }
 
-    /// Bring the first `n` agents back (re-register + restart their loops).
-    pub fn recover(&mut self, n: usize) {
-        for j in 0..n.min(self.handles.len()) {
-            if self.handles[j].is_none() {
-                register_retry(&self.leader, &node_name(j));
-                self.handles[j] = Some(spawn_agent(&self.leader, &self.read_url(j), j, self.resync));
-            }
+    /// Bring the first `n` agents back (re-register + restart their loops). The
+    /// re-registration runs in parallel (on the blocking pool) so a large recovery
+    /// doesn't trickle back one blocking call at a time.
+    pub async fn recover(&mut self, n: usize) {
+        let idxs: Vec<usize> =
+            (0..n.min(self.handles.len())).filter(|&j| self.handles[j].is_none()).collect();
+        let mut regs = Vec::new();
+        for &j in &idxs {
+            let (leader, name) = (self.leader.clone(), node_name(j));
+            regs.push(tokio::task::spawn_blocking(move || register_retry(&leader, &name)));
+        }
+        for r in regs {
+            let _ = r.await;
+        }
+        for j in idxs {
+            self.handles[j] = Some(spawn_agent(&self.leader, &self.read_url(j), j, self.resync));
         }
     }
 }
@@ -104,11 +113,17 @@ fn spawn_agent(leader: &str, read_url: &str, idx: usize, resync: u64) -> JoinHan
         let jitter = (idx as u64 * 37) % (resync * 1000).max(1);
         tokio::time::sleep(Duration::from_millis(jitter)).await;
 
-        // this agent's own connections: reads to a (possibly learner) member, heartbeats
-        // to the leader
-        let store: Arc<dyn Store> = Arc::new(RemoteStore::polling(&read_url));
+        // this agent's own connection pool (like a single real node: a couple of
+        // connections, not a big default pool). Reads go to a (possibly learner) member,
+        // heartbeats to the leader — both over this one agent's pool.
+        let http = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(15))
+            .max_idle_connections(2)
+            .max_idle_connections_per_host(2)
+            .build();
+        let store: Arc<dyn Store> = Arc::new(RemoteStore::polling_with(&read_url, http.clone()));
         let rt: Arc<dyn Runtime> = Arc::new(MockRuntime::default());
-        let hb_agent = fleet_api::client::build_agent();
+        let hb_agent = http;
         let hb_url = format!("{leader}/heartbeat");
         let hb: Heartbeat = Arc::new(move |node: String, count: u64, ips, ready: Vec<String>| {
             let _ = hb_agent.post(&hb_url).send_json(serde_json::json!({

@@ -82,4 +82,12 @@ impl Liveness {
             .get(node)
             .is_some_and(|n| n.ready.contains(sandbox))
     }
+
+    /// Total sandboxes across all nodes, from live heartbeats. The `fleet_sandboxes`
+    /// metric reads this rather than Node.status, since the scheduler no longer writes
+    /// sandbox_count to the store on every change (that would be a write per sandbox
+    /// churn across every node — see scheduler).
+    pub fn total_sandboxes(&self) -> u64 {
+        self.inner.lock().unwrap().values().map(|n| n.sandbox_count).sum()
+    }
 }

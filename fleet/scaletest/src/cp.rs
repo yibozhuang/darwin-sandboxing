@@ -51,9 +51,16 @@ impl Cluster {
         &self.leader
     }
 
-    /// All member URLs — agents round-robin their read traffic across these.
+    /// Members agents send *read* traffic to — everyone **except the leader** when
+    /// there's more than one node, so the leader is reserved for writes + heartbeats
+    /// (the heavy per-reconcile app-list reads are the followers'/learners' job). With a
+    /// single node it's the leader itself.
     pub fn read_urls(&self) -> &[String] {
-        &self.urls
+        if self.urls.len() > 1 {
+            &self.urls[1..]
+        } else {
+            &self.urls
+        }
     }
 }
 
@@ -63,7 +70,12 @@ impl Drop for Cluster {
             let _ = c.kill();
             let _ = c.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.base_dir);
+        // Keep the data dirs (incl. each node's stderr.log) when diagnosing.
+        if std::env::var("FLEET_SCALE_KEEP").is_err() {
+            let _ = std::fs::remove_dir_all(&self.base_dir);
+        } else {
+            eprintln!("control-plane data + logs kept at {}", self.base_dir.display());
+        }
     }
 }
 
@@ -82,7 +94,16 @@ fn spawn_server(bin: &Path, port: u16, dir: &Path, join: Option<&str>, learner: 
             cmd.arg("--learner");
         }
     }
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdout(Stdio::null());
+    // Capture stderr so a control-plane panic/OOM is diagnosable (dir/stderr.log).
+    match std::fs::File::create(dir.join("stderr.log")) {
+        Ok(f) => {
+            cmd.stderr(Stdio::from(f));
+        }
+        Err(_) => {
+            cmd.stderr(Stdio::null());
+        }
+    }
     cmd.spawn().context("spawn fleet server")
 }
 
