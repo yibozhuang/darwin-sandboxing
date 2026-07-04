@@ -138,7 +138,7 @@ private-tmp + process-hiding are **secure defaults** applied by keg.
 | Instruction | Meaning |
 |---|---|
 | `TAG name:tag` | image tag (CLI `--tag` overrides) |
-| `FROM <image>` | reuse a base image's layers (shared env stored/pushed once) |
+| `FROM <image>` | build on a base image — inherit its files **and** its config (see below) |
 | `COPY <src> <dest>` | copy a host file/dir into the bundle |
 | `RUN <shell cmd>` | build-time setup (jailed under dsbx; cwd = bundle, `$BUNDLE` set) |
 | `ENV KEY=VALUE` | runtime environment variable |
@@ -161,15 +161,47 @@ Everything else is a **runtime control** on `keg run`: `--memory`/`--cpus` (caps
 `--show-procs` (undo the default process-hiding), `--gpu`/`--network`/`-p`
 (force-on a capability).
 
-**What gets packaged:** the whole bundle directory becomes the image's single
-layer — whatever `COPY` brings in plus whatever `RUN` produces (e.g. an `env/`) —
-nothing outside the bundle (a pip cache in `~/.cache` is *not* included). Use a
-`.dsbxignore` file (or `rm` in a `RUN`) to drop files you don't want shipped.
+**What gets packaged:** the whole bundle directory becomes the image's top layer
+(over any `FROM` base layers) — whatever `COPY` brings in plus whatever `RUN`
+produces (e.g. an `env/`) — nothing outside the bundle (a pip cache in `~/.cache` is
+*not* included). Use a `.dsbxignore` file (or `rm` in a `RUN`) to drop files you
+don't want shipped.
 
 **Builds are sandboxed.** Each `RUN` step executes *under dsbx*: network and exec
 are allowed (so `curl`/`pip`/etc. work), but writes are confined to the bundle,
 `~/.cache`, `~/Library/Caches`, and temp — a build script can't touch your home,
 project, or system. Pass `--no-sandbox-build` to run `RUN` steps directly instead.
+
+## Building on a base image (`FROM`)
+
+`FROM <image>` builds on top of another image (a stored tag, or an oci-layout dir):
+the child reuses the base's **layers** (files) *and* **inherits its runtime config**,
+declaring only what differs. Inheritance rules:
+
+- **CMD** / **WORKDIR** — inherited unless the child sets its own (child overrides).
+- **ENV** — the base's variables, then the child's; a child `ENV` with the same key
+  replaces the base's, others are kept.
+- **Capabilities** (`NETWORK`/`PORT`/`GPU`/`EXEC`) — the **union** (a child can widen,
+  never narrow, the base).
+
+So a shared binary + its command live in one base image, and each variant is tiny:
+
+```dockerfile
+# base.Dsbxfile — build once
+TAG httpbase:1
+COPY ./httpapp app/httpapp
+CMD ["${BUNDLE}/app/httpapp"]
+NETWORK
+
+# web.Dsbxfile — a variant: no re-COPY, no re-CMD
+TAG web:1
+FROM httpbase:1
+ENV MESSAGE=hello from web
+```
+
+The base layer travels with each child on `push`, so a pulled child is self-contained
+(the base image itself need not be pushed) — build a shared binary + its command into one
+base image, and keep every variant on top of it down to a couple of lines.
 
 ## Self-contained images (zero-setup pull & run)
 

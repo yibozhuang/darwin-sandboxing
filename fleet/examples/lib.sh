@@ -31,6 +31,15 @@ compile_rs() {
     rustc -O "$1" -o "$2"
 }
 
+# ensure_httpbase — build the shared base image `httpbase:1` (the compiled httpapp
+#   binary + its CMD/NETWORK) into the local store, once. The HTTP-app examples
+#   (02, 03, 06) then `FROM httpbase:1` instead of each re-compiling + COPYing the
+#   binary. Idempotent + build-cached; the base layer travels with each child on push.
+ensure_httpbase() {
+    compile_rs "$EX_DIR/_shared/httpapp.rs" "$EX_DIR/_shared/httpapp"
+    "$KEG" build -f "$EX_DIR/_shared/Dsbxfile" -t httpbase:1 >&2
+}
+
 # build_and_push <example-dir> <name:tag>
 #   Build the Dsbxfile in <example-dir> into the local store, then push to the
 #   in-cluster registry as $REGISTRY/<name:tag>. Prints the full image ref to use.

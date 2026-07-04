@@ -1,5 +1,4 @@
-# One HTTP image reused for db/api/web (each sets its own PORT via the App's env).
+# net-app: the shared httpbase image, reused for db/api/web. Each App sets its own
+# PORT via the App's env at deploy time, so nothing is overridden here.
 TAG net-app:1
-COPY ./httpapp app/httpapp
-CMD ["${BUNDLE}/app/httpapp"]
-NETWORK
+FROM httpbase:1

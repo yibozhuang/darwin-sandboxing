@@ -253,6 +253,34 @@ pub fn extract_file(layout: &Path, manifest_digest: &str, wanted: &str) -> Resul
     Ok(None)
 }
 
+/// Read a bundle file's **effective** contents across all layers — the topmost layer
+/// wins, matching how the image unpacks at run time. Used to inherit a `FROM` base's
+/// real runtime config (its `policy.toml`), even when the base is itself layered.
+pub fn read_effective_file(
+    layout: &Path,
+    manifest_digest: &str,
+    wanted: &str,
+) -> Result<Option<Vec<u8>>> {
+    let manifest: serde_json::Value = serde_json::from_slice(&read_blob(layout, manifest_digest)?)?;
+    let mut found = None;
+    for layer in manifest["layers"].as_array().into_iter().flatten() {
+        let d = layer["digest"].as_str().context("layer digest")?;
+        let gz = read_blob(layout, d)?;
+        let dec = flate2::read::GzDecoder::new(&gz[..]);
+        let mut ar = tar::Archive::new(dec);
+        for entry in ar.entries()? {
+            let mut e = entry?;
+            let path = e.path()?.to_string_lossy().trim_start_matches("./").to_string();
+            if path == wanted {
+                let mut buf = Vec::new();
+                e.read_to_end(&mut buf)?;
+                found = Some(buf); // keep going: a higher layer may override
+            }
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

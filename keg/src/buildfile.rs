@@ -3,7 +3,9 @@
 //! It declares the workload's *identity* and the *capabilities* it needs:
 //!
 //!   TAG name:tag                 image tag (overridable on the CLI)
-//!   FROM <image>                 reuse a base image's layers
+//!   FROM <image>                 build on a base image — inherit its files AND its
+//!                                CMD/ENV/WORKDIR + capabilities; this image overrides
+//!                                CMD/WORKDIR, overrides ENV per-key, and unions caps
 //!   COPY <src> <dest>            copy a host file/dir into the bundle
 //!   RUN <shell command>          build-time setup (jailed under dsbx), cwd=bundle
 //!   ENV KEY=VALUE                runtime environment variable
@@ -19,6 +21,7 @@
 //! `${BUNDLE}`/`${MODEL_CACHE}` are expanded by `keg run`.
 
 use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -136,13 +139,78 @@ pub fn parse(text: &str, build_args: &BTreeMap<String, String>) -> Result<Spec> 
             o => bail!("line {n}: unknown instruction {o}"),
         }
     }
-    if s.cmd.is_empty() {
-        bail!("Dsbxfile has no CMD");
+    // A CMD is required, unless the image inherits one from a FROM base.
+    if s.cmd.is_empty() && s.from.is_none() {
+        bail!("Dsbxfile has no CMD (and no FROM base to inherit one from)");
     }
     Ok(s)
 }
 
+/// The runtime config carried by a base image's `policy.toml`, for `FROM` inheritance.
+#[derive(Deserialize, Default)]
+struct BasePolicy {
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: Vec<String>,
+    #[serde(default)]
+    isolation: BaseIsolation,
+}
+
+#[derive(Deserialize, Default)]
+struct BaseIsolation {
+    #[serde(default)]
+    allow_network: bool,
+    #[serde(default)]
+    network_ports: Vec<u16>,
+    #[serde(default)]
+    allow_gpu: bool,
+    #[serde(default)]
+    allow_exec: bool,
+}
+
+fn env_key(e: &str) -> &str {
+    e.split_once('=').map(|(k, _)| k).unwrap_or(e)
+}
+
 impl Spec {
+    /// Inherit runtime config from a `FROM` base image (its parsed `policy.toml`).
+    /// The child's own declarations win: `CMD`/`WORKDIR` override, `ENV` overrides
+    /// per-key (base entries kept otherwise), and capabilities (`NETWORK`/`PORT`/`GPU`/
+    /// `EXEC`) are the union — so a base can define the command + caps once and each
+    /// child only states what differs.
+    pub fn inherit_base_policy(&mut self, base_toml: &str) -> Result<()> {
+        let base: BasePolicy =
+            toml::from_str(base_toml).context("parsing base image policy.toml for FROM")?;
+        if self.cmd.is_empty() {
+            if let Some(c) = base.command {
+                self.cmd = std::iter::once(c).chain(base.args).collect();
+            }
+        }
+        if self.workdir.is_none() {
+            self.workdir = base.cwd;
+        }
+        // ENV: base values first; a child ENV with the same key replaces it.
+        let mut env = base.env;
+        for e in &self.env {
+            env.retain(|b| env_key(b) != env_key(e));
+            env.push(e.clone());
+        }
+        self.env = env;
+        // Capabilities are additive (a child can widen, never narrow, the base).
+        self.network |= base.isolation.allow_network;
+        self.gpu |= base.isolation.allow_gpu;
+        self.exec |= base.isolation.allow_exec;
+        for p in base.isolation.network_ports {
+            if !self.ports.contains(&p) {
+                self.ports.push(p);
+            }
+        }
+        Ok(())
+    }
+
     /// Content hash of the build inputs (Dsbxfile text + FROM + COPY sources by
     /// size/mtime) — used to skip rebuilds when nothing changed.
     pub fn build_key(&self, text: &str, ctx: &Path) -> String {
@@ -202,6 +270,9 @@ fn parse_cmd(rest: &str) -> Result<Vec<String>> {
 /// `.dsbxignore`, then emit policy.toml + config.json. `ctx` is the Dsbxfile's
 /// directory. When `dsbx` is `Some`, each RUN step is itself jailed with dsbx.
 pub fn assemble(spec: &Spec, ctx: &Path, bundle: &Path, dsbx: Option<&Path>) -> Result<()> {
+    if spec.cmd.is_empty() {
+        bail!("no CMD: the Dsbxfile defines none and its FROM base didn't provide one");
+    }
     std::fs::create_dir_all(bundle)?;
     for (src, dest) in &spec.copies {
         copy_path(&ctx.join(src), &bundle.join(dest))
@@ -434,6 +505,45 @@ mod tests {
     #[test]
     fn rejects_missing_cmd() {
         assert!(p("TAG x:1\nGPU\n").is_err());
+    }
+
+    #[test]
+    fn from_allows_missing_cmd_but_bare_missing_cmd_still_fails() {
+        // A CMD-less Dsbxfile is fine *with* FROM (it inherits one)...
+        assert!(p("TAG x:1\nFROM base:1\nENV A=b\n").is_ok());
+        // ...but not without a base to inherit from.
+        assert!(p("TAG x:1\nENV A=b\n").is_err());
+    }
+
+    #[test]
+    fn from_inherits_base_config_child_overrides() {
+        // Child: FROM base, no CMD (inherit), overrides MESSAGE, adds a port.
+        let mut child = p("TAG child:1\nFROM base:1\nENV MESSAGE=child\nPORT 9090\n").unwrap();
+        let base = "command = \"/app/httpapp\"\nargs = [\"--serve\"]\ncwd = \"/app\"\n\
+                    env = [\"PORT=8080\", \"MESSAGE=base\"]\n\n\
+                    [isolation]\nallow_network = true\nnetwork_ports = [8080]\nallow_exec = true\n";
+        child.inherit_base_policy(base).unwrap();
+        // CMD + WORKDIR inherited from the base
+        assert_eq!(child.cmd, vec!["/app/httpapp", "--serve"]);
+        assert_eq!(child.workdir.as_deref(), Some("/app"));
+        // ENV: base PORT kept, MESSAGE overridden by the child (base value dropped)
+        assert!(child.env.contains(&"PORT=8080".into()));
+        assert!(child.env.contains(&"MESSAGE=child".into()));
+        assert!(!child.env.contains(&"MESSAGE=base".into()));
+        // Capabilities unioned: base network/exec + ports 8080 (base) ∪ 9090 (child)
+        let pol = render_policy(&child);
+        assert!(pol.contains("allow_network = true") && pol.contains("allow_exec = true"));
+        assert!(pol.contains("8080") && pol.contains("9090"));
+    }
+
+    #[test]
+    fn from_keeps_child_cmd_when_present() {
+        let mut child = p("TAG c:1\nFROM base:1\nCMD [\"/own\"]\n").unwrap();
+        child
+            .inherit_base_policy("command = \"/base\"\ncwd = \"/b\"\n")
+            .unwrap();
+        assert_eq!(child.cmd, vec!["/own"], "child CMD overrides base");
+        assert_eq!(child.workdir.as_deref(), Some("/b"), "workdir still inherited");
     }
 
     #[test]

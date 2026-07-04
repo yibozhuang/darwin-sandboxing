@@ -4,11 +4,17 @@ An App with `ports` gets a **Service** automatically (its name in cluster DNS), 
 **Ingress** puts a load-balancing gateway in front of it for outside traffic.
 
 ```
-_shared/httpapp.rs  ── a tiny HTTP server (GET / and /healthz); shared with example 03
-Dsbxfile            ── packages it as web:1
+_shared/httpapp.rs  ── a tiny HTTP server (GET / and /healthz)
+_shared/Dsbxfile    ── builds it once into a shared base image, httpbase:1
+Dsbxfile            ── FROM httpbase:1 — inherits the binary + run config, sets only
+                       this App's message (→ web:1)
 02-*.yaml           ── App (ports: 8080) + Ingress
 run.sh              ── build → push → deploy → curl it
 ```
+
+Examples 02, 03, and 06 all build `FROM httpbase:1` — the shared HTTP binary and its
+command live in one base image, so each app's Dsbxfile is just its own `ENV` (no
+re-compiling or re-`COPY`ing the binary in every app).
 
 ## Run it
 
