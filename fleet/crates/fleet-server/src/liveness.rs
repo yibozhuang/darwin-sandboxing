@@ -1,4 +1,4 @@
-//! In-memory node liveness (DESIGN §14). Heartbeats are high-churn (every node,
+//! In-memory node liveness. Heartbeats are high-churn (every node,
 //! every tick) and must NOT hit the durable store — at 5K nodes that would be
 //! thousands of Raft/disk writes per second. Agents POST `/heartbeat`; the control
 //! plane records it here (a plain map), and the scheduler reads liveness from memory.
@@ -7,7 +7,7 @@
 //!
 //! The heartbeat also carries each node's sandbox → overlay-IP map (bounded by
 //! sandboxes-per-node), so the service controller can build endpoints from the
-//! routable per-sandbox IPs without per-sandbox durable objects (also §14).
+//! routable per-sandbox IPs without per-sandbox durable objects.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};

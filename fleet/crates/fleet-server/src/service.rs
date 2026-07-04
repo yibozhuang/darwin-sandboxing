@@ -2,7 +2,7 @@
 //! `Service` object's `status.endpoints` in sync with where the App's replicas run.
 //! Endpoints are each replica's **overlay IP** (`100.64.N.h`) + port — the routable
 //! per-sandbox address the app binds via the interposer — reported by the agent in
-//! the heartbeat (in-memory liveness, §14). Cluster DNS + env discovery return these,
+//! the heartbeat. Cluster DNS + env discovery return these,
 //! so `<svc>.fleet` resolves to addresses reachable fleet-wide over the overlay.
 
 use crate::liveness::Liveness;

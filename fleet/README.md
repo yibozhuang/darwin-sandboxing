@@ -74,6 +74,7 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 
 ## Docs
 
+- [docs/design.md](docs/design.md) — architecture + the scale model (control plane, agent, how it reaches 5K nodes)
 - [docs/cli.md](docs/cli.md) — CLI reference (every command + flags)
 - [docs/api.md](docs/api.md) — REST API surface (resource model, verbs, watch)
 - [docs/networking.md](docs/networking.md) — networking model (per-sandbox IPs, overlay, discovery, policy, ingress)

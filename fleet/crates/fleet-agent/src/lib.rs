@@ -306,9 +306,6 @@ pub async fn reconcile(
         }
     }
 
-    // NB: heartbeats no longer touch the durable store — the run loop reports this
-    // node's liveness out-of-band (see `Heartbeat`), so at scale (§14) 5K nodes'
-    // per-tick heartbeats never become 5K Raft/disk writes.
     Ok(actions)
 }
 
@@ -610,7 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_does_not_write_the_node_status() {
-        // Heartbeats moved off the durable store (§14): reconcile runs the placed
+        // Heartbeats moved off the durable store: reconcile runs the placed
         // sandboxes but must NOT touch the Node object (that's per-tick churn the
         // run loop now reports out-of-band via the Heartbeat callback).
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
