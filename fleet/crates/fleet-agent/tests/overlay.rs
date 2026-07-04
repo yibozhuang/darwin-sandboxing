@@ -3,7 +3,7 @@
 //! forwarder, and UDP-delivered to the peer that owns that /24. The peer here is a
 //! local UDP listener, so the whole utun -> forwarder -> UDP hop runs on one box.
 //! (The two-host UDP leg + ingress delivery are validated separately; see
-//! NETWORKING.md Appendix A.2 on the single-host limitation.)
+//! docs/networking.md, "L1 · Reach", for the model.)
 //!
 //! Needs root. #[ignore] by default; run with:
 //!   sudo -E cargo test -p fleet-agent --test overlay -- --ignored

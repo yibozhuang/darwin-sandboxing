@@ -18,7 +18,6 @@ spec:
   image: redis-cluster:7
   replicas: 6               # co-located or spread — both work; they gossip over the overlay
   ports: [6379, 16379]      # data + cluster-bus, on standard ports (no collisions)
-  strategy: spread
   volumes:
     - name: data
       env: REDIS_DATA_DIR

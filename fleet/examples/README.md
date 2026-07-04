@@ -16,7 +16,7 @@ first with `fleet server --agent` (see [../README.md](../README.md)).
 | [02-web-service-and-ingress.yaml](02-web-service-and-ingress.yaml) | Ports → Service (+ DNS), and Ingress for external access |
 | [03-health-and-rollout.yaml](03-health-and-rollout.yaml) | Readiness/liveness probes, self-heal, `max_unavailable` rollout |
 | [04-stateful-database.yaml](04-stateful-database.yaml) | Persistent volume + resource requests (a database) |
-| [05-scheduling.yaml](05-scheduling.yaml) | `strategy` (spread/binpack), `priority`, node-label `placement` |
+| [05-scheduling.yaml](05-scheduling.yaml) | `priority`, node-label `placement` (strategy is a cluster-wide scheduler setting, not per-App) |
 | [06-networkpolicy.yaml](06-networkpolicy.yaml) | Default-deny + allow-list between apps |
 | [07-stateful-cluster.yaml](07-stateful-cluster.yaml) | Peer-to-peer cluster (Redis/Cassandra) on per-replica IPs |
 | [08-namespaces.yaml](08-namespaces.yaml) | Namespaces + labels for grouping |
@@ -33,7 +33,6 @@ spec:
   ports: [8080]             # exposes a Service of the same name
   env: ["KEY=VALUE"]
   resources: { cpu: 1.0, memory: 536870912, gpu: false }
-  strategy: spread          # or binpack
   priority: 0               # higher = scheduled first / can preempt
   placement: { gpu: "true" }# node-label selector
   max_unavailable: 1        # rolling-update budget

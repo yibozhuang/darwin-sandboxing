@@ -320,12 +320,15 @@ async fn main() -> Result<()> {
             {
                 let (store, liveness, is_leader) = (store.clone(), liveness.clone(), is_leader.clone());
                 let secs = std::time::Duration::from_secs;
+                // Cluster-wide placement policy (capacity-maximizing defaults; tune via
+                // FLEET_SCHED_PACK / _BALANCE / _SPREAD). Not a per-App setting.
+                let sched_cfg = fleet_server::placement::SchedulerConfig::from_env();
                 tokio::spawn(async move {
                     let mut running: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                     loop {
                         match (is_leader(), running.is_empty()) {
                             (true, true) => {
-                                running.push(tokio::spawn(fleet_server::scheduler::run(store.clone(), liveness.clone(), secs(5))));
+                                running.push(tokio::spawn(fleet_server::scheduler::run(store.clone(), liveness.clone(), secs(5), sched_cfg)));
                                 running.push(tokio::spawn(fleet_server::network::run(store.clone(), secs(5))));
                                 running.push(tokio::spawn(fleet_server::service::run(store.clone(), liveness.clone(), secs(5))));
                                 running.push(tokio::spawn(fleet_server::namespace::run(store.clone(), secs(10))));

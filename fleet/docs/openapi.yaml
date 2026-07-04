@@ -26,7 +26,7 @@ components:
         placement:
           additionalProperties:
             type: string
-          description: Node label selector; empty = schedule anywhere.
+          description: Node label selector; empty = schedule anywhere. Placement *strategy* is not an App concern — the control plane decides that holistically for the whole cluster (see the scheduler's `SchedulerConfig`); an App only constrains *where* it's eligible.
           type: object
         ports:
           items:
@@ -47,10 +47,6 @@ components:
         resources:
           $ref: '#/components/schemas/Resources'
         restart:
-          nullable: true
-          type: string
-        strategy:
-          description: 'Scheduling strategy (profile name): "spread" (default) or "binpack".'
           nullable: true
           type: string
         volumes:

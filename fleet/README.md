@@ -59,8 +59,11 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 
 ## What it does
 
-- **Scheduling** — pluggable strategies (`spread`/`binpack`), node-label selectors,
-  priority + preemption, resource-aware bin-packing, cordon/drain.
+- **Scheduling** — one holistic, cluster-wide placement policy (no per-App strategy):
+  best-fit bin-pack + resource-balance + app-anti-affinity, weighted for current cluster
+  load to maximize usable capacity while keeping Apps available. Plus node-label
+  selectors, priority + preemption, and cordon/drain. Tune the weights cluster-wide with
+  `FLEET_SCHED_PACK` / `_BALANCE` / `_SPREAD` (sensible defaults out of the box).
 - **Networking** — per-sandbox IPs (co-locate fixed-port replicas), a plain-UDP overlay
   for cross-node reach, cluster DNS, `NetworkPolicy`, `Ingress`.
 - **Stateful** — node-local persistent volumes that survive restart/reschedule.
@@ -73,6 +76,7 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 
 - [docs/cli.md](docs/cli.md) — CLI reference (every command + flags)
 - [docs/api.md](docs/api.md) — REST API surface (resource model, verbs, watch)
+- [docs/networking.md](docs/networking.md) — networking model (per-sandbox IPs, overlay, discovery, policy, ingress)
 - [docs/openapi.yaml](docs/openapi.yaml) — OpenAPI 3.1 spec for the REST API
 
 ## Layout

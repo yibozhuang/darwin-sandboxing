@@ -1,4 +1,4 @@
-//! The overlay data plane (NETWORKING.md §4, step 3b). Carries cross-node sandbox
+//! The overlay data plane (docs/networking.md, "L1 · Reach"). Carries cross-node sandbox
 //! traffic over plain UDP (encryption is an opt-in wrap, off by default).
 //!
 //! - egress: read an IP packet the kernel routed out the utun (a sandbox → a remote

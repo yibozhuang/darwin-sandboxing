@@ -115,12 +115,11 @@ pub struct AppSpec {
     pub ports: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
-    /// Node label selector; empty = schedule anywhere.
+    /// Node label selector; empty = schedule anywhere. Placement *strategy* is not an App
+    /// concern — the control plane decides that holistically for the whole cluster (see
+    /// the scheduler's `SchedulerConfig`); an App only constrains *where* it's eligible.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placement: BTreeMap<String, String>,
-    /// Scheduling strategy (profile name): "spread" (default) or "binpack".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy: Option<String>,
     /// Scheduling priority (default 0). When capacity is scarce, higher-priority Apps
     /// are placed first, so they claim scarce nodes before lower-priority ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
