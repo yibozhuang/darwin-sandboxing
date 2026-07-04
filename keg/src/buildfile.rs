@@ -543,7 +543,11 @@ mod tests {
             .inherit_base_policy("command = \"/base\"\ncwd = \"/b\"\n")
             .unwrap();
         assert_eq!(child.cmd, vec!["/own"], "child CMD overrides base");
-        assert_eq!(child.workdir.as_deref(), Some("/b"), "workdir still inherited");
+        assert_eq!(
+            child.workdir.as_deref(),
+            Some("/b"),
+            "workdir still inherited"
+        );
     }
 
     #[test]

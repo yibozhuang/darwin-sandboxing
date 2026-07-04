@@ -76,12 +76,23 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 fn install_signal_forwarding(pid: i32) {
     FORWARD_PGID.store(pid, Ordering::SeqCst);
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        unsafe { libc::signal(sig, forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        unsafe {
+            libc::signal(
+                sig,
+                forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            )
+        };
     }
     // pause/resume control (sent by the CLI to the detached supervisor).
     unsafe {
-        libc::signal(libc::SIGUSR1, pause_handler as extern "C" fn(libc::c_int) as libc::sighandler_t);
-        libc::signal(libc::SIGUSR2, resume_handler as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(
+            libc::SIGUSR1,
+            pause_handler as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGUSR2,
+            resume_handler as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
     }
 }
 

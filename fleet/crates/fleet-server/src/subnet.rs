@@ -36,7 +36,12 @@ pub async fn reconcile_subnets(store: &Arc<dyn Store>) -> anyhow::Result<usize> 
     let mut taken: BTreeSet<u32> = nodes
         .items
         .iter()
-        .filter_map(|n| n.status.get("subnet").and_then(|v| v.as_str()).and_then(index_of))
+        .filter_map(|n| {
+            n.status
+                .get("subnet")
+                .and_then(|v| v.as_str())
+                .and_then(index_of)
+        })
         .collect();
 
     let mut assigned = 0;
@@ -103,7 +108,12 @@ mod tests {
             .unwrap()
             .items
             .iter()
-            .filter_map(|n| n.status.get("subnet").and_then(|v| v.as_str()).map(String::from))
+            .filter_map(|n| {
+                n.status
+                    .get("subnet")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            })
             .collect();
         assert_eq!(subs.len(), 3, "three distinct subnets");
         assert!(subs.iter().all(|s| s.starts_with("100.")));

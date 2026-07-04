@@ -28,15 +28,10 @@ pub struct StateMachineData {
     pub rev: u64,
 }
 
-fn ser_data<S: serde::Serializer>(
-    m: &BTreeMap<Key, Object>,
-    s: S,
-) -> Result<S::Ok, S::Error> {
+fn ser_data<S: serde::Serializer>(m: &BTreeMap<Key, Object>, s: S) -> Result<S::Ok, S::Error> {
     m.values().cloned().collect::<Vec<Object>>().serialize(s)
 }
-fn de_data<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<BTreeMap<Key, Object>, D::Error> {
+fn de_data<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<Key, Object>, D::Error> {
     let v = Vec::<Object>::deserialize(d)?;
     Ok(v.into_iter().map(|o| (o.key(), o)).collect())
 }
@@ -177,7 +172,10 @@ impl StateMachineData {
                     && obj.metadata.resource_version != existing.metadata.resource_version
                 {
                     return (
-                        err(CmdError::Conflict(format!("{}/{}", key.namespace, key.name))),
+                        err(CmdError::Conflict(format!(
+                            "{}/{}",
+                            key.namespace, key.name
+                        ))),
                         None,
                     );
                 }
@@ -188,7 +186,11 @@ impl StateMachineData {
                 self.data.insert(key, obj.clone());
                 (ok(obj.clone()), Some(WatchEvent::Modified(obj)))
             }
-            Command::Delete { kind, namespace, name } => {
+            Command::Delete {
+                kind,
+                namespace,
+                name,
+            } => {
                 let key = Key {
                     kind: kind.clone(),
                     namespace: namespace.clone(),
@@ -196,7 +198,14 @@ impl StateMachineData {
                 };
                 match self.data.remove(&key) {
                     Some(removed) => (ok(removed.clone()), Some(WatchEvent::Deleted(removed))),
-                    None => (err(CmdError::NotFound { kind, namespace, name }), None),
+                    None => (
+                        err(CmdError::NotFound {
+                            kind,
+                            namespace,
+                            name,
+                        }),
+                        None,
+                    ),
                 }
             }
         }
@@ -204,10 +213,16 @@ impl StateMachineData {
 }
 
 fn ok(object: Object) -> CommandResponse {
-    CommandResponse { object: Some(object), error: None }
+    CommandResponse {
+        object: Some(object),
+        error: None,
+    }
 }
 fn err(e: CmdError) -> CommandResponse {
-    CommandResponse { object: None, error: Some(e) }
+    CommandResponse {
+        object: None,
+        error: Some(e),
+    }
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
@@ -215,7 +230,8 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachineStore {
         let (data_bytes, last_applied, last_membership) = {
             let state = self.state.lock().unwrap();
             (
-                serde_json::to_vec(&*state).map_err(|e| StorageIOError::write_snapshot(None, &e))?,
+                serde_json::to_vec(&*state)
+                    .map_err(|e| StorageIOError::write_snapshot(None, &e))?,
                 state.last_applied,
                 state.last_membership.clone(),
             )
@@ -253,7 +269,10 @@ impl RaftStateMachine<TypeConfig> for StateMachineStore {
     async fn applied_state(
         &mut self,
     ) -> Result<
-        (Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>),
+        (
+            Option<LogId<NodeId>>,
+            StoredMembership<NodeId, openraft::BasicNode>,
+        ),
         StorageError<NodeId>,
     > {
         let state = self.state.lock().unwrap();

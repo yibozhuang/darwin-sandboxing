@@ -117,7 +117,15 @@ impl Utun {
     /// Bring the interface up with `ip` as its address and `/24` netmask (the node's
     /// own subnet gateway). Best-effort; needs root.
     pub fn set_addr(&self, ip: &str) -> io::Result<()> {
-        run(&["ifconfig", &self.name, ip, ip, "netmask", "255.255.255.0", "up"])
+        run(&[
+            "ifconfig",
+            &self.name,
+            ip,
+            ip,
+            "netmask",
+            "255.255.255.0",
+            "up",
+        ])
     }
 
     /// Route a peer node's subnet through this interface (so egress to it is captured).

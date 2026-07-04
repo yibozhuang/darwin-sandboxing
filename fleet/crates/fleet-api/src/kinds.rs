@@ -57,7 +57,9 @@ fn custom() -> &'static std::sync::RwLock<Vec<KindInfo>> {
 /// becomes routable + discoverable without recompiling.
 pub fn register(info: KindInfo) {
     let mut c = custom().write().unwrap();
-    if !c.iter().any(|x| x.plural == info.plural) && !builtins().iter().any(|x| x.plural == info.plural) {
+    if !c.iter().any(|x| x.plural == info.plural)
+        && !builtins().iter().any(|x| x.plural == info.plural)
+    {
         c.push(info);
     }
 }

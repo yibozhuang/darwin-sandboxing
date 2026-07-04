@@ -111,8 +111,18 @@ mod tests {
 
         // Nodes report their sandboxes' overlay IPs + readiness via the heartbeat.
         let live = Liveness::default();
-        live.record("a", 1, [("web-0".to_string(), "100.64.0.2".to_string())].into(), ["web-0".to_string()].into());
-        live.record("b", 1, [("web-1".to_string(), "100.64.1.5".to_string())].into(), ["web-1".to_string()].into());
+        live.record(
+            "a",
+            1,
+            [("web-0".to_string(), "100.64.0.2".to_string())].into(),
+            ["web-0".to_string()].into(),
+        );
+        live.record(
+            "b",
+            1,
+            [("web-1".to_string(), "100.64.1.5".to_string())].into(),
+            ["web-1".to_string()].into(),
+        );
 
         assert_eq!(reconcile_services(&store, &live).await.unwrap(), 1);
         let svc = store.get("Service", "default", "web").await.unwrap();

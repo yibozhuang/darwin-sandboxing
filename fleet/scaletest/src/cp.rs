@@ -22,7 +22,10 @@ impl Cluster {
         let base = std::env::temp_dir().join(format!("fleet-scale-cp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ports: Vec<u16> = (0..total).map(|_| free_port()).collect();
-        let urls: Vec<String> = ports.iter().map(|p| format!("http://127.0.0.1:{p}")).collect();
+        let urls: Vec<String> = ports
+            .iter()
+            .map(|p| format!("http://127.0.0.1:{p}"))
+            .collect();
         let leader = urls[0].clone();
 
         let mut children = Vec::new();
@@ -32,7 +35,13 @@ impl Cluster {
         // remaining voters join the quorum, then learners join as read replicas
         for (i, &port) in ports.iter().enumerate().skip(1) {
             let is_learner = i >= voters;
-            children.push(spawn_server(bin, port, &base.join(format!("cp{i}")), Some(&leader), is_learner)?);
+            children.push(spawn_server(
+                bin,
+                port,
+                &base.join(format!("cp{i}")),
+                Some(&leader),
+                is_learner,
+            )?);
         }
         if voters > 1 {
             wait_members(&leader, voters, Duration::from_secs(45)).await?;
@@ -44,7 +53,12 @@ impl Cluster {
         if learners > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await; // let learners catch up
         }
-        Ok(Cluster { children, base_dir: base, leader, urls })
+        Ok(Cluster {
+            children,
+            base_dir: base,
+            leader,
+            urls,
+        })
     }
 
     pub fn leader(&self) -> &str {
@@ -74,12 +88,21 @@ impl Drop for Cluster {
         if std::env::var("FLEET_SCALE_KEEP").is_err() {
             let _ = std::fs::remove_dir_all(&self.base_dir);
         } else {
-            eprintln!("control-plane data + logs kept at {}", self.base_dir.display());
+            eprintln!(
+                "control-plane data + logs kept at {}",
+                self.base_dir.display()
+            );
         }
     }
 }
 
-fn spawn_server(bin: &Path, port: u16, dir: &Path, join: Option<&str>, learner: bool) -> Result<Child> {
+fn spawn_server(
+    bin: &Path,
+    port: u16,
+    dir: &Path,
+    join: Option<&str>,
+    learner: bool,
+) -> Result<Child> {
     std::fs::create_dir_all(dir)?;
     let mut cmd = Command::new(bin);
     cmd.arg("server")
@@ -108,7 +131,11 @@ fn spawn_server(bin: &Path, port: u16, dir: &Path, join: Option<&str>, learner: 
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn get(url: &str) -> Option<serde_json::Value> {
@@ -122,7 +149,9 @@ async fn wait_healthz(base: &str, timeout: Duration) -> Result<()> {
     let start = Instant::now();
     while start.elapsed() < timeout {
         let u = format!("{base}/healthz");
-        let ok = tokio::task::spawn_blocking(move || ureq::get(&u).call().is_ok()).await.unwrap();
+        let ok = tokio::task::spawn_blocking(move || ureq::get(&u).call().is_ok())
+            .await
+            .unwrap();
         if ok {
             return Ok(());
         }
@@ -135,7 +164,11 @@ async fn wait_members(leader: &str, voters: usize, timeout: Duration) -> Result<
     let start = Instant::now();
     while start.elapsed() < timeout {
         if let Some(status) = get(&format!("{leader}/raft/status")).await {
-            let members = status.get("members").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
+            let members = status
+                .get("members")
+                .and_then(|m| m.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
             let has_leader = status.get("leader").map(|l| !l.is_null()).unwrap_or(false);
             if members >= voters && has_leader {
                 return Ok(());

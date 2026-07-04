@@ -15,8 +15,10 @@ pub const BIND_IP_VAR: &str = "DSBX_BIND_IP";
 /// Materialize the embedded interposer to a stable path (idempotent, content-length
 /// suffixed so a rebuilt dylib gets a fresh file). Returns its path.
 fn dylib_path() -> std::io::Result<PathBuf> {
-    let path =
-        std::env::temp_dir().join(format!("dsbx-bind-interpose-{}.dylib", INTERPOSE_DYLIB.len()));
+    let path = std::env::temp_dir().join(format!(
+        "dsbx-bind-interpose-{}.dylib",
+        INTERPOSE_DYLIB.len()
+    ));
     if !path.exists() {
         // Write atomically so concurrent launches don't see a partial file.
         let tmp = path.with_extension("tmp");
@@ -34,7 +36,10 @@ fn dylib_path() -> std::io::Result<PathBuf> {
 /// the interposer through exec. No-op otherwise — sandboxes that don't opt in are
 /// completely unaffected. Called after the policy env is applied, before exec.
 pub fn maybe_inject(env: &[String]) {
-    if !env.iter().any(|kv| kv.starts_with(&format!("{BIND_IP_VAR}="))) {
+    if !env
+        .iter()
+        .any(|kv| kv.starts_with(&format!("{BIND_IP_VAR}=")))
+    {
         return;
     }
     let dylib = match dylib_path() {

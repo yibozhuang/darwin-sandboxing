@@ -86,7 +86,12 @@ async fn gateway(port: u16, service: String, endpoints: Endpoints) {
         let Ok((client, _)) = listener.accept().await else {
             continue;
         };
-        let eps = endpoints.read().unwrap().get(&service).cloned().unwrap_or_default();
+        let eps = endpoints
+            .read()
+            .unwrap()
+            .get(&service)
+            .cloned()
+            .unwrap_or_default();
         let Some(target) = pick_endpoint(&eps, rr.fetch_add(1, Ordering::Relaxed)).cloned() else {
             continue; // no backends
         };

@@ -128,7 +128,9 @@ pub fn matches_selector(
     labels: &BTreeMap<String, String>,
     selector: &BTreeMap<String, String>,
 ) -> bool {
-    selector.iter().all(|(k, v)| labels.get(k).is_some_and(|nv| nv == v))
+    selector
+        .iter()
+        .all(|(k, v)| labels.get(k).is_some_and(|nv| nv == v))
 }
 
 /// The node's labels must satisfy the App's node selector.
@@ -193,7 +195,11 @@ impl Default for SchedulerConfig {
         // out across nodes (spread breaks the choice when a node already holds one of
         // them), while pack + balance decide which of the otherwise-equal nodes to
         // consolidate different Apps onto.
-        SchedulerConfig { pack: 1.0, balance: 0.5, spread: 1.0 }
+        SchedulerConfig {
+            pack: 1.0,
+            balance: 0.5,
+            spread: 1.0,
+        }
     }
 }
 
@@ -274,7 +280,10 @@ impl Profile {
     }
 
     fn weight(&self, replica: &Replica, node: &NodeInfo) -> f64 {
-        self.scorers.iter().map(|(s, w)| s.score(replica, node) * w).sum()
+        self.scorers
+            .iter()
+            .map(|(s, w)| s.score(replica, node) * w)
+            .sum()
     }
 }
 
@@ -285,11 +294,24 @@ mod tests {
     fn cpu_nodes(specs: &[(&str, f64)]) -> Vec<NodeInfo> {
         specs
             .iter()
-            .map(|(n, cpu)| NodeInfo::new(n.to_string(), BTreeMap::new(), Load { cpu: *cpu, mem: u64::MAX }))
+            .map(|(n, cpu)| {
+                NodeInfo::new(
+                    n.to_string(),
+                    BTreeMap::new(),
+                    Load {
+                        cpu: *cpu,
+                        mem: u64::MAX,
+                    },
+                )
+            })
             .collect()
     }
     fn replica<'a>(app: &'a str, cpu: f64, sel: &'a BTreeMap<String, String>) -> Replica<'a> {
-        Replica { app, req: Load { cpu, mem: 0 }, selector: sel }
+        Replica {
+            app,
+            req: Load { cpu, mem: 0 },
+            selector: sel,
+        }
     }
     fn cluster_util(ns: &[NodeInfo]) -> f64 {
         if ns.is_empty() {
@@ -303,9 +325,15 @@ mod tests {
         let empty = BTreeMap::new();
         let cfg = SchedulerConfig::default();
         let mut ns = cpu_nodes(&[("a", 1.0)]);
-        assert!(cfg.profile(0.0).pick(&replica("x", 1.0, &empty), &ns).is_some());
+        assert!(cfg
+            .profile(0.0)
+            .pick(&replica("x", 1.0, &empty), &ns)
+            .is_some());
         ns[0].place("x", Load { cpu: 1.0, mem: 0 }); // now full
-        assert!(cfg.profile(1.0).pick(&replica("x", 1.0, &empty), &ns).is_none());
+        assert!(cfg
+            .profile(1.0)
+            .pick(&replica("x", 1.0, &empty), &ns)
+            .is_none());
     }
 
     #[test]
@@ -316,8 +344,14 @@ mod tests {
         let cfg = SchedulerConfig::default();
         let mut ns = cpu_nodes(&[("a", 10.0), ("b", 10.0)]);
         ns[0].place("other", Load { cpu: 5.0, mem: 0 }); // node a half-full with a different app
-        let i = cfg.profile(cluster_util(&ns)).pick(&replica("web", 1.0, &empty), &ns).unwrap();
-        assert_eq!(ns[i].name, "a", "packs onto the already-used node to free whole nodes");
+        let i = cfg
+            .profile(cluster_util(&ns))
+            .pick(&replica("web", 1.0, &empty), &ns)
+            .unwrap();
+        assert_eq!(
+            ns[i].name, "a",
+            "packs onto the already-used node to free whole nodes"
+        );
     }
 
     #[test]
@@ -328,7 +362,10 @@ mod tests {
         let mut ns = cpu_nodes(&[("a", 10.0), ("b", 10.0), ("c", 10.0)]);
         for _ in 0..3 {
             let u = cluster_util(&ns);
-            let i = cfg.profile(u).pick(&replica("web", 1.0, &empty), &ns).unwrap();
+            let i = cfg
+                .profile(u)
+                .pick(&replica("web", 1.0, &empty), &ns)
+                .unwrap();
             ns[i].place("web", Load { cpu: 1.0, mem: 0 });
         }
         assert_eq!(
@@ -343,7 +380,11 @@ mod tests {
         // A cpu-heavy replica prefers the node that is (relatively) memory-heavy, keeping
         // both nodes' cpu/mem balanced rather than maxing one resource on one node.
         let empty = BTreeMap::new();
-        let cfg = SchedulerConfig { pack: 0.0, balance: 1.0, spread: 0.0 };
+        let cfg = SchedulerConfig {
+            pack: 0.0,
+            balance: 1.0,
+            spread: 0.0,
+        };
         let mut a = NodeInfo::new("a".into(), BTreeMap::new(), Load { cpu: 10.0, mem: 10 });
         a.used = Load { cpu: 0.0, mem: 8 }; // mem-heavy already
         let mut b = NodeInfo::new("b".into(), BTreeMap::new(), Load { cpu: 10.0, mem: 10 });
@@ -351,9 +392,16 @@ mod tests {
         let ns = vec![a, b];
         // a cpu-heavy request: placing it on the cpu-heavy node b would strand memory;
         // balance prefers the mem-heavy node a (evens both out).
-        let r = Replica { app: "x", req: Load { cpu: 2.0, mem: 0 }, selector: &empty };
+        let r = Replica {
+            app: "x",
+            req: Load { cpu: 2.0, mem: 0 },
+            selector: &empty,
+        };
         let i = cfg.profile(cluster_util(&ns)).pick(&r, &ns).unwrap();
-        assert_eq!(ns[i].name, "a", "balance keeps cpu/mem even instead of fragmenting");
+        assert_eq!(
+            ns[i].name, "a",
+            "balance keeps cpu/mem even instead of fragmenting"
+        );
     }
 
     #[test]
@@ -372,7 +420,10 @@ mod tests {
         let r = replica("web", 1.0, &empty);
         // roomy: prefer the empty node b (availability). full: the gap narrows toward a.
         let roomy_pick = roomy.pick(&r, &ns).unwrap();
-        assert_eq!(ns[roomy_pick].name, "b", "with room, spread the app to the empty node");
+        assert_eq!(
+            ns[roomy_pick].name, "b",
+            "with room, spread the app to the empty node"
+        );
         // sanity: the full profile still returns a feasible node
         assert!(full.pick(&r, &ns).is_some());
     }
@@ -384,7 +435,10 @@ mod tests {
         let cfg = SchedulerConfig::default();
         let mut ns = cpu_nodes(&[("a", 10.0), ("b", 10.0)]);
         ns[1].labels.insert("gpu".to_string(), "true".to_string());
-        let i = cfg.profile(0.0).pick(&replica("mlx", 1.0, &sel), &ns).unwrap();
+        let i = cfg
+            .profile(0.0)
+            .pick(&replica("mlx", 1.0, &sel), &ns)
+            .unwrap();
         assert_eq!(ns[i].name, "b", "only the gpu node is feasible");
     }
 
@@ -392,15 +446,25 @@ mod tests {
     fn pack_weight_tunes_consolidation() {
         // Cranking pack (and dropping spread) consolidates an App's own replicas too.
         let empty = BTreeMap::new();
-        let cfg = SchedulerConfig { pack: 1.0, balance: 0.0, spread: 0.0 };
+        let cfg = SchedulerConfig {
+            pack: 1.0,
+            balance: 0.0,
+            spread: 0.0,
+        };
         let mut ns = cpu_nodes(&[("a", 10.0), ("b", 10.0)]);
         for _ in 0..3 {
             let u = cluster_util(&ns);
-            let i = cfg.profile(u).pick(&replica("batch", 1.0, &empty), &ns).unwrap();
+            let i = cfg
+                .profile(u)
+                .pick(&replica("batch", 1.0, &empty), &ns)
+                .unwrap();
             ns[i].place("batch", Load { cpu: 1.0, mem: 0 });
         }
         let (a, b) = (ns[0].replicas, ns[1].replicas);
-        assert!((a, b) == (3, 0) || (a, b) == (0, 3), "pack-only stacks onto one node: {a}/{b}");
+        assert!(
+            (a, b) == (3, 0) || (a, b) == (0, 3),
+            "pack-only stacks onto one node: {a}/{b}"
+        );
     }
 
     #[test]

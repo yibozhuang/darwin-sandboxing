@@ -100,7 +100,10 @@ impl NetManager {
                 let hosts = self.used_hosts.entry(nref.network.clone()).or_default();
                 let host = (2u8..=254).find(|h| !hosts.contains(h)).unwrap_or(2);
                 hosts.insert(host);
-                ips.insert(nref.network.clone(), format!("{}.{host}", cidr_prefix(&nref.cidr)));
+                ips.insert(
+                    nref.network.clone(),
+                    format!("{}.{host}", cidr_prefix(&nref.cidr)),
+                );
             }
             self.assignments.insert(
                 sandbox.clone(),
@@ -121,9 +124,16 @@ impl NetManager {
     pub fn pf_rules(&self) -> String {
         let mut s = String::new();
         for a in self.assignments.values() {
-            s.push_str(&format!("block drop out from any to {NET_BLOCK} user {}\n", a.uid));
+            s.push_str(&format!(
+                "block drop out from any to {NET_BLOCK} user {}\n",
+                a.uid
+            ));
             for ip in a.ips.values() {
-                s.push_str(&format!("pass out from any to {} user {}\n", net24_of(ip), a.uid));
+                s.push_str(&format!(
+                    "pass out from any to {} user {}\n",
+                    net24_of(ip),
+                    a.uid
+                ));
             }
         }
         s
@@ -136,8 +146,11 @@ impl NetManager {
             return Ok(());
         }
         // Current desired accounts + aliases.
-        let cur_accounts: BTreeSet<String> =
-            self.assignments.values().map(|a| a.account.clone()).collect();
+        let cur_accounts: BTreeSet<String> = self
+            .assignments
+            .values()
+            .map(|a| a.account.clone())
+            .collect();
         let cur_ips: BTreeSet<String> = self
             .assignments
             .values()
@@ -202,15 +215,25 @@ fn host_octet(ip: &str) -> Option<u8> {
 /// a no-op otherwise.
 pub fn install_resolver(dns_addr: &str) {
     if !keg::network::is_root() {
-        tracing::warn!("not root; skipping /etc/resolver/fleet (sandboxes won't auto-resolve *.fleet)");
+        tracing::warn!(
+            "not root; skipping /etc/resolver/fleet (sandboxes won't auto-resolve *.fleet)"
+        );
         return;
     }
     let Some((ip, port)) = dns_addr.rsplit_once(':') else {
         return;
     };
     let _ = std::fs::create_dir_all("/etc/resolver");
-    if std::fs::write("/etc/resolver/fleet", format!("nameserver {ip}\nport {port}\n")).is_ok() {
-        tracing::info!(dns = dns_addr, "installed /etc/resolver/fleet (*.fleet -> cluster DNS)");
+    if std::fs::write(
+        "/etc/resolver/fleet",
+        format!("nameserver {ip}\nport {port}\n"),
+    )
+    .is_ok()
+    {
+        tracing::info!(
+            dns = dns_addr,
+            "installed /etc/resolver/fleet (*.fleet -> cluster DNS)"
+        );
     }
 }
 
@@ -244,8 +267,14 @@ fn ensure_account(account: &str, uid: u32) {
     let _ = run("dscl", &[".", "-create", &path]);
     let _ = run("dscl", &[".", "-create", &path, "UniqueID", &u]);
     let _ = run("dscl", &[".", "-create", &path, "PrimaryGroupID", "20"]);
-    let _ = run("dscl", &[".", "-create", &path, "UserShell", "/usr/bin/false"]);
-    let _ = run("dscl", &[".", "-create", &path, "NFSHomeDirectory", "/var/empty"]);
+    let _ = run(
+        "dscl",
+        &[".", "-create", &path, "UserShell", "/usr/bin/false"],
+    );
+    let _ = run(
+        "dscl",
+        &[".", "-create", &path, "NFSHomeDirectory", "/var/empty"],
+    );
 }
 
 #[cfg(test)]
@@ -272,7 +301,10 @@ mod tests {
         let mut m = NetManager::new();
         let mut desired = BTreeMap::new();
         desired.insert("web-0".to_string(), vec![nref("frontend", 1)]);
-        desired.insert("api-0".to_string(), vec![nref("frontend", 1), nref("backend", 2)]);
+        desired.insert(
+            "api-0".to_string(),
+            vec![nref("frontend", 1), nref("backend", 2)],
+        );
         m.reconcile_alloc(&desired);
 
         let web = m.assignment("web-0").unwrap().clone();
@@ -280,7 +312,10 @@ mod tests {
         assert_ne!(web.uid, api.uid, "distinct uids");
         assert!(web.ips["frontend"].starts_with("127.30.1."));
         assert_eq!(api.ips.len(), 2, "api is on two networks");
-        assert_ne!(web.ips["frontend"], api.ips["frontend"], "distinct IPs on the shared network");
+        assert_ne!(
+            web.ips["frontend"], api.ips["frontend"],
+            "distinct IPs on the shared network"
+        );
 
         // stable across reconciles
         m.reconcile_alloc(&desired);
@@ -302,7 +337,9 @@ mod tests {
         m.reconcile_alloc(&desired);
         let uid = m.assignment("web-0").unwrap().uid;
         let rules = m.pf_rules();
-        assert!(rules.contains(&format!("block drop out from any to 127.30.0.0/16 user {uid}")));
+        assert!(rules.contains(&format!(
+            "block drop out from any to 127.30.0.0/16 user {uid}"
+        )));
         assert!(rules.contains(&format!("pass out from any to 127.30.1.0/24 user {uid}")));
         // no allowance for other networks
         assert!(!rules.contains("127.30.2.0/24"));

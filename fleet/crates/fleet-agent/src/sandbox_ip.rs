@@ -98,7 +98,9 @@ fn host_octet(ip: &str) -> Option<u8> {
 
 fn alias(ip: &str, add: bool) -> std::io::Result<std::process::ExitStatus> {
     let mut c = Command::new("ifconfig");
-    c.arg("lo0").arg(if add { "alias" } else { "-alias" }).arg(ip);
+    c.arg("lo0")
+        .arg(if add { "alias" } else { "-alias" })
+        .arg(ip);
     if add {
         c.arg("up");
     }

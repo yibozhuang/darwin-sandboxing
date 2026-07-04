@@ -270,7 +270,11 @@ pub fn read_effective_file(
         let mut ar = tar::Archive::new(dec);
         for entry in ar.entries()? {
             let mut e = entry?;
-            let path = e.path()?.to_string_lossy().trim_start_matches("./").to_string();
+            let path = e
+                .path()?
+                .to_string_lossy()
+                .trim_start_matches("./")
+                .to_string();
             if path == wanted {
                 let mut buf = Vec::new();
                 e.read_to_end(&mut buf)?;

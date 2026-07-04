@@ -11,9 +11,9 @@ pub mod dns;
 pub mod events;
 pub mod liveness;
 pub mod metrics;
-pub mod openapi;
 pub mod namespace;
 pub mod network;
+pub mod openapi;
 pub mod placement;
 pub mod raft;
 pub mod scheduler;
@@ -82,7 +82,8 @@ struct Heartbeat {
 
 /// Record a node heartbeat in memory (never the durable store).
 async fn heartbeat(State(st): State<ApiState>, Json(hb): Json<Heartbeat>) -> impl IntoResponse {
-    st.liveness.record(&hb.node, hb.sandbox_count, hb.sandbox_ips, hb.ready);
+    st.liveness
+        .record(&hb.node, hb.sandbox_count, hb.sandbox_ips, hb.ready);
     StatusCode::OK
 }
 
@@ -120,20 +121,38 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
-    pub fn new(admin: impl IntoIterator<Item = String>, viewer: impl IntoIterator<Item = String>) -> Self {
+    pub fn new(
+        admin: impl IntoIterator<Item = String>,
+        viewer: impl IntoIterator<Item = String>,
+    ) -> Self {
         let mut cfg = AuthConfig::default();
         for t in admin {
-            cfg.tokens.insert(t, Principal { role: Role::Admin, namespace: None });
+            cfg.tokens.insert(
+                t,
+                Principal {
+                    role: Role::Admin,
+                    namespace: None,
+                },
+            );
         }
         for t in viewer {
-            cfg.tokens.entry(t).or_insert(Principal { role: Role::Viewer, namespace: None });
+            cfg.tokens.entry(t).or_insert(Principal {
+                role: Role::Viewer,
+                namespace: None,
+            });
         }
         cfg
     }
     /// Add a namespace-scoped admin token (a tenant): full read/write, but only within
     /// `namespace`; every other namespace (and cluster-wide ops) is forbidden.
     pub fn with_ns_token(mut self, namespace: impl Into<String>, token: impl Into<String>) -> Self {
-        self.tokens.insert(token.into(), Principal { role: Role::Admin, namespace: Some(namespace.into()) });
+        self.tokens.insert(
+            token.into(),
+            Principal {
+                role: Role::Admin,
+                namespace: Some(namespace.into()),
+            },
+        );
         self
     }
     pub fn is_empty(&self) -> bool {
@@ -143,7 +162,13 @@ impl AuthConfig {
     /// Pure authorization decision. `target` is the namespace the request addresses
     /// (`None` = cluster-wide / all-namespaces). Open paths always allow; otherwise the
     /// principal's role + namespace scope decide.
-    fn decide(&self, path: &str, is_get: bool, token: Option<&str>, target: Option<&str>) -> AuthOutcome {
+    fn decide(
+        &self,
+        path: &str,
+        is_get: bool,
+        token: Option<&str>,
+        target: Option<&str>,
+    ) -> AuthOutcome {
         if is_open_path(path) {
             return AuthOutcome::Allow;
         }
@@ -269,9 +294,11 @@ async fn auth(
     match cfg.decide(&path, is_get, token.as_deref(), target.as_deref()) {
         AuthOutcome::Allow => next.run(req).await,
         AuthOutcome::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-        AuthOutcome::Forbidden => {
-            (StatusCode::FORBIDDEN, "forbidden: not permitted for this token/namespace").into_response()
-        }
+        AuthOutcome::Forbidden => (
+            StatusCode::FORBIDDEN,
+            "forbidden: not permitted for this token/namespace",
+        )
+            .into_response(),
     }
 }
 
@@ -284,32 +311,96 @@ async fn list_kinds() -> impl IntoResponse {
 /// Prometheus text-format metrics — cluster-wide gauges from the store. Open (like
 /// `/healthz`) so scrapers don't need a token; only aggregate counts, no payloads.
 async fn metrics(State(st): State<ApiState>) -> impl IntoResponse {
-    let apps = st.store.list("App", None).await.map(|l| l.items).unwrap_or_default();
-    let nodes = st.store.list("Node", None).await.map(|l| l.items).unwrap_or_default();
-    let services = st.store.list("Service", None).await.map(|l| l.items.len()).unwrap_or(0);
-    let events = st.store.list("Event", None).await.map(|l| l.items.len()).unwrap_or(0);
+    let apps = st
+        .store
+        .list("App", None)
+        .await
+        .map(|l| l.items)
+        .unwrap_or_default();
+    let nodes = st
+        .store
+        .list("Node", None)
+        .await
+        .map(|l| l.items)
+        .unwrap_or_default();
+    let services = st
+        .store
+        .list("Service", None)
+        .await
+        .map(|l| l.items.len())
+        .unwrap_or(0);
+    let events = st
+        .store
+        .list("Event", None)
+        .await
+        .map(|l| l.items.len())
+        .unwrap_or(0);
 
-    let ready = nodes.iter().filter(|n| n.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false)).count();
+    let ready = nodes
+        .iter()
+        .filter(|n| {
+            n.status
+                .get("ready")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+        .count();
     let sandboxes: u64 = st.liveness.total_sandboxes();
-    let desired: u64 = apps.iter().filter_map(|a| a.status.get("replicas").and_then(|v| v.as_u64())).sum();
-    let running: u64 = apps.iter().filter_map(|a| a.status.get("readyReplicas").and_then(|v| v.as_u64())).sum();
+    let desired: u64 = apps
+        .iter()
+        .filter_map(|a| a.status.get("replicas").and_then(|v| v.as_u64()))
+        .sum();
+    let running: u64 = apps
+        .iter()
+        .filter_map(|a| a.status.get("readyReplicas").and_then(|v| v.as_u64()))
+        .sum();
     // Replicas the scheduler couldn't place (no fitting/ready node) — a key health signal.
     let pending = desired.saturating_sub(running);
 
     let mut b = String::new();
     let g = |b: &mut String, name: &str, help: &str, v: u64| {
-        b.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n"));
+        b.push_str(&format!(
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n"
+        ));
     };
     g(&mut b, "fleet_apps", "Number of Apps", apps.len() as u64);
-    g(&mut b, "fleet_services", "Number of Services", services as u64);
+    g(
+        &mut b,
+        "fleet_services",
+        "Number of Services",
+        services as u64,
+    );
     g(&mut b, "fleet_events", "Number of Events", events as u64);
-    g(&mut b, "fleet_replicas_desired", "Desired App replicas", desired);
-    g(&mut b, "fleet_replicas_ready", "Placed/ready App replicas", running);
-    g(&mut b, "fleet_replicas_pending", "Desired replicas not yet placed", pending);
-    g(&mut b, "fleet_sandboxes", "Running sandboxes across nodes", sandboxes);
+    g(
+        &mut b,
+        "fleet_replicas_desired",
+        "Desired App replicas",
+        desired,
+    );
+    g(
+        &mut b,
+        "fleet_replicas_ready",
+        "Placed/ready App replicas",
+        running,
+    );
+    g(
+        &mut b,
+        "fleet_replicas_pending",
+        "Desired replicas not yet placed",
+        pending,
+    );
+    g(
+        &mut b,
+        "fleet_sandboxes",
+        "Running sandboxes across nodes",
+        sandboxes,
+    );
     b.push_str("# HELP fleet_nodes Nodes by readiness\n# TYPE fleet_nodes gauge\n");
     b.push_str(&format!("fleet_nodes{{state=\"ready\"}} {ready}\n"));
-    b.push_str(&format!("fleet_nodes{{state=\"notready\"}} {}\n", nodes.len() - ready));
+    b.push_str(&format!(
+        "fleet_nodes{{state=\"notready\"}} {}\n",
+        nodes.len() - ready
+    ));
     crate::metrics::render_http(&mut b);
     ([("content-type", "text/plain; version=0.0.4")], b)
 }
@@ -479,14 +570,32 @@ mod tests {
         // open path: always allowed, even without a token
         assert_eq!(cfg.decide("/healthz", true, None, n), AuthOutcome::Allow);
         // guarded path, no/unknown token -> unauthorized
-        assert_eq!(cfg.decide("/api/v1/apps", true, None, n), AuthOutcome::Unauthorized);
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("nope"), n), AuthOutcome::Unauthorized);
+        assert_eq!(
+            cfg.decide("/api/v1/apps", true, None, n),
+            AuthOutcome::Unauthorized
+        );
+        assert_eq!(
+            cfg.decide("/api/v1/apps", true, Some("nope"), n),
+            AuthOutcome::Unauthorized
+        );
         // admin may read and write
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("admin-tok"), n), AuthOutcome::Allow);
-        assert_eq!(cfg.decide("/api/v1/apps", false, Some("admin-tok"), n), AuthOutcome::Allow);
+        assert_eq!(
+            cfg.decide("/api/v1/apps", true, Some("admin-tok"), n),
+            AuthOutcome::Allow
+        );
+        assert_eq!(
+            cfg.decide("/api/v1/apps", false, Some("admin-tok"), n),
+            AuthOutcome::Allow
+        );
         // viewer may read but not write
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("view-tok"), n), AuthOutcome::Allow);
-        assert_eq!(cfg.decide("/api/v1/apps", false, Some("view-tok"), n), AuthOutcome::Forbidden);
+        assert_eq!(
+            cfg.decide("/api/v1/apps", true, Some("view-tok"), n),
+            AuthOutcome::Allow
+        );
+        assert_eq!(
+            cfg.decide("/api/v1/apps", false, Some("view-tok"), n),
+            AuthOutcome::Forbidden
+        );
     }
 
     #[test]
@@ -495,21 +604,60 @@ mod tests {
             .with_ns_token("team-a", "a-tok")
             .with_ns_token("team-b", "b-tok");
         // tenant A: full access within team-a (read + write)
-        assert_eq!(cfg.decide("/api/v1/apps/team-a/web", true, Some("a-tok"), Some("team-a")), AuthOutcome::Allow);
-        assert_eq!(cfg.decide("/api/v1/apps/team-a", false, Some("a-tok"), Some("team-a")), AuthOutcome::Allow);
+        assert_eq!(
+            cfg.decide(
+                "/api/v1/apps/team-a/web",
+                true,
+                Some("a-tok"),
+                Some("team-a")
+            ),
+            AuthOutcome::Allow
+        );
+        assert_eq!(
+            cfg.decide("/api/v1/apps/team-a", false, Some("a-tok"), Some("team-a")),
+            AuthOutcome::Allow
+        );
         // tenant A into team-b -> forbidden
-        assert_eq!(cfg.decide("/api/v1/apps/team-b/web", true, Some("a-tok"), Some("team-b")), AuthOutcome::Forbidden);
+        assert_eq!(
+            cfg.decide(
+                "/api/v1/apps/team-b/web",
+                true,
+                Some("a-tok"),
+                Some("team-b")
+            ),
+            AuthOutcome::Forbidden
+        );
         // tenant A on a cluster-wide (all-namespaces) op -> forbidden
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("a-tok"), None), AuthOutcome::Forbidden);
+        assert_eq!(
+            cfg.decide("/api/v1/apps", true, Some("a-tok"), None),
+            AuthOutcome::Forbidden
+        );
         // cluster admin still reaches any namespace
-        assert_eq!(cfg.decide("/api/v1/apps/team-b/web", false, Some("admin"), Some("team-b")), AuthOutcome::Allow);
+        assert_eq!(
+            cfg.decide(
+                "/api/v1/apps/team-b/web",
+                false,
+                Some("admin"),
+                Some("team-b")
+            ),
+            AuthOutcome::Allow
+        );
     }
 
     #[test]
     fn target_namespace_from_path_and_query() {
-        assert_eq!(target_namespace("/api/v1/apps/team-a/web", None).as_deref(), Some("team-a"));
-        assert_eq!(target_namespace("/api/v1/apps/team-a", None).as_deref(), Some("team-a"));
-        assert_eq!(target_namespace("/api/v1/apps", Some("namespace=team-a")).as_deref(), Some("team-a"));
+        assert_eq!(
+            target_namespace("/api/v1/apps/team-a/web", None).as_deref(),
+            Some("team-a")
+        );
+        assert_eq!(
+            target_namespace("/api/v1/apps/team-a", None).as_deref(),
+            Some("team-a")
+        );
+        assert_eq!(
+            target_namespace("/api/v1/apps", Some("namespace=team-a")).as_deref(),
+            Some("team-a")
+        );
         assert_eq!(target_namespace("/api/v1/apps", None), None);
     }
 

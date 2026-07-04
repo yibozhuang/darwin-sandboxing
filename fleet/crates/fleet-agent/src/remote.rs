@@ -40,7 +40,11 @@ impl RemoteStore {
     /// A poll-only store over a caller-provided (shared) HTTP agent — lets many agents
     /// in one process share a connection pool instead of one pool each (scale testing).
     pub fn polling_with(server: &str, agent: ureq::Agent) -> Self {
-        RemoteStore { base: server.trim_end_matches('/').to_string(), agent, poll_only: true }
+        RemoteStore {
+            base: server.trim_end_matches('/').to_string(),
+            agent,
+            poll_only: true,
+        }
     }
 }
 
@@ -82,7 +86,8 @@ impl Store for RemoteStore {
         let (base, p) = (self.base.clone(), plural(&obj.kind)?);
         let agent = self.agent.clone();
         block(move || {
-            agent.post(&format!("{base}/api/v1/{p}"))
+            agent
+                .post(&format!("{base}/api/v1/{p}"))
                 .send_json(&obj)
                 .map_err(map_err)?
                 .into_json()
@@ -96,7 +101,8 @@ impl Store for RemoteStore {
         let (ns, name) = (namespace.to_string(), name.to_string());
         let agent = self.agent.clone();
         block(move || {
-            agent.get(&format!("{base}/api/v1/{p}/{ns}/{name}"))
+            agent
+                .get(&format!("{base}/api/v1/{p}/{ns}/{name}"))
                 .call()
                 .map_err(map_err)?
                 .into_json()
@@ -114,7 +120,8 @@ impl Store for RemoteStore {
             if let Some(n) = ns {
                 url.push_str(&format!("?namespace={n}"));
             }
-            agent.get(&url)
+            agent
+                .get(&url)
                 .call()
                 .map_err(map_err)?
                 .into_json()
@@ -128,7 +135,8 @@ impl Store for RemoteStore {
         let (ns, name) = (obj.metadata.namespace.clone(), obj.metadata.name.clone());
         let agent = self.agent.clone();
         block(move || {
-            agent.put(&format!("{base}/api/v1/{p}/{ns}/{name}"))
+            agent
+                .put(&format!("{base}/api/v1/{p}/{ns}/{name}"))
                 .send_json(&obj)
                 .map_err(map_err)?
                 .into_json()
@@ -142,7 +150,8 @@ impl Store for RemoteStore {
         let (ns, name) = (namespace.to_string(), name.to_string());
         let agent = self.agent.clone();
         block(move || {
-            agent.delete(&format!("{base}/api/v1/{p}/{ns}/{name}"))
+            agent
+                .delete(&format!("{base}/api/v1/{p}/{ns}/{name}"))
                 .call()
                 .map_err(map_err)?
                 .into_json()

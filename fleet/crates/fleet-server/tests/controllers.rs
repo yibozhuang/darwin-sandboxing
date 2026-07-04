@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 /// Poll an async predicate until true or a timeout.
@@ -34,7 +37,12 @@ async fn controllers_reconcile_an_app_end_to_end() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
     let live = Liveness::default();
     let tick = Duration::from_millis(60);
-    tokio::spawn(scheduler::run(store.clone(), live.clone(), tick, Default::default()));
+    tokio::spawn(scheduler::run(
+        store.clone(),
+        live.clone(),
+        tick,
+        Default::default(),
+    ));
     tokio::spawn(service::run(store.clone(), live.clone(), tick));
     tokio::spawn(network::run(store.clone(), tick));
     tokio::spawn(subnet::run(store.clone(), tick));
@@ -62,9 +70,11 @@ async fn controllers_reconcile_an_app_end_to_end() {
         eventually(|| {
             let s = s.clone();
             async move {
-                s.get("App", "default", "web").await.ok()
-                    .and_then(|a| a.status.get("placement").and_then(|p| p.as_object().map(|m| m.len())))
-                    == Some(2)
+                s.get("App", "default", "web").await.ok().and_then(|a| {
+                    a.status
+                        .get("placement")
+                        .and_then(|p| p.as_object().map(|m| m.len()))
+                }) == Some(2)
             }
         })
         .await,
@@ -76,7 +86,12 @@ async fn controllers_reconcile_an_app_end_to_end() {
     assert!(
         eventually(|| {
             let s = s.clone();
-            async move { s.get("Node", "default", "node-a").await.ok().is_some_and(|n| n.status.get("subnet").is_some()) }
+            async move {
+                s.get("Node", "default", "node-a")
+                    .await
+                    .ok()
+                    .is_some_and(|n| n.status.get("subnet").is_some())
+            }
         })
         .await,
         "subnet assigned to node"
@@ -87,7 +102,12 @@ async fn controllers_reconcile_an_app_end_to_end() {
     assert!(
         eventually(|| {
             let s = s.clone();
-            async move { s.get("Network", "default", "net1").await.ok().is_some_and(|n| n.status.get("cidr").is_some()) }
+            async move {
+                s.get("Network", "default", "net1")
+                    .await
+                    .ok()
+                    .is_some_and(|n| n.status.get("cidr").is_some())
+            }
         })
         .await,
         "network cidr assigned"
@@ -97,7 +117,11 @@ async fn controllers_reconcile_an_app_end_to_end() {
     live.record(
         "node-a",
         2,
-        [("web-0".to_string(), "100.64.0.2".to_string()), ("web-1".to_string(), "100.64.0.3".to_string())].into(),
+        [
+            ("web-0".to_string(), "100.64.0.2".to_string()),
+            ("web-1".to_string(), "100.64.0.3".to_string()),
+        ]
+        .into(),
         ["web-0".to_string(), "web-1".to_string()].into(),
     );
 
@@ -107,8 +131,14 @@ async fn controllers_reconcile_an_app_end_to_end() {
         eventually(|| {
             let s = s.clone();
             async move {
-                s.get("Service", "default", "web").await.ok()
-                    .and_then(|svc| svc.status.get("endpoints").and_then(|e| e.as_array().map(|a| a.len())))
+                s.get("Service", "default", "web")
+                    .await
+                    .ok()
+                    .and_then(|svc| {
+                        svc.status
+                            .get("endpoints")
+                            .and_then(|e| e.as_array().map(|a| a.len()))
+                    })
                     .unwrap_or(0)
                     == 2
             }

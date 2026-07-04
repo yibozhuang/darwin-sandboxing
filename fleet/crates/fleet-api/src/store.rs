@@ -295,7 +295,10 @@ mod tests {
         let s2 = MemoryStore::open(path.clone());
         let list = s2.list("App", None).await.unwrap();
         assert_eq!(list.items.len(), 2, "objects survived a restart");
-        assert_eq!(s2.get("App", "default", "api").await.unwrap().spec["image"], "api:1");
+        assert_eq!(
+            s2.get("App", "default", "api").await.unwrap().spec["image"],
+            "api:1"
+        );
         assert!(list.resource_version >= 3, "revision counter persisted");
         // a new mutation continues from the persisted revision (monotonic)
         let n = s2.create(Object::new("App", "third")).await.unwrap();

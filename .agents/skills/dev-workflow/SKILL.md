@@ -13,21 +13,21 @@ Pure-Rust cargo workspace: `dsbx`, `keg`, `fleet/crates/{fleet-api,fleet-server,
 ```sh
 make release   # cargo build --workspace --release -> target/release/{dsbx,keg,fleet}
 make test      # cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings   # must be clean
+make fmt       # apply rustfmt (standard style)
+make lint      # clippy -D warnings + cargo fmt --check
 make verify-root  # dsbx/keg tests that need root (Seatbelt/pf/aliases)
 make openapi   # regenerate fleet/docs/openapi.yaml from the code
 ```
 
 For a fast inner loop, build/test a single crate: `cargo build -p fleet-agent`, `cargo test -p fleet-server`.
 
-**The CI gate** (`.github/workflows/ci.yml`, run on PRs) is clippy `-D warnings` + `cargo test
---workspace` + a small scale smoke. The codebase is **hand-formatted**, not rustfmt-default, so
-`cargo fmt --check` (and `make lint`/`make check`) report diffs — CI does not run fmt, and you
-should not `cargo fmt` the tree.
+**The CI gate** (`.github/workflows/ci.yml`, run on PRs) is `cargo fmt --check` + clippy
+`-D warnings` + `cargo test --workspace` + a small scale smoke. The tree is kept rustfmt-clean
+(standard style) — run `make fmt` before committing.
 
 ## Before you finish a change
 
-1. `cargo test --workspace` green and `cargo clippy --workspace --all-targets -- -D warnings` clean.
+1. `cargo test --workspace` green, `cargo clippy --workspace --all-targets -- -D warnings` clean, and `make fmt` applied.
 2. If you changed a resource **schema** (any `fleet-api::kinds` type, e.g. `AppSpec`) or added/removed a built-in kind: run `make openapi` — a test (`committed_openapi_is_up_to_date`) fails otherwise. It is generated from the Rust types via schemars; do **not** hand-edit `openapi.yaml`.
 3. If you touched `fleet/examples/*`, the `examples` integration test applies every manifest — keep them valid.
 

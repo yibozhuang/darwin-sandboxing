@@ -25,12 +25,24 @@ pub struct RaftStore {
 
 fn store_err(e: CmdError) -> StoreError {
     match e {
-        CmdError::AlreadyExists { kind, namespace, name } => {
-            StoreError::AlreadyExists { kind, namespace, name }
-        }
-        CmdError::NotFound { kind, namespace, name } => {
-            StoreError::NotFound { kind, namespace, name }
-        }
+        CmdError::AlreadyExists {
+            kind,
+            namespace,
+            name,
+        } => StoreError::AlreadyExists {
+            kind,
+            namespace,
+            name,
+        },
+        CmdError::NotFound {
+            kind,
+            namespace,
+            name,
+        } => StoreError::NotFound {
+            kind,
+            namespace,
+            name,
+        },
         CmdError::Conflict(s) => StoreError::Conflict(s),
         CmdError::Invalid(s) => StoreError::Invalid(s),
     }
@@ -40,7 +52,10 @@ impl RaftStore {
     /// Build the Raft node. With `data_dir`, the log + state machine persist to disk
     /// (durable across a cold start); without it, both are in-memory (a restarted
     /// node re-syncs from a live quorum).
-    pub async fn new(id: NodeId, data_dir: Option<std::path::PathBuf>) -> anyhow::Result<Arc<Self>> {
+    pub async fn new(
+        id: NodeId,
+        data_dir: Option<std::path::PathBuf>,
+    ) -> anyhow::Result<Arc<Self>> {
         let config = Arc::new(
             Config {
                 cluster_name: "fleet".into(),
@@ -102,10 +117,17 @@ impl RaftStore {
     /// Runs on the leader (openraft forwards these membership writes if called on a
     /// follower).
     pub async fn join(&self, id: NodeId, addr: String, voter: bool) -> anyhow::Result<()> {
-        self.raft.add_learner(id, BasicNode::new(addr), true).await?;
+        self.raft
+            .add_learner(id, BasicNode::new(addr), true)
+            .await?;
         if voter {
-            let mut voters: BTreeSet<NodeId> =
-                self.raft.metrics().borrow().membership_config.voter_ids().collect();
+            let mut voters: BTreeSet<NodeId> = self
+                .raft
+                .metrics()
+                .borrow()
+                .membership_config
+                .voter_ids()
+                .collect();
             voters.insert(id);
             self.raft.change_membership(voters, false).await?;
         }
@@ -116,8 +138,13 @@ impl RaftStore {
     /// Remove a node from the voter set (graceful membership shrink). Runs on the
     /// leader; openraft forwards if called on a follower.
     pub async fn leave(&self, id: NodeId) -> anyhow::Result<()> {
-        let mut voters: BTreeSet<NodeId> =
-            self.raft.metrics().borrow().membership_config.voter_ids().collect();
+        let mut voters: BTreeSet<NodeId> = self
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .voter_ids()
+            .collect();
         voters.remove(&id);
         self.raft.change_membership(voters, false).await?;
         tracing::info!(id, "node removed from raft cluster");

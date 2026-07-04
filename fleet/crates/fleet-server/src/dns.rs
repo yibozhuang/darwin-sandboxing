@@ -80,7 +80,11 @@ async fn handle(q: &[u8], store: &Arc<dyn Store>) -> Option<Vec<u8>> {
     }
     let (name, end) = read_name(q, 12)?;
     let qtype = u16::from_be_bytes([*q.get(end)?, *q.get(end + 1)?]);
-    let ips = if qtype == 1 { resolve(&name, store).await } else { vec![] };
+    let ips = if qtype == 1 {
+        resolve(&name, store).await
+    } else {
+        vec![]
+    };
 
     let mut r = Vec::with_capacity(64);
     r.extend_from_slice(&q[0..2]); // ID
@@ -117,7 +121,10 @@ mod tests {
 
         assert_eq!(
             resolve("web.fleet", &store).await,
-            vec!["10.0.0.1".parse::<Ipv4Addr>().unwrap(), "10.0.0.2".parse().unwrap()]
+            vec![
+                "10.0.0.1".parse::<Ipv4Addr>().unwrap(),
+                "10.0.0.2".parse().unwrap()
+            ]
         );
         assert_eq!(resolve("web.default.fleet", &store).await.len(), 2);
         assert!(resolve("nope.fleet", &store).await.is_empty());
@@ -128,7 +135,8 @@ mod tests {
     async fn builds_a_valid_dns_response() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let mut svc = Object::new("Service", "web");
-        svc.status = serde_json::json!({ "endpoints": [{ "replica": "web-0", "address": "10.0.0.5:80" }]});
+        svc.status =
+            serde_json::json!({ "endpoints": [{ "replica": "web-0", "address": "10.0.0.5:80" }]});
         store.create(svc).await.unwrap();
         // query for "web.fleet" A
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];

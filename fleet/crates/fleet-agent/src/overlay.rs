@@ -75,7 +75,10 @@ impl Overlay {
     pub fn set_peers(&self, peers: BTreeMap<String, SocketAddr>) {
         let mut table = BTreeMap::new();
         for (cidr, ep) in peers {
-            if let Some(net) = cidr.strip_suffix("/24").and_then(|b| b.parse::<Ipv4Addr>().ok()) {
+            if let Some(net) = cidr
+                .strip_suffix("/24")
+                .and_then(|b| b.parse::<Ipv4Addr>().ok())
+            {
                 table.insert(net24(net), ep);
             }
         }
@@ -114,10 +117,7 @@ impl Overlay {
 /// Build the peer table (subnet CIDR -> UDP endpoint) from the Node objects: every
 /// node *other than us* that advertises a subnet + overlay endpoint. This is the
 /// all-peers table; demand-peering (step 3c) filters it to nodes we actually talk to.
-pub fn peer_table(
-    nodes: &[fleet_api::Object],
-    my_name: &str,
-) -> BTreeMap<String, SocketAddr> {
+pub fn peer_table(nodes: &[fleet_api::Object], my_name: &str) -> BTreeMap<String, SocketAddr> {
     let mut peers = BTreeMap::new();
     for n in nodes {
         if n.metadata.name == my_name {
@@ -150,7 +150,10 @@ pub async fn run_overlay(store: Arc<dyn fleet_api::Store>, node: String, adverti
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
-    let gateway = subnet.strip_suffix(".0/24").map(|b| format!("{b}.1")).unwrap_or_default();
+    let gateway = subnet
+        .strip_suffix(".0/24")
+        .map(|b| format!("{b}.1"))
+        .unwrap_or_default();
 
     let overlay = match Overlay::new(&gateway, 0) {
         Ok(o) => Arc::new(o),
@@ -201,15 +204,20 @@ mod tests {
     fn peer_table_excludes_self_and_incomplete_nodes() {
         use fleet_api::Object;
         let mut a = Object::new("Node", "a");
-        a.status = serde_json::json!({ "subnet": "100.64.0.0/24", "overlay_endpoint": "10.0.0.1:9000" });
+        a.status =
+            serde_json::json!({ "subnet": "100.64.0.0/24", "overlay_endpoint": "10.0.0.1:9000" });
         let mut b = Object::new("Node", "b");
-        b.status = serde_json::json!({ "subnet": "100.64.1.0/24", "overlay_endpoint": "10.0.0.2:9000" });
+        b.status =
+            serde_json::json!({ "subnet": "100.64.1.0/24", "overlay_endpoint": "10.0.0.2:9000" });
         let mut c = Object::new("Node", "c"); // no endpoint yet -> excluded
         c.status = serde_json::json!({ "subnet": "100.64.2.0/24" });
 
         let peers = peer_table(&[a, b, c], "a"); // from a's perspective
         assert_eq!(peers.len(), 1, "only b (self excluded, c incomplete)");
-        assert_eq!(peers.get("100.64.1.0/24"), Some(&"10.0.0.2:9000".parse().unwrap()));
+        assert_eq!(
+            peers.get("100.64.1.0/24"),
+            Some(&"10.0.0.2:9000".parse().unwrap())
+        );
     }
 
     #[test]

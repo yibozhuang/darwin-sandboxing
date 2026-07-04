@@ -49,7 +49,9 @@ impl Fleet {
             let mut regs = Vec::new();
             for j in i..end {
                 let (leader, name) = (self.leader.clone(), node_name(j));
-                regs.push(tokio::task::spawn_blocking(move || register_retry(&leader, &name)));
+                regs.push(tokio::task::spawn_blocking(move || {
+                    register_retry(&leader, &name)
+                }));
             }
             for r in regs {
                 let _ = r.await;
@@ -78,12 +80,15 @@ impl Fleet {
     /// re-registration runs in parallel (on the blocking pool) so a large recovery
     /// doesn't trickle back one blocking call at a time.
     pub async fn recover(&mut self, n: usize) {
-        let idxs: Vec<usize> =
-            (0..n.min(self.handles.len())).filter(|&j| self.handles[j].is_none()).collect();
+        let idxs: Vec<usize> = (0..n.min(self.handles.len()))
+            .filter(|&j| self.handles[j].is_none())
+            .collect();
         let mut regs = Vec::new();
         for &j in &idxs {
             let (leader, name) = (self.leader.clone(), node_name(j));
-            regs.push(tokio::task::spawn_blocking(move || register_retry(&leader, &name)));
+            regs.push(tokio::task::spawn_blocking(move || {
+                register_retry(&leader, &name)
+            }));
         }
         for r in regs {
             let _ = r.await;

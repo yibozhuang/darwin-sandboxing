@@ -9,7 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn start_server() -> String {
@@ -22,9 +26,10 @@ async fn start_server() -> String {
     let base = format!("http://127.0.0.1:{port}");
     for _ in 0..200 {
         let b = base.clone();
-        let up = tokio::task::spawn_blocking(move || ureq::get(&format!("{b}/healthz")).call().is_ok())
-            .await
-            .unwrap();
+        let up =
+            tokio::task::spawn_blocking(move || ureq::get(&format!("{b}/healthz")).call().is_ok())
+                .await
+                .unwrap();
         if up {
             return base;
         }
@@ -34,7 +39,11 @@ async fn start_server() -> String {
 }
 
 fn app(name: &str, replicas: u32) -> Object {
-    Object::new("App", name).with_spec(&AppSpec { image: "web:1".into(), replicas, ..Default::default() })
+    Object::new("App", name).with_spec(&AppSpec {
+        image: "web:1".into(),
+        replicas,
+        ..Default::default()
+    })
 }
 
 #[tokio::test]
@@ -52,15 +61,24 @@ async fn remote_store_crud_and_error_mapping() {
     let mut u = got;
     u.spec["replicas"] = serde_json::json!(5);
     store.update(u).await.unwrap();
-    assert_eq!(store.get("App", "default", "web").await.unwrap().spec["replicas"], 5);
+    assert_eq!(
+        store.get("App", "default", "web").await.unwrap().spec["replicas"],
+        5
+    );
 
     // delete then get -> NotFound
     store.delete("App", "default", "web").await.unwrap();
-    assert!(matches!(store.get("App", "default", "web").await, Err(StoreError::NotFound { .. })));
+    assert!(matches!(
+        store.get("App", "default", "web").await,
+        Err(StoreError::NotFound { .. })
+    ));
 
     // duplicate create -> Conflict
     store.create(app("dup", 1)).await.unwrap();
-    assert!(matches!(store.create(app("dup", 1)).await, Err(StoreError::Conflict(_))));
+    assert!(matches!(
+        store.create(app("dup", 1)).await,
+        Err(StoreError::Conflict(_))
+    ));
 }
 
 #[tokio::test]
@@ -70,7 +88,9 @@ async fn register_node_creates_and_updates_node() {
 
     // first registration creates the Node
     let b = base.clone();
-    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.1").unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.1").unwrap())
+        .await
+        .unwrap();
     let n = store.get("Node", "default", "node-a").await.unwrap();
     assert_eq!(n.status["address"], "10.0.0.1");
 
@@ -79,10 +99,18 @@ async fn register_node_creates_and_updates_node() {
     cordoned.spec = serde_json::json!({ "unschedulable": true });
     store.update(cordoned).await.unwrap();
     let b = base.clone();
-    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.9").unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.9").unwrap())
+        .await
+        .unwrap();
     let after = store.get("Node", "default", "node-a").await.unwrap();
-    assert_eq!(after.status["address"], "10.0.0.9", "status updated on re-register");
-    assert_eq!(after.spec["unschedulable"], true, "cordon preserved across re-register");
+    assert_eq!(
+        after.status["address"], "10.0.0.9",
+        "status updated on re-register"
+    );
+    assert_eq!(
+        after.spec["unschedulable"], true,
+        "cordon preserved across re-register"
+    );
 }
 
 #[tokio::test]

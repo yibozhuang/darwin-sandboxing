@@ -7,10 +7,9 @@
 #[test]
 fn committed_openapi_is_up_to_date() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/openapi.yaml");
-    let committed: serde_json::Value = serde_norway::from_str(
-        &std::fs::read_to_string(path).expect("read docs/openapi.yaml"),
-    )
-    .expect("parse committed openapi.yaml");
+    let committed: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string(path).expect("read docs/openapi.yaml"))
+            .expect("parse committed openapi.yaml");
     let generated: serde_json::Value =
         serde_norway::from_str(&fleet_server::openapi::yaml()).expect("parse generated openapi");
 

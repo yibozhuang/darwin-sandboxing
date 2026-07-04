@@ -20,9 +20,12 @@ fn main() {
         let slice = out.join(format!("bindshim-{target}.dylib"));
         let ok = Command::new(&rustc)
             .args([
-                "--edition", "2021",
-                "--target", target,
-                "--crate-type", "cdylib",
+                "--edition",
+                "2021",
+                "--target",
+                target,
+                "--crate-type",
+                "cdylib",
                 "-Copt-level=z",
                 "-Cpanic=abort",
                 "-Cstrip=symbols",

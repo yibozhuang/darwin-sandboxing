@@ -61,7 +61,11 @@ pub async fn schedule(
     // value lives in Liveness, and /metrics reads it from there.
     for n in &all_nodes.items {
         let alive = is_live(n, now, live);
-        let stored_ready = n.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+        let stored_ready = n
+            .status
+            .get("ready")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let live_sc = live.beat(&n.metadata.name).map(|b| b.sandbox_count);
         if alive == stored_ready {
             continue;
@@ -98,17 +102,31 @@ pub async fn schedule(
         .iter()
         .filter(|n| ready_nodes.contains(&n.metadata.name) && !unschedulable(n))
         .map(|n| {
-            let cpu = n.status.get("cpu_cores").and_then(|v| v.as_f64()).filter(|c| *c > 0.0);
-            let mem = n.status.get("memory_bytes").and_then(|v| v.as_u64()).filter(|m| *m > 0);
+            let cpu = n
+                .status
+                .get("cpu_cores")
+                .and_then(|v| v.as_f64())
+                .filter(|c| *c > 0.0);
+            let mem = n
+                .status
+                .get("memory_bytes")
+                .and_then(|v| v.as_u64())
+                .filter(|m| *m > 0);
             NodeInfo::new(
                 n.metadata.name.clone(),
                 n.metadata.labels.clone(),
-                Load { cpu: cpu.unwrap_or(f64::MAX), mem: mem.unwrap_or(u64::MAX) },
+                Load {
+                    cpu: cpu.unwrap_or(f64::MAX),
+                    mem: mem.unwrap_or(u64::MAX),
+                },
             )
         })
         .collect();
-    let idx: BTreeMap<String, usize> =
-        infos.iter().enumerate().map(|(i, n)| (n.name.clone(), i)).collect();
+    let idx: BTreeMap<String, usize> = infos
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.name.clone(), i))
+        .collect();
 
     let apps = store.list("App", None).await?;
     let specs: Vec<AppSpec> = apps
@@ -118,7 +136,10 @@ pub async fn schedule(
         .collect();
     let requests: Vec<Load> = specs
         .iter()
-        .map(|s| Load { cpu: s.resources.cpu.unwrap_or(0.0), mem: s.resources.memory.unwrap_or(0) })
+        .map(|s| Load {
+            cpu: s.resources.cpu.unwrap_or(0.0),
+            mem: s.resources.memory.unwrap_or(0),
+        })
         .collect();
 
     // Pass 1: keep still-valid placements, accumulating their resource usage per node.
@@ -173,10 +194,18 @@ pub async fn schedule(
             if placements[i].contains_key(&replica) {
                 continue;
             }
-            let pending = Replica { app: name, req: requests[i], selector: &specs[i].placement };
+            let pending = Replica {
+                app: name,
+                req: requests[i],
+                selector: &specs[i].placement,
+            };
             // A node-selector may match only a few nodes; a random sample could miss them
             // all, so scan every node when a selector is set (the selector keeps it cheap).
-            let s = if specs[i].placement.is_empty() { sample } else { infos.len() };
+            let s = if specs[i].placement.is_empty() {
+                sample
+            } else {
+                infos.len()
+            };
             if let Some(j) = prof.pick_sampled(&pending, &infos, s, offset) {
                 infos[j].place(name, requests[i]);
                 placements[i].insert(replica, infos[j].name.clone());
@@ -188,15 +217,21 @@ pub async fn schedule(
     // Preemption: a still-unplaced replica of a higher-priority App may evict one
     // lower-priority replica to make room (the victim becomes pending and reschedules
     // elsewhere / waits). Single-victim, best-effort — enough for the common case.
-    let node_idx: BTreeMap<String, usize> =
-        infos.iter().enumerate().map(|(j, n)| (n.name.clone(), j)).collect();
+    let node_idx: BTreeMap<String, usize> = infos
+        .iter()
+        .enumerate()
+        .map(|(j, n)| (n.name.clone(), j))
+        .collect();
     // currently-placed replicas per node index: (priority, app_index, replica, request)
     let mut placed_on: BTreeMap<usize, Vec<(i32, usize, String, Load)>> = BTreeMap::new();
     for (ai, pl) in placements.iter().enumerate() {
         let prio = specs[ai].priority.unwrap_or(0);
         for (rep, node) in pl {
             if let Some(&j) = node_idx.get(node) {
-                placed_on.entry(j).or_default().push((prio, ai, rep.clone(), requests[ai]));
+                placed_on
+                    .entry(j)
+                    .or_default()
+                    .push((prio, ai, rep.clone(), requests[ai]));
             }
         }
     }
@@ -226,12 +261,14 @@ pub async fn schedule(
                 let free_cpu = infos[j].cap.cpu - infos[j].used.cpu;
                 let free_mem = infos[j].cap.mem.saturating_sub(infos[j].used.mem);
                 let victim = placed_on.get(&j).and_then(|vs| {
-                    vs.iter().enumerate().find_map(|(pos, (vp, vai, vrep, vreq))| {
-                        (*vp < prio
-                            && free_cpu + vreq.cpu >= requests[i].cpu
-                            && free_mem.saturating_add(vreq.mem) >= requests[i].mem)
-                            .then(|| (pos, *vai, vrep.clone(), *vreq))
-                    })
+                    vs.iter()
+                        .enumerate()
+                        .find_map(|(pos, (vp, vai, vrep, vreq))| {
+                            (*vp < prio
+                                && free_cpu + vreq.cpu >= requests[i].cpu
+                                && free_mem.saturating_add(vreq.mem) >= requests[i].mem)
+                                .then(|| (pos, *vai, vrep.clone(), *vreq))
+                        })
                 });
                 if let Some((vpos, vai, vrep, vreq)) = victim {
                     placements[vai].remove(&vrep);
@@ -240,7 +277,10 @@ pub async fn schedule(
                     placed_on.get_mut(&j).unwrap().remove(vpos);
                     infos[j].place(&name, requests[i]);
                     placements[i].insert(replica.clone(), infos[j].name.clone());
-                    placed_on.entry(j).or_default().push((prio, i, replica.clone(), requests[i]));
+                    placed_on
+                        .entry(j)
+                        .or_default()
+                        .push((prio, i, replica.clone(), requests[i]));
                     preemptions.push((vai, vrep, i));
                     break;
                 }
@@ -255,7 +295,10 @@ pub async fn schedule(
             "App",
             &apps.items[*vai].metadata.name,
             &apps.items[*vai].metadata.namespace,
-            &format!("replica {vrep} preempted by higher-priority {}", apps.items[*tai].metadata.name),
+            &format!(
+                "replica {vrep} preempted by higher-priority {}",
+                apps.items[*tai].metadata.name
+            ),
         )
         .await;
     }
@@ -305,7 +348,10 @@ pub async fn schedule(
                 "App",
                 &app.metadata.name,
                 &app.metadata.namespace,
-                &format!("placed {placed} replica(s) across {} node(s)", nodes.len().max(1)),
+                &format!(
+                    "placed {placed} replica(s) across {} node(s)",
+                    nodes.len().max(1)
+                ),
             )
             .await;
             changed += 1;
@@ -316,12 +362,18 @@ pub async fn schedule(
 
 /// Cordoned: `spec.unschedulable` — no new replicas placed here (existing kept).
 fn unschedulable(node: &Object) -> bool {
-    node.spec.get("unschedulable").and_then(|v| v.as_bool()).unwrap_or(false)
+    node.spec
+        .get("unschedulable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Draining: `spec.draining` — existing replicas are evicted (rescheduled off).
 fn draining(node: &Object) -> bool {
-    node.spec.get("draining").and_then(|v| v.as_bool()).unwrap_or(false)
+    node.spec
+        .get("draining")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 fn requests_replicas(app: &Object) -> u32 {
@@ -365,7 +417,8 @@ mod tests {
     async fn node(store: &Arc<dyn Store>, name: &str, ready: bool) {
         let mut n = Object::new("Node", name);
         // ready nodes get a fresh heartbeat; "not ready" test nodes get none.
-        n.status = serde_json::json!({ "ready": ready, "heartbeat": if ready { now_secs() } else { 0 } });
+        n.status =
+            serde_json::json!({ "ready": ready, "heartbeat": if ready { now_secs() } else { 0 } });
         store.create(n).await.unwrap();
     }
 
@@ -396,10 +449,15 @@ mod tests {
         node(&store, "c", false).await; // not ready -> never assigned
         app(&store, "web", 4).await;
 
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "web").await.unwrap());
         assert_eq!(p.len(), 4, "all replicas placed");
-        assert!(p.values().all(|n| n == "a" || n == "b"), "only ready nodes used");
+        assert!(
+            p.values().all(|n| n == "a" || n == "b"),
+            "only ready nodes used"
+        );
         // round-robin -> both nodes get some
         assert!(p.values().any(|n| n == "a") && p.values().any(|n| n == "b"));
     }
@@ -417,7 +475,9 @@ mod tests {
             }))
             .await
             .unwrap();
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "gpu-job").await.unwrap());
         assert!(p.is_empty(), "selector unmet -> unplaced, got {p:?}");
 
@@ -425,8 +485,13 @@ mod tests {
         let mut n = store.get("Node", "default", "plain").await.unwrap();
         n.metadata.labels.insert("gpu".into(), "true".into());
         store.update(n).await.unwrap();
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
-        assert_eq!(placement(&store.get("App", "default", "gpu-job").await.unwrap()).len(), 2);
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            placement(&store.get("App", "default", "gpu-job").await.unwrap()).len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -434,18 +499,34 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         node(&store, "a", true).await;
         app(&store, "web", 3).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
-        assert_eq!(placement(&store.get("App", "default", "web").await.unwrap()).len(), 3);
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            placement(&store.get("App", "default", "web").await.unwrap()).len(),
+            3
+        );
 
         // no changes -> no writes (stable)
-        assert_eq!(schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap(), 0, "idempotent");
+        assert_eq!(
+            schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+                .await
+                .unwrap(),
+            0,
+            "idempotent"
+        );
 
         // scale down to 1
         let mut a = store.get("App", "default", "web").await.unwrap();
         a.spec["replicas"] = serde_json::json!(1);
         store.update(a).await.unwrap();
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
-        assert_eq!(placement(&store.get("App", "default", "web").await.unwrap()).len(), 1);
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            placement(&store.get("App", "default", "web").await.unwrap()).len(),
+            1
+        );
     }
 
     async fn node_cap(store: &Arc<dyn Store>, name: &str, cpu: f64) {
@@ -458,7 +539,10 @@ mod tests {
             .create(Object::new("App", name).with_spec(&AppSpec {
                 image: "x:1".into(),
                 replicas,
-                resources: fleet_api::kinds::Resources { cpu: Some(cpu), ..Default::default() },
+                resources: fleet_api::kinds::Resources {
+                    cpu: Some(cpu),
+                    ..Default::default()
+                },
                 ..Default::default()
             }))
             .await
@@ -472,7 +556,9 @@ mod tests {
         node_cap(&store, "b", 2.0).await;
         app_cpu(&store, "web", 6, 1.0).await; // 6 x 1 cpu; total capacity is 4
 
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "web").await.unwrap());
         assert_eq!(p.len(), 4, "only 4 fit (2 per node); 2 stay pending");
         let on_a = p.values().filter(|n| *n == "a").count();
@@ -485,21 +571,35 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         node_cap(&store, "a", 2.0).await; // room for 2 x 1-cpu replicas
         app_cpu(&store, "low", 2, 1.0).await; // fills the node first
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
-        assert_eq!(placement(&store.get("App", "default", "low").await.unwrap()).len(), 2);
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            placement(&store.get("App", "default", "low").await.unwrap()).len(),
+            2
+        );
 
         // a high-priority app arrives needing 1 cpu -> must preempt a low replica
         let hi = Object::new("App", "hi").with_spec(&AppSpec {
             image: "x:1".into(),
             replicas: 1,
-            resources: fleet_api::kinds::Resources { cpu: Some(1.0), ..Default::default() },
+            resources: fleet_api::kinds::Resources {
+                cpu: Some(1.0),
+                ..Default::default()
+            },
             priority: Some(100),
             ..Default::default()
         });
         store.create(hi).await.unwrap();
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
 
-        assert_eq!(placement(&store.get("App", "default", "hi").await.unwrap()).len(), 1, "hi placed");
+        assert_eq!(
+            placement(&store.get("App", "default", "hi").await.unwrap()).len(),
+            1,
+            "hi placed"
+        );
         assert_eq!(
             placement(&store.get("App", "default", "low").await.unwrap()).len(),
             1,
@@ -514,20 +614,30 @@ mod tests {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         node_cap(&store, "plain", 2.0).await; // no gpu label
         app_cpu(&store, "low", 2, 1.0).await; // fills the node
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
-        assert_eq!(placement(&store.get("App", "default", "low").await.unwrap()).len(), 2);
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            placement(&store.get("App", "default", "low").await.unwrap()).len(),
+            2
+        );
 
         // high-priority app needs a gpu node; none exists -> must stay pending, not evict.
         let hi = Object::new("App", "hi").with_spec(&AppSpec {
             image: "x:1".into(),
             replicas: 1,
-            resources: fleet_api::kinds::Resources { cpu: Some(1.0), ..Default::default() },
+            resources: fleet_api::kinds::Resources {
+                cpu: Some(1.0),
+                ..Default::default()
+            },
             priority: Some(100),
             placement: BTreeMap::from([("gpu".to_string(), "true".to_string())]),
             ..Default::default()
         });
         store.create(hi).await.unwrap();
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         assert!(
             placement(&store.get("App", "default", "hi").await.unwrap()).is_empty(),
             "no eligible node -> stays pending (does not preempt onto an ineligible node)"
@@ -543,22 +653,31 @@ mod tests {
     async fn higher_priority_apps_claim_scarce_capacity_first() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         node_cap(&store, "a", 2.0).await; // room for only 2 x 1-cpu replicas total
-        // low priority app wants 2; high priority app wants 2 -> only one can fit
+                                          // low priority app wants 2; high priority app wants 2 -> only one can fit
         app_cpu(&store, "low", 2, 1.0).await;
         let hi = Object::new("App", "hi").with_spec(&AppSpec {
             image: "x:1".into(),
             replicas: 2,
-            resources: fleet_api::kinds::Resources { cpu: Some(1.0), ..Default::default() },
+            resources: fleet_api::kinds::Resources {
+                cpu: Some(1.0),
+                ..Default::default()
+            },
             priority: Some(100),
             ..Default::default()
         });
         store.create(hi).await.unwrap();
 
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let hi_p = placement(&store.get("App", "default", "hi").await.unwrap());
         let low_p = placement(&store.get("App", "default", "low").await.unwrap());
         assert_eq!(hi_p.len(), 2, "high-priority app fully placed");
-        assert_eq!(low_p.len(), 0, "low-priority app left pending (scarce capacity)");
+        assert_eq!(
+            low_p.len(),
+            0,
+            "low-priority app left pending (scarce capacity)"
+        );
     }
 
     #[tokio::test]
@@ -570,21 +689,39 @@ mod tests {
         node_cap(&store, "a", 10.0).await;
         node_cap(&store, "b", 10.0).await;
         app_cpu(&store, "web", 3, 1.0).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "web").await.unwrap());
-        let (wa, wb) = (p.values().filter(|n| *n == "a").count(), p.values().filter(|n| *n == "b").count());
-        assert!(wa >= 1 && wb >= 1, "default policy spreads an App across nodes: {wa}/{wb}");
+        let (wa, wb) = (
+            p.values().filter(|n| *n == "a").count(),
+            p.values().filter(|n| *n == "b").count(),
+        );
+        assert!(
+            wa >= 1 && wb >= 1,
+            "default policy spreads an App across nodes: {wa}/{wb}"
+        );
 
         // Pack-only policy (operator tuning): the same shape of App consolidates onto one node.
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         node_cap(&store, "a", 10.0).await;
         node_cap(&store, "b", 10.0).await;
         app_cpu(&store, "batch", 3, 1.0).await;
-        let pack = SchedulerConfig { pack: 1.0, balance: 0.0, spread: 0.0 };
+        let pack = SchedulerConfig {
+            pack: 1.0,
+            balance: 0.0,
+            spread: 0.0,
+        };
         schedule(&store, &Liveness::default(), &pack).await.unwrap();
         let p = placement(&store.get("App", "default", "batch").await.unwrap());
-        let (ba, bb) = (p.values().filter(|n| *n == "a").count(), p.values().filter(|n| *n == "b").count());
-        assert!((ba, bb) == (3, 0) || (ba, bb) == (0, 3), "pack policy consolidates one node: {ba}/{bb}");
+        let (ba, bb) = (
+            p.values().filter(|n| *n == "a").count(),
+            p.values().filter(|n| *n == "b").count(),
+        );
+        assert!(
+            (ba, bb) == (3, 0) || (ba, bb) == (0, 3),
+            "pack policy consolidates one node: {ba}/{bb}"
+        );
     }
 
     async fn set_spec_flag(store: &Arc<dyn Store>, node: &str, key: &str, val: bool) {
@@ -599,7 +736,9 @@ mod tests {
         node(&store, "a", true).await;
         node(&store, "b", true).await;
         app(&store, "web", 2).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let before = placement(&store.get("App", "default", "web").await.unwrap());
         assert_eq!(before.len(), 2);
 
@@ -608,7 +747,9 @@ mod tests {
         let mut app = store.get("App", "default", "web").await.unwrap();
         app.spec["replicas"] = serde_json::json!(4);
         store.update(app).await.unwrap();
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let after = placement(&store.get("App", "default", "web").await.unwrap());
         assert_eq!(after.len(), 4, "all placed");
         // any replica that was on 'a' before is still on 'a' (kept), new ones on 'b'
@@ -623,22 +764,35 @@ mod tests {
         node(&store, "a", true).await;
         node(&store, "b", true).await;
         app(&store, "web", 4).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
-        assert!(placement(&store.get("App", "default", "web").await.unwrap()).values().any(|n| n == "a"));
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert!(
+            placement(&store.get("App", "default", "web").await.unwrap())
+                .values()
+                .any(|n| n == "a")
+        );
 
         // drain 'a': its replicas move to 'b'.
         set_spec_flag(&store, "a", "draining", true).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "web").await.unwrap());
         assert_eq!(p.len(), 4, "all still placed");
-        assert!(p.values().all(|n| n == "b"), "everything drained off a -> b");
+        assert!(
+            p.values().all(|n| n == "b"),
+            "everything drained off a -> b"
+        );
     }
 
     #[tokio::test]
     async fn no_ready_nodes_leaves_unplaced() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         app(&store, "web", 2).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         assert!(placement(&store.get("App", "default", "web").await.unwrap()).is_empty());
     }
 
@@ -648,16 +802,23 @@ mod tests {
         node(&store, "a", true).await;
         node(&store, "b", true).await;
         app(&store, "web", 4).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "web").await.unwrap());
         assert!(p.values().any(|n| n == "a"), "some replicas on a");
 
         // node 'a' dies: its heartbeat goes stale.
         set_heartbeat(&store, "a", now_secs().saturating_sub(60)).await;
-        schedule(&store, &Liveness::default(), &SchedulerConfig::default()).await.unwrap();
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
         let p = placement(&store.get("App", "default", "web").await.unwrap());
         assert_eq!(p.len(), 4, "all replicas still placed");
-        assert!(p.values().all(|n| n == "b"), "everything moved to the live node");
+        assert!(
+            p.values().all(|n| n == "b"),
+            "everything moved to the live node"
+        );
         // the dead node is marked NotReady for observability
         let a = store.get("Node", "default", "a").await.unwrap();
         assert_eq!(a.status["ready"], false);
