@@ -1,16 +1,23 @@
-# Extend the API with your own kind — no server rebuild. Apply a ResourceDefinition and
-# the new kind is immediately routable at /api/v1/<plural> with the same verbs, watch, and
-# `fleet get/apply` as the built-ins (spec/status are free-form JSON).
+# Extend the API with your own kind — no server rebuild — AND run an operator for it.
+# Apply a ResourceDefinition and the kind is immediately routable at /api/v1/<plural>
+# with the same verbs/watch/`fleet get` as built-ins (spec/status are free-form JSON).
+# The cronjob-controller (deployed here as a fleet App) watches CronJobs and reconciles
+# each into a managed App — the operator pattern, running on the cluster it manages.
 ---
 kind: ResourceDefinition
 metadata: { name: cronjobs }
-spec:
-  kind: CronJob
-  plural: cronjobs
-  namespaced: true
+spec: { kind: CronJob, plural: cronjobs, namespaced: true }
 ---
-kind: CronJob                 # a custom object, served generically
+# The operator, running ON fleet.
+kind: App
+metadata: { name: cronjob-controller }
+spec:
+  image: 127.0.0.1:5001/cronjob-controller:1
+  replicas: 1
+---
+# A custom object the controller will act on.
+kind: CronJob
 metadata: { name: nightly-report }
 spec:
   schedule: "0 2 * * *"
-  image: reporter:1
+  image: 127.0.0.1:5001/job:1

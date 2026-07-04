@@ -10,7 +10,7 @@ if [ -f "$DATA/server.pid" ]; then
 fi
 pkill -f "fleet server" 2>/dev/null || true   # SIGTERM: graceful networking teardown
 sleep 2
-pkill -9 -f "fleet server" 2>/dev/null || true # SIGKILL fallback (the API server keeps serving on SIGTERM)
+pkill -9 -f "fleet server" 2>/dev/null || true # SIGKILL fallback (should be unneeded — SIGTERM is graceful)
 
 # Stop + remove the dsbx sandboxes the agent created (they double-fork to survive the
 # agent, so killing the server alone leaves them running).

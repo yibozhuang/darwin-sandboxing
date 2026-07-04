@@ -460,6 +460,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cronjob-controller"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fleet-api",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

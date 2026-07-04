@@ -62,6 +62,10 @@ enum Cmd {
         /// Read-only bearer token — GET only (repeatable).
         #[arg(long = "viewer-token")]
         viewer_tokens: Vec<String>,
+        /// Namespace-scoped admin token for multi-tenancy, as `namespace:token` — full
+        /// read/write within that namespace only (repeatable).
+        #[arg(long = "ns-token")]
+        ns_tokens: Vec<String>,
         /// Serve the API over HTTPS with this cert (PEM) + --tls-key.
         #[arg(long)]
         tls_cert: Option<std::path::PathBuf>,
@@ -188,7 +192,7 @@ async fn join_cluster(leader: String, id: u64, addr: String, voter: bool) {
 use fleet::derive_raft_id;
 
 /// Print how to grow the cluster (add nodes / add control-plane replicas) once the
-/// control plane is up — the "very simple bootstrap" hint, k3s/nomad style.
+/// control plane is up.
 fn print_join_hints(api_url: &str, ha: bool) {
     eprintln!("\n  control plane ready — API at {api_url}");
     eprintln!("  ├─ run a workload:   fleet --server {api_url} apply -f app.yaml");
@@ -239,6 +243,7 @@ async fn main() -> Result<()> {
             token,
             token_file,
             viewer_tokens,
+            ns_tokens,
             tls_cert,
             tls_key,
             tls_client_ca,
@@ -265,8 +270,18 @@ async fn main() -> Result<()> {
                         .filter(|s| !s.is_empty())
                 })
             });
-            let auth_cfg = if admin.is_some() || !viewer_tokens.is_empty() {
-                Some(fleet_server::AuthConfig::new(admin, viewer_tokens))
+            let auth_cfg = if admin.is_some() || !viewer_tokens.is_empty() || !ns_tokens.is_empty() {
+                let mut cfg = fleet_server::AuthConfig::new(admin, viewer_tokens);
+                // --ns-token <namespace>:<token> -> a tenant token scoped to that namespace.
+                for spec in ns_tokens {
+                    match spec.split_once(':') {
+                        Some((ns, tok)) if !ns.is_empty() && !tok.is_empty() => {
+                            cfg = cfg.with_ns_token(ns, tok);
+                        }
+                        _ => tracing::warn!(%spec, "ignoring --ns-token (expected namespace:token)"),
+                    }
+                }
+                Some(cfg)
             } else {
                 None
             };
