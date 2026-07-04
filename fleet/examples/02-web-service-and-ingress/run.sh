@@ -2,8 +2,8 @@
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$EX_DIR/lib.sh"
 D="$EX_DIR/02-web-service-and-ingress"
-echo "==> compile the shared HTTP app + build/push the image"
-compile_rs "$EX_DIR/_shared/httpapp.rs" "$D/httpapp"
+echo "==> build the shared base image + this App on top of it, push"
+ensure_httpbase
 build_and_push "$D" web:1 >/dev/null
 echo "==> deploy (App + Service + Ingress)"
 "$FLEET" apply -f "$D/02-web-service-and-ingress.yaml"

@@ -29,7 +29,7 @@ pub fn build_dsbxfile(
     for (k, v) in arg_overrides {
         args.insert(k.clone(), v.clone());
     }
-    let spec = buildfile::parse(&text, &args)?;
+    let mut spec = buildfile::parse(&text, &args)?;
     let ctx = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -40,11 +40,17 @@ pub fn build_dsbxfile(
         .unwrap_or_else(|| spec.tag.clone());
 
     // Resolve FROM base once (digest feeds the cache key and the layered build).
-    let base = match &spec.from {
+    let base = match spec.from.clone() {
         Some(from) => {
-            let (src, md) = runtime::resolve_image(from)?;
+            let (src, md) = runtime::resolve_image(&from)?;
             let descs =
                 image::base_layers(&src, &md).with_context(|| format!("reading base {from}"))?;
+            // Inherit the base's runtime config (CMD/ENV/WORKDIR/caps): a child states
+            // only what differs. The base's *effective* policy.toml is the source.
+            if let Some(bytes) = image::read_effective_file(&src, &md, "policy.toml")? {
+                spec.inherit_base_policy(&String::from_utf8_lossy(&bytes))
+                    .with_context(|| format!("inheriting config from base {from}"))?;
+            }
             Some((src, descs, md))
         }
         None => None,

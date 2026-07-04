@@ -2,7 +2,7 @@
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$EX_DIR/lib.sh"
 D="$EX_DIR/06-networkpolicy"
-compile_rs "$EX_DIR/_shared/httpapp.rs" "$D/httpapp"
+ensure_httpbase
 build_and_push "$D" net-app:1 >/dev/null
 "$FLEET" apply -f "$D/06-networkpolicy.yaml"
 sleep 4

@@ -2,7 +2,7 @@
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$EX_DIR/lib.sh"
 D="$EX_DIR/03-health-and-rollout"
-compile_rs "$EX_DIR/_shared/httpapp.rs" "$D/httpapp"
+ensure_httpbase
 echo "==> build two versions (api:1 = v1, api:2 = v2) + push"
 "$KEG" build -f "$D/Dsbxfile" --build-arg VERSION=v1 -t api:1 >/dev/null
 "$KEG" build -f "$D/Dsbxfile" --build-arg VERSION=v2 -t api:2 >/dev/null

@@ -1,7 +1,6 @@
-# A tiny HTTP web app (the shared _shared/httpapp.rs, compiled by run.sh).
+# The web App: the shared httpbase image + this App's port & message.
+# (Binary, CMD, and NETWORK are inherited from httpbase:1 — see _shared/Dsbxfile.)
 TAG web:1
-COPY ./httpapp app/httpapp
+FROM httpbase:1
 ENV PORT=8080
 ENV MESSAGE=hello from the web App on fleet
-CMD ["${BUNDLE}/app/httpapp"]
-NETWORK

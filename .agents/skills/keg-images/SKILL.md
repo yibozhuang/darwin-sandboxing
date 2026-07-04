@@ -18,7 +18,7 @@ dir + a dsbx policy**, not a rootfs.
 | Instruction | Meaning |
 |---|---|
 | `TAG name:tag` | image tag (`--tag`/`-t` overrides) |
-| `FROM <image>` | reuse a base image's layers |
+| `FROM <image>` | build on a base image: inherit its files + CMD/ENV/WORKDIR/caps (child overrides CMD/WORKDIR, overrides ENV per-key, unions caps) |
 | `COPY <src> <dest>` | copy a host path into the bundle |
 | `RUN <cmd>` | build-time step, **sandboxed** (net+exec allowed, writes confined to the bundle/caches) |
 | `ENV KEY=VALUE` | runtime env (**no inline `# comment` — the value swallows it**) |
