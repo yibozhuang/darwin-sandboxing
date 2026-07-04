@@ -1,30 +1,41 @@
 #!/bin/sh
-# RBAC = role-based access control. Admin tokens may mutate; viewer tokens are GET-only.
-# This runs its OWN server with tokens configured (the shared dev cluster is open), then
-# shows admin write / viewer read-only / unknown-token rejected.
+# RBAC = role-based + namespace-scoped access control. Cluster tokens have a role
+# (admin writes / viewer reads); namespace tokens are tenants — full access within ONE
+# namespace, denied everywhere else. This runs its OWN tokened server (the shared dev
+# cluster is open) and demonstrates both.
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$EX_DIR/lib.sh"
 S=http://127.0.0.1:7091
-ADMIN=admin-secret; VIEWER=viewer-secret
-echo "==> start a tokened control plane on :7091"
+ADMIN=admin-secret; VIEWER=viewer-secret; TA=team-a-secret; TB=team-b-secret
+
+echo "==> start a tokened control plane on :7091 (admin, viewer, + two tenants)"
 "$FLEET" server --listen 127.0.0.1:7091 --agent \
-    --token "$ADMIN" --viewer-token "$VIEWER" --data-dir "$HOME/.fleet/rbac" \
-    >"$HOME/.fleet/rbac.log" 2>&1 &
+    --token "$ADMIN" --viewer-token "$VIEWER" \
+    --ns-token "team-a:$TA" --ns-token "team-b:$TB" \
+    --data-dir "$HOME/.fleet/rbac" >"$HOME/.fleet/rbac.log" 2>&1 &
 SRV=$!
 wait_url "$S/healthz" 20 >/dev/null || { echo "server didn't start"; exit 1; }
 
 code() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
-echo
-echo "  no token,     GET  /api/v1/apps  -> $(code "$S/api/v1/apps")            (expect 401)"
-echo "  viewer token, GET  /api/v1/apps  -> $(code -H "Authorization: Bearer $VIEWER" "$S/api/v1/apps")            (expect 200 — reads allowed)"
-echo "  viewer token, POST /api/v1/apps  -> $(code -X POST -H "Authorization: Bearer $VIEWER" -H 'content-type: application/json' --data-binary @"$EX_DIR/10-rbac/app.yaml" "$S/api/v1/apps")            (expect 403 — viewer can't write)"
-echo "  admin token,  POST /api/v1/apps  -> $(code -X POST -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' -d '{"kind":"App","metadata":{"name":"rbac-demo"},"spec":{"image":"hello:1","replicas":1}}' "$S/api/v1/apps")            (expect 200 — admin writes)"
-echo "  bad token,    GET  /api/v1/apps  -> $(code -H "Authorization: Bearer nope" "$S/api/v1/apps")            (expect 401)"
-echo "  open,         GET  /healthz      -> $(code "$S/healthz")            (expect 200 — always open)"
+APP='{"kind":"App","metadata":{"name":"site"},"spec":{"image":"x:1","replicas":1}}'
+AUTH() { echo "Authorization: Bearer $1"; }
 
 echo
-echo "==> the CLI passes a token via \$FLEET_TOKEN:"
-FLEET_SERVER=$S FLEET_TOKEN=$VIEWER "$FLEET" get apps 2>&1 | head -2
+echo "ROLES (cluster-wide tokens):"
+echo "  no token,     GET  /api/v1/apps        -> $(code "$S/api/v1/apps")   (401)"
+echo "  viewer,       GET  /api/v1/apps        -> $(code -H "$(AUTH $VIEWER)" "$S/api/v1/apps")   (200 read)"
+echo "  viewer,       POST /api/v1/apps        -> $(code -X POST -H "$(AUTH $VIEWER)" -H "content-type: application/json" -d "$APP" "$S/api/v1/apps")   (403 read-only)"
+echo "  admin,        POST /api/v1/apps        -> $(code -X POST -H "$(AUTH $ADMIN)" -H "content-type: application/json" -d "$APP" "$S/api/v1/apps")   (201 writes)"
+
+echo
+echo "MULTI-TENANCY (namespace-scoped tokens):"
+echo "  tenant-a, create App in team-a         -> $(code -X POST -H "$(AUTH $TA)" -H "content-type: application/json" -d "$APP" "$S/api/v1/apps/team-a")   (201 — own namespace)"
+echo "  tenant-a, list team-a                  -> $(code -H "$(AUTH $TA)" "$S/api/v1/apps/team-a")   (200)"
+echo "  tenant-a, read team-a/site             -> $(code -H "$(AUTH $TA)" "$S/api/v1/apps/team-a/site")   (200)"
+echo "  tenant-a, create App in team-b         -> $(code -X POST -H "$(AUTH $TA)" -H "content-type: application/json" -d "$APP" "$S/api/v1/apps/team-b")   (403 — NOT your namespace)"
+echo "  tenant-a, list ALL namespaces          -> $(code -H "$(AUTH $TA)" "$S/api/v1/apps")   (403 — cluster-wide denied)"
+echo "  tenant-b, read team-a/site             -> $(code -H "$(AUTH $TB)" "$S/api/v1/apps/team-a/site")   (403 — other tenant)"
+echo "  admin,    read team-a/site             -> $(code -H "$(AUTH $ADMIN)" "$S/api/v1/apps/team-a/site")   (200 — cluster admin sees all)"
 
 kill "$SRV" 2>/dev/null; sleep 1; kill -9 "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null
 rm -rf "$HOME/.fleet/rbac"

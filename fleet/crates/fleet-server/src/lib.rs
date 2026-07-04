@@ -55,6 +55,10 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
         .route("/heartbeat", axum::routing::post(heartbeat))
         .route("/api/v1/kinds", get(list_kinds))
         .route("/api/v1/:plural", get(list_or_watch).post(create))
+        // Namespaced collection: list + create WITHIN a namespace (namespace in the path).
+        // Tenants (namespace-scoped tokens) use these so access control is enforced on the
+        // path — POST /api/v1/apps (namespace only in the body) stays cluster-admin-only.
+        .route("/api/v1/:plural/:namespace", get(list_ns).post(create_ns))
         .route(
             "/api/v1/:plural/:namespace/:name",
             get(get_one).put(update).delete(delete_one),
@@ -101,40 +105,79 @@ pub enum Role {
     Viewer,
 }
 
-/// API access control: bearer token -> role. Empty means no auth (open).
+/// What a token maps to: a role, optionally **scoped to one namespace** (multi-tenancy).
+/// `namespace: None` is cluster-wide; `Some(ns)` may only touch resources in `ns`.
+#[derive(Clone)]
+pub struct Principal {
+    pub role: Role,
+    pub namespace: Option<String>,
+}
+
+/// API access control: bearer token -> principal. Empty means no auth (open).
 #[derive(Clone, Default)]
 pub struct AuthConfig {
-    tokens: std::collections::HashMap<String, Role>,
+    tokens: std::collections::HashMap<String, Principal>,
 }
 
 impl AuthConfig {
     pub fn new(admin: impl IntoIterator<Item = String>, viewer: impl IntoIterator<Item = String>) -> Self {
-        let mut tokens = std::collections::HashMap::new();
+        let mut cfg = AuthConfig::default();
         for t in admin {
-            tokens.insert(t, Role::Admin);
+            cfg.tokens.insert(t, Principal { role: Role::Admin, namespace: None });
         }
         for t in viewer {
-            tokens.entry(t).or_insert(Role::Viewer);
+            cfg.tokens.entry(t).or_insert(Principal { role: Role::Viewer, namespace: None });
         }
-        AuthConfig { tokens }
+        cfg
+    }
+    /// Add a namespace-scoped admin token (a tenant): full read/write, but only within
+    /// `namespace`; every other namespace (and cluster-wide ops) is forbidden.
+    pub fn with_ns_token(mut self, namespace: impl Into<String>, token: impl Into<String>) -> Self {
+        self.tokens.insert(token.into(), Principal { role: Role::Admin, namespace: Some(namespace.into()) });
+        self
     }
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
 
-    /// Pure authorization decision for a request (path, is-GET, bearer token). Open
-    /// paths always allow; otherwise the token's role decides (Viewer = GET only).
-    fn decide(&self, path: &str, is_get: bool, token: Option<&str>) -> AuthOutcome {
+    /// Pure authorization decision. `target` is the namespace the request addresses
+    /// (`None` = cluster-wide / all-namespaces). Open paths always allow; otherwise the
+    /// principal's role + namespace scope decide.
+    fn decide(&self, path: &str, is_get: bool, token: Option<&str>, target: Option<&str>) -> AuthOutcome {
         if is_open_path(path) {
             return AuthOutcome::Allow;
         }
-        match token.and_then(|t| self.tokens.get(t).copied()) {
-            None => AuthOutcome::Unauthorized,
-            Some(Role::Admin) => AuthOutcome::Allow,
-            Some(Role::Viewer) if is_get => AuthOutcome::Allow,
-            Some(Role::Viewer) => AuthOutcome::Forbidden,
+        let Some(p) = token.and_then(|t| self.tokens.get(t)) else {
+            return AuthOutcome::Unauthorized;
+        };
+        match &p.namespace {
+            // Cluster-scoped token: Admin does anything; Viewer reads only.
+            None if p.role == Role::Admin || is_get => AuthOutcome::Allow,
+            None => AuthOutcome::Forbidden,
+            // Namespace-scoped token (tenant): full access within its own namespace only.
+            Some(ns) if target == Some(ns.as_str()) => AuthOutcome::Allow,
+            Some(_) => AuthOutcome::Forbidden,
         }
     }
+}
+
+/// The namespace a request addresses: from the path (`/api/v1/<plural>/<ns>[/<name>]`) or
+/// the `?namespace=` query on a collection request; `None` = cluster-wide / all namespaces.
+fn target_namespace(path: &str, query: Option<&str>) -> Option<String> {
+    let segs: Vec<&str> = path
+        .strip_prefix("/api/v1/")
+        .unwrap_or("")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.len() >= 2 {
+        return Some(segs[1].to_string()); // .../<plural>/<namespace>[/<name>]
+    }
+    query
+        .unwrap_or("")
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("namespace="))
+        .map(|s| s.to_string())
 }
 
 #[derive(Debug, PartialEq)]
@@ -175,8 +218,36 @@ pub async fn serve_with(
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "fleet apiserver listening");
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("apiserver stopped");
     Ok(())
+}
+
+/// Resolves on SIGTERM or SIGINT — the trigger for a graceful apiserver shutdown (stop
+/// accepting new connections, let in-flight requests finish, then return so the process
+/// exits cleanly). Without this the server ignored SIGTERM and had to be SIGKILL'd.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+    }
+    tracing::info!("shutdown signal received; draining apiserver");
 }
 
 /// Enforce token auth + RBAC on `/api/v1/*`; leaves the dashboard, health, and Raft
@@ -188,17 +259,18 @@ async fn auth(
 ) -> axum::response::Response {
     let is_get = req.method() == axum::http::Method::GET;
     let path = req.uri().path().to_string();
+    let target = target_namespace(&path, req.uri().query());
     let token = req
         .headers()
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(|t| t.trim().to_string());
-    match cfg.decide(&path, is_get, token.as_deref()) {
+    match cfg.decide(&path, is_get, token.as_deref(), target.as_deref()) {
         AuthOutcome::Allow => next.run(req).await,
         AuthOutcome::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
         AuthOutcome::Forbidden => {
-            (StatusCode::FORBIDDEN, "forbidden: read-only token").into_response()
+            (StatusCode::FORBIDDEN, "forbidden: not permitted for this token/namespace").into_response()
         }
     }
 }
@@ -311,6 +383,34 @@ async fn create(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+/// List a kind within one namespace (`GET /api/v1/:plural/:namespace`).
+async fn list_ns(
+    State(st): State<ApiState>,
+    Path((plural, namespace)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let kind = kind_of(&plural)?;
+    let list = st.store.list(&kind, Some(&namespace)).await.map_err(err)?;
+    Ok(Json(list))
+}
+
+/// Create in a namespace (`POST /api/v1/:plural/:namespace`) — the path namespace is
+/// authoritative, so a tenant token can't create into someone else's namespace.
+async fn create_ns(
+    State(st): State<ApiState>,
+    Path((plural, namespace)): Path<(String, String)>,
+    Json(mut obj): Json<Object>,
+) -> Result<impl IntoResponse, ApiError> {
+    let kind = kind_of(&plural)?;
+    obj.kind = kind;
+    obj.api_version = "core/v1".into();
+    obj.metadata.namespace = namespace;
+    if obj.metadata.name.is_empty() {
+        return Err(err(StoreError::Invalid("metadata.name is required".into())));
+    }
+    let created = st.store.create(obj).await.map_err(err)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
 // ---- item: GET / PUT / DELETE ----
 
 async fn get_one(
@@ -375,17 +475,42 @@ mod tests {
     #[test]
     fn auth_decisions_by_role_and_method() {
         let cfg = AuthConfig::new(["admin-tok".to_string()], ["view-tok".to_string()]);
+        let n: Option<&str> = None;
         // open path: always allowed, even without a token
-        assert_eq!(cfg.decide("/healthz", true, None), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/healthz", true, None, n), AuthOutcome::Allow);
         // guarded path, no/unknown token -> unauthorized
-        assert_eq!(cfg.decide("/api/v1/apps", true, None), AuthOutcome::Unauthorized);
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("nope")), AuthOutcome::Unauthorized);
+        assert_eq!(cfg.decide("/api/v1/apps", true, None, n), AuthOutcome::Unauthorized);
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("nope"), n), AuthOutcome::Unauthorized);
         // admin may read and write
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("admin-tok")), AuthOutcome::Allow);
-        assert_eq!(cfg.decide("/api/v1/apps", false, Some("admin-tok")), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("admin-tok"), n), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/api/v1/apps", false, Some("admin-tok"), n), AuthOutcome::Allow);
         // viewer may read but not write
-        assert_eq!(cfg.decide("/api/v1/apps", true, Some("view-tok")), AuthOutcome::Allow);
-        assert_eq!(cfg.decide("/api/v1/apps", false, Some("view-tok")), AuthOutcome::Forbidden);
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("view-tok"), n), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/api/v1/apps", false, Some("view-tok"), n), AuthOutcome::Forbidden);
+    }
+
+    #[test]
+    fn namespace_scoped_tokens_are_isolated() {
+        let cfg = AuthConfig::new(["admin".to_string()], [])
+            .with_ns_token("team-a", "a-tok")
+            .with_ns_token("team-b", "b-tok");
+        // tenant A: full access within team-a (read + write)
+        assert_eq!(cfg.decide("/api/v1/apps/team-a/web", true, Some("a-tok"), Some("team-a")), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/api/v1/apps/team-a", false, Some("a-tok"), Some("team-a")), AuthOutcome::Allow);
+        // tenant A into team-b -> forbidden
+        assert_eq!(cfg.decide("/api/v1/apps/team-b/web", true, Some("a-tok"), Some("team-b")), AuthOutcome::Forbidden);
+        // tenant A on a cluster-wide (all-namespaces) op -> forbidden
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("a-tok"), None), AuthOutcome::Forbidden);
+        // cluster admin still reaches any namespace
+        assert_eq!(cfg.decide("/api/v1/apps/team-b/web", false, Some("admin"), Some("team-b")), AuthOutcome::Allow);
+    }
+
+    #[test]
+    fn target_namespace_from_path_and_query() {
+        assert_eq!(target_namespace("/api/v1/apps/team-a/web", None).as_deref(), Some("team-a"));
+        assert_eq!(target_namespace("/api/v1/apps/team-a", None).as_deref(), Some("team-a"));
+        assert_eq!(target_namespace("/api/v1/apps", Some("namespace=team-a")).as_deref(), Some("team-a"));
+        assert_eq!(target_namespace("/api/v1/apps", None), None);
     }
 
     #[test]

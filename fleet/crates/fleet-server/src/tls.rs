@@ -99,9 +99,20 @@ pub async fn serve_tls(
     let addr: std::net::SocketAddr = addr.parse()?;
     let tls = axum_server::tls_rustls::RustlsConfig::from_config(std::sync::Arc::new(config));
     tracing::info!(%addr, mtls = client_ca.is_some(), "fleet apiserver listening (TLS)");
+    // Graceful shutdown: on SIGTERM/SIGINT stop accepting + drain in-flight, then return.
+    let handle = axum_server::Handle::new();
+    {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            crate::shutdown_signal().await;
+            handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+        });
+    }
     axum_server::bind_rustls(addr, tls)
+        .handle(handle)
         .serve(app.into_make_service())
         .await?;
+    tracing::info!("apiserver stopped (TLS)");
     Ok(())
 }
 

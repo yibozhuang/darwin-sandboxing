@@ -1,0 +1,14 @@
+[package]
+name = "cronjob-controller"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cronjob-controller"
+path = "src/main.rs"
+
+[dependencies]
+fleet-api = { path = "../../../crates/fleet-api" }
+ureq.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

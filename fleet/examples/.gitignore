@@ -3,3 +3,4 @@ registry
 httpapp
 data/
 *.o
+cronjob-controller

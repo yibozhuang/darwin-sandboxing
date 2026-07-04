@@ -267,7 +267,10 @@ impl Client {
             bail!("manifest is missing `metadata.name`");
         }
         let plural = Self::plural(&obj.kind)?;
-        match self.agent.post(&format!("{}/api/v1/{plural}", self.base)).send_json(&obj) {
+        // Create via the namespaced route so the namespace is authoritative from the URL
+        // (works for cluster admins AND namespace-scoped tenant tokens).
+        let ns = &obj.metadata.namespace;
+        match self.agent.post(&format!("{}/api/v1/{plural}/{ns}", self.base)).send_json(&obj) {
             Ok(_) => println!("{}/{} created", obj.kind, obj.metadata.name),
             Err(ureq::Error::Status(409, _)) => {
                 self.agent.put(&self.item_url(&plural, &obj.metadata.namespace, &obj.metadata.name))

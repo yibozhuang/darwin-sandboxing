@@ -8,6 +8,7 @@ members = [
     "fleet/crates/fleet-agent",
     "fleet/crates/fleet",
     "fleet/scaletest",
+    "fleet/examples/09-custom-resource/controller",
 ]
 
 [workspace.package]
