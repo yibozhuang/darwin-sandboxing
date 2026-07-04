@@ -92,6 +92,7 @@ learners, and writes/heartbeats at a voter.
 | `fleet delete <kind> <name>` | Delete a resource |
 | `fleet logs <app>` | Logs from every replica of an App (fetched from the node running it) |
 | `fleet exec <app> -- <cmd...>` | Run a command inside one of an App's replicas |
+| `fleet version` | Print the `fleet` and `dsbx` versions |
 
 `<kind>` accepts singular, plural, or lowercase (`app`, `apps`, `App`). Kinds:
 `apps`, `services`, `ingresses`, `networkpolicies`, `networks`, `nodes`, `events`,

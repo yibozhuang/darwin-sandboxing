@@ -122,6 +122,8 @@ enum Cmd {
     },
     /// Show an App's logs (each replica, from the node running it).
     Logs { app: String },
+    /// Print fleet and dsbx versions.
+    Version,
     /// Run a command inside one of an App's replicas.
     Exec {
         app: String,
@@ -526,6 +528,16 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Logs { app } => Client::new(&cli.server).logs(&app, &cli.namespace)?,
+        Cmd::Version => {
+            println!("fleet {}", env!("CARGO_PKG_VERSION"));
+            // The node agent runs workloads via dsbx; show its version too (best-effort —
+            // a remote CLI-only host may not have dsbx installed).
+            let dsbx = keg::runtime::locate_dsbx();
+            match std::process::Command::new(&dsbx).arg("--version").output() {
+                Ok(o) if o.status.success() => print!("{}", String::from_utf8_lossy(&o.stdout)),
+                _ => println!("dsbx (not found at {})", dsbx.display()),
+            }
+        }
         Cmd::Exec { app, command } => {
             Client::new(&cli.server).exec(&app, &command, &cli.namespace)?
         }

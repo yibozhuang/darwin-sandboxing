@@ -605,6 +605,7 @@ dependencies = [
  "fleet-agent",
  "fleet-api",
  "fleet-server",
+ "keg",
  "serde",
  "serde_json",
  "serde_norway",

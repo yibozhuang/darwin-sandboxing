@@ -11,6 +11,7 @@ path = "src/main.rs"
 fleet-api.workspace = true
 fleet-server.workspace = true
 fleet-agent.workspace = true
+keg = { path = "../../../keg" } # for `fleet version` to locate + report the dsbx runtime
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

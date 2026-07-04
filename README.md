@@ -29,7 +29,7 @@ Download the latest release — a **universal** macOS binary (Apple Silicon + In
 VERSION=v0.1.0
 curl -fsSL "https://github.com/yibozhuang/darwin-sandboxing/releases/download/$VERSION/darwin-sandboxing-$VERSION-macos-universal.tar.gz" | tar -xz
 sudo install "darwin-sandboxing-$VERSION-macos-universal/"{dsbx,keg,fleet} /usr/local/bin/
-dsbx --version && keg --version && fleet --version
+dsbx --version && keg version && fleet version
 ```
 
 Binaries fetched this way (curl + tar, not a browser download) are not quarantined by
