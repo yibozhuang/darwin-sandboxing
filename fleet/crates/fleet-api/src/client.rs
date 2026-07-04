@@ -70,3 +70,23 @@ pub fn is_pem(path: &Path) -> bool {
         .map(|s| s.contains("BEGIN"))
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_pem_detects_a_pem_file() {
+        let dir = std::env::temp_dir().join(format!("fleet-pem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pem = dir.join("cert.pem");
+        std::fs::write(&pem, "-----BEGIN CERTIFICATE-----\nabc\n").unwrap();
+        let not = dir.join("other.txt");
+        std::fs::write(&not, "just text").unwrap();
+
+        assert!(is_pem(&pem));
+        assert!(!is_pem(&not));
+        assert!(!is_pem(&dir.join("missing"))); // unreadable -> false
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

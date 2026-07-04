@@ -120,6 +120,32 @@ impl AuthConfig {
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
+
+    /// Pure authorization decision for a request (path, is-GET, bearer token). Open
+    /// paths always allow; otherwise the token's role decides (Viewer = GET only).
+    fn decide(&self, path: &str, is_get: bool, token: Option<&str>) -> AuthOutcome {
+        if is_open_path(path) {
+            return AuthOutcome::Allow;
+        }
+        match token.and_then(|t| self.tokens.get(t).copied()) {
+            None => AuthOutcome::Unauthorized,
+            Some(Role::Admin) => AuthOutcome::Allow,
+            Some(Role::Viewer) if is_get => AuthOutcome::Allow,
+            Some(Role::Viewer) => AuthOutcome::Forbidden,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum AuthOutcome {
+    Allow,
+    Unauthorized,
+    Forbidden,
+}
+
+/// Paths served without auth (health, metrics, UI, inter-node Raft RPCs).
+fn is_open_path(path: &str) -> bool {
+    path == "/" || path == "/healthz" || path == "/metrics" || path.starts_with("/raft/")
 }
 
 /// Serve the apiserver, optionally merging an extra router (e.g. the Raft RPC
@@ -159,22 +185,18 @@ async fn auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let path = req.uri().path();
-    if path == "/" || path == "/healthz" || path == "/metrics" || path.starts_with("/raft/") {
-        return next.run(req).await;
-    }
-    let role = req
+    let is_get = req.method() == axum::http::Method::GET;
+    let path = req.uri().path().to_string();
+    let token = req
         .headers()
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
-        .map(str::trim)
-        .and_then(|t| cfg.tokens.get(t).copied());
-    match role {
-        None => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-        Some(Role::Admin) => next.run(req).await,
-        Some(Role::Viewer) if req.method() == axum::http::Method::GET => next.run(req).await,
-        Some(Role::Viewer) => {
+        .map(|t| t.trim().to_string());
+    match cfg.decide(&path, is_get, token.as_deref()) {
+        AuthOutcome::Allow => next.run(req).await,
+        AuthOutcome::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+        AuthOutcome::Forbidden => {
             (StatusCode::FORBIDDEN, "forbidden: read-only token").into_response()
         }
     }
@@ -337,6 +359,39 @@ mod tests {
 
     fn app() -> Router {
         router(Arc::new(MemoryStore::new()))
+    }
+
+    #[test]
+    fn open_paths_bypass_auth() {
+        for p in ["/", "/healthz", "/metrics", "/raft/append"] {
+            assert!(is_open_path(p), "{p} should be open");
+        }
+        for p in ["/api/v1/apps", "/heartbeat"] {
+            assert!(!is_open_path(p), "{p} should be guarded");
+        }
+    }
+
+    #[test]
+    fn auth_decisions_by_role_and_method() {
+        let cfg = AuthConfig::new(["admin-tok".to_string()], ["view-tok".to_string()]);
+        // open path: always allowed, even without a token
+        assert_eq!(cfg.decide("/healthz", true, None), AuthOutcome::Allow);
+        // guarded path, no/unknown token -> unauthorized
+        assert_eq!(cfg.decide("/api/v1/apps", true, None), AuthOutcome::Unauthorized);
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("nope")), AuthOutcome::Unauthorized);
+        // admin may read and write
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("admin-tok")), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/api/v1/apps", false, Some("admin-tok")), AuthOutcome::Allow);
+        // viewer may read but not write
+        assert_eq!(cfg.decide("/api/v1/apps", true, Some("view-tok")), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/api/v1/apps", false, Some("view-tok")), AuthOutcome::Forbidden);
+    }
+
+    #[test]
+    fn kind_of_resolves_plural_or_errors() {
+        assert_eq!(kind_of("apps").unwrap(), "App");
+        assert_eq!(kind_of("networkpolicies").unwrap(), "NetworkPolicy");
+        assert!(kind_of("bogus").is_err());
     }
 
     async fn json(resp: axum::response::Response) -> serde_json::Value {

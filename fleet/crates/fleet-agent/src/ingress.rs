@@ -14,6 +14,35 @@ use tokio::net::{TcpListener, TcpStream};
 /// service name -> its replica endpoints ("ip:port"), refreshed from the store.
 type Endpoints = Arc<RwLock<HashMap<String, Vec<String>>>>;
 
+/// Build the service -> endpoints map from Service objects (pure; testable).
+fn service_endpoints(items: &[fleet_api::Object]) -> HashMap<String, Vec<String>> {
+    items
+        .iter()
+        .map(|svc| {
+            let eps: Vec<String> = svc
+                .status
+                .get("endpoints")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|e| e.get("address").and_then(|x| x.as_str()).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (svc.metadata.name.clone(), eps)
+        })
+        .collect()
+}
+
+/// Round-robin pick from a backend list (pure; testable). `None` if there are none.
+fn pick_endpoint(eps: &[String], counter: usize) -> Option<&String> {
+    if eps.is_empty() {
+        None
+    } else {
+        Some(&eps[counter % eps.len()])
+    }
+}
+
 /// Run the ingress controller: keep the service->endpoints map fresh and start a
 /// gateway (once) for each Ingress.
 pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
@@ -24,21 +53,7 @@ pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
         tick.tick().await;
         // Refresh service -> endpoints.
         if let Ok(list) = store.list("Service", None).await {
-            let mut map = HashMap::new();
-            for svc in list.items {
-                let eps: Vec<String> = svc
-                    .status
-                    .get("endpoints")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|e| e.get("address").and_then(|x| x.as_str()).map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                map.insert(svc.metadata.name, eps);
-            }
-            *endpoints.write().unwrap() = map;
+            *endpoints.write().unwrap() = service_endpoints(&list.items);
         }
         // Start a gateway for any new Ingress.
         if let Ok(list) = store.list("Ingress", None).await {
@@ -72,10 +87,9 @@ async fn gateway(port: u16, service: String, endpoints: Endpoints) {
             continue;
         };
         let eps = endpoints.read().unwrap().get(&service).cloned().unwrap_or_default();
-        if eps.is_empty() {
+        let Some(target) = pick_endpoint(&eps, rr.fetch_add(1, Ordering::Relaxed)).cloned() else {
             continue; // no backends
-        }
-        let target = eps[rr.fetch_add(1, Ordering::Relaxed) % eps.len()].clone();
+        };
         tokio::spawn(proxy(client, target));
     }
 }
@@ -84,5 +98,34 @@ async fn gateway(port: u16, service: String, endpoints: Endpoints) {
 async fn proxy(mut client: TcpStream, target: String) {
     if let Ok(mut upstream) = TcpStream::connect(&target).await {
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleet_api::Object;
+
+    #[test]
+    fn builds_service_endpoint_map() {
+        let mut svc = Object::new("Service", "web");
+        svc.status = serde_json::json!({ "endpoints": [
+            { "replica": "web-0", "address": "100.64.0.2:8080" },
+            { "replica": "web-1", "address": "100.64.0.3:8080" },
+        ]});
+        let mut empty = Object::new("Service", "idle"); // no endpoints -> empty vec
+        empty.status = serde_json::json!({});
+        let map = service_endpoints(&[svc, empty]);
+        assert_eq!(map["web"], vec!["100.64.0.2:8080", "100.64.0.3:8080"]);
+        assert!(map["idle"].is_empty());
+    }
+
+    #[test]
+    fn round_robin_picks_and_wraps() {
+        let eps = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(pick_endpoint(&eps, 0), Some(&"a".to_string()));
+        assert_eq!(pick_endpoint(&eps, 1), Some(&"b".to_string()));
+        assert_eq!(pick_endpoint(&eps, 3), Some(&"a".to_string())); // wraps
+        assert_eq!(pick_endpoint(&[], 0), None); // no backends
     }
 }
