@@ -15,6 +15,7 @@ pub mod network;
 pub mod raft;
 pub mod scheduler;
 pub mod service;
+pub mod subnet;
 pub mod tls;
 pub mod ui;
 
