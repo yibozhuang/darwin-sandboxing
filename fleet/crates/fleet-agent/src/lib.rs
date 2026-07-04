@@ -337,6 +337,13 @@ pub async fn run(
     use futures::StreamExt;
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);
+    // Heartbeat on its own, faster cadence — DECOUPLED from the reconcile interval. The
+    // heartbeat is cheap (in-memory liveness on the control plane) and must stay well
+    // under the scheduler's liveness lease, while the reconcile (lists Apps/Services) is
+    // expensive and can run less often. Coupling them forces a bad trade: a long resync
+    // to save CPU would let the lease expire between beats and flap the node NotReady.
+    let hb_period = resync.min(std::time::Duration::from_secs(5));
+    let mut hb_tick = tokio::time::interval(hb_period);
     let mut ip = SandboxIp::new();
     let mut pol = NetPolicy::new();
     let mut hp = health::Health::default();
@@ -352,21 +359,27 @@ pub async fn run(
                 None => std::future::pending::<()>().await,
             }
         };
+        let mut do_reconcile = false;
         tokio::select! {
-            _ = tick.tick() => {}
+            _ = tick.tick() => { do_reconcile = true; }
             ev = watch.next() => {
                 if ev.is_none() { tracing::warn!("App watch closed; stopping reconcile loop"); break; }
+                do_reconcile = true;
             }
+            _ = hb_tick.tick() => {} // heartbeat-only wakeup (keep liveness fresh)
             _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
             _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
-        match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol, &mut hp).await {
-            Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
-            Ok(_) => {}
-            Err(e) => tracing::warn!("reconcile error: {e:#}"),
+        if do_reconcile {
+            match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol, &mut hp).await {
+                Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("reconcile error: {e:#}"),
+            }
         }
-        // Report liveness out-of-band (off the durable store) + the sandbox->IP map.
-        // Offloaded so a slow heartbeat POST never stalls the reconcile loop.
+        // Report liveness out-of-band (off the durable store) every wakeup — cheap, and
+        // independent of the (possibly slow) reconcile. Offloaded so a slow heartbeat
+        // POST never stalls the loop.
         let count = rt.list().await.len() as u64;
         let ips = ip.assignments();
         let ready = hp.ready_list();

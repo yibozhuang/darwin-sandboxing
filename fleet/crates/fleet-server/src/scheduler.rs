@@ -147,9 +147,9 @@ pub async fn schedule(store: &Arc<dyn Store>, live: &Liveness) -> anyhow::Result
     // lower-priority ones. A replica that fits nowhere / matches no node stays pending.
     let mut order: Vec<usize> = (0..apps.items.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(specs[i].priority.unwrap_or(0)));
-    // Score only a bounded sample of nodes per replica (kube's percentageOfNodesToScore)
-    // so placement stays fast at thousands of nodes; a rotating offset spreads replicas
-    // across the whole fleet. Small clusters sample every node (no behavior change).
+    // Score only a bounded sample of nodes per replica so placement stays fast;
+    // a rotating offset spreads replicas across the whole fleet.
+    // Small clusters sample every node (no behavior change).
     let sample = infos.len().min(256.max(infos.len() / 20));
     let mut offset = 0usize;
     for i in order {

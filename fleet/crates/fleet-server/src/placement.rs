@@ -155,8 +155,7 @@ impl Profile {
     /// so placement is O(replicas × sample), not O(replicas × nodes). At thousands of
     /// nodes, scoring every node for every replica is the scheduler's bottleneck;
     /// sampling a bounded window (with a rotating offset so replicas still spread across
-    /// the whole fleet) keeps it fast while staying good enough. Kubernetes'
-    /// percentageOfNodesToScore does the same.
+    /// the whole fleet) keeps it fast while staying good enough.
     pub fn pick_sampled(
         &self,
         replica: &Replica,
