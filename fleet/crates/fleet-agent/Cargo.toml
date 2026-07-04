@@ -19,3 +19,6 @@ libc = "0.2"
 # The real node runtime wraps keg's engine (instance lifecycle over dsbx). Path
 # dep across the workspace boundary; only keg's lib is pulled, not its CLI bin.
 keg = { path = "../../../keg" }
+
+[dev-dependencies]
+fleet-server.workspace = true

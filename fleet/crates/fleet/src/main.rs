@@ -6,8 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::sync::Arc;
 
-mod client;
-use client::{parse_manifest, Client};
+use fleet::client::{parse_manifests, Client};
 
 #[derive(Parser)]
 #[command(name = "fleet", about = "Orchestrator for darwin sandboxes")]
@@ -35,18 +34,18 @@ enum Cmd {
         /// ephemeral in-memory control plane.
         #[arg(long)]
         data_dir: Option<std::path::PathBuf>,
-        /// Run the control plane as a Raft consensus group (HA). Single-node until
-        /// peers are added.
+        /// Run the control plane as a Raft consensus group (HA). Implied by --join.
         #[arg(long)]
         raft: bool,
-        /// This node's Raft id (must be unique across the cluster).
-        #[arg(long, default_value = "1")]
-        raft_id: u64,
+        /// This node's Raft id (unique across the cluster). Auto-derived from the
+        /// advertised address if omitted, so you rarely set it.
+        #[arg(long)]
+        raft_id: Option<u64>,
         /// Address peers use to reach this node (default: --listen).
         #[arg(long)]
         raft_addr: Option<String>,
-        /// Join an existing cluster via this control plane's API address instead of
-        /// bootstrapping a new one.
+        /// Add this node to an existing cluster: the URL of any control-plane member.
+        /// Implies --raft. Pair with --data-dir for durability.
         #[arg(long)]
         join: Option<String>,
         /// Admin bearer token — full access (clients send $FLEET_TOKEN).
@@ -181,6 +180,21 @@ async fn join_cluster(leader: String, id: u64, addr: String) {
     tracing::error!(id, "gave up joining raft cluster");
 }
 
+use fleet::derive_raft_id;
+
+/// Print how to grow the cluster (add nodes / add control-plane replicas) once the
+/// control plane is up — the "very simple bootstrap" hint, k3s/nomad style.
+fn print_join_hints(api_url: &str, ha: bool) {
+    eprintln!("\n  control plane ready — API at {api_url}");
+    eprintln!("  ├─ run a workload:   fleet --server {api_url} apply -f app.yaml");
+    eprintln!("  ├─ join a node:      fleet agent --server {api_url}");
+    if ha {
+        eprintln!("  └─ add control plane: fleet server --join {api_url} --raft-addr <this-host>:7070 --data-dir <dir>\n");
+    } else {
+        eprintln!("  └─ HA control plane: restart with --raft --data-dir <dir>, then --join to add members\n");
+    }
+}
+
 /// The machine hostname, or a pid-based fallback.
 fn default_node_name() -> String {
     std::process::Command::new("hostname")
@@ -250,24 +264,29 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            // --join implies raft (you can only join a consensus group).
+            let raft = raft || join.is_some();
             let mut raft_router = None;
             let store: Arc<dyn fleet_api::Store> = if raft {
                 let advertise = raft_addr.unwrap_or_else(|| listen.clone());
-                let rs = fleet_server::raft::RaftStore::new(raft_id, data_dir.clone()).await?;
+                // Auto-derive a stable, unique node id from the advertised address so
+                // users almost never set --raft-id (and a restart keeps the same id).
+                let id = raft_id.unwrap_or_else(|| derive_raft_id(&advertise));
+                let rs = fleet_server::raft::RaftStore::new(id, data_dir.clone()).await?;
                 raft_router = Some(fleet_server::raft::api::router(rs.clone()));
                 // Skip bootstrap/join on a restart that already has persisted state.
                 if rs.raft.is_initialized().await.unwrap_or(false) {
-                    tracing::info!(id = raft_id, "resuming from persisted raft state");
+                    tracing::info!(id, "resuming from persisted raft state");
                 } else {
-                    match join {
+                    match &join {
                         None => rs.init_single(advertise).await?,
                         Some(leader) => {
-                            tracing::info!(id = raft_id, %leader, "joining raft cluster");
-                            tokio::spawn(join_cluster(leader, raft_id, advertise));
+                            tracing::info!(id, %leader, "joining raft cluster");
+                            tokio::spawn(join_cluster(leader.clone(), id, advertise));
                         }
                     }
                 }
-                tracing::info!(id = raft_id, "raft control plane");
+                tracing::info!(id, "raft control plane");
                 rs as Arc<dyn fleet_api::Store>
             } else if let Some(dir) = data_dir {
                 std::fs::create_dir_all(&dir)?;
@@ -356,6 +375,8 @@ async fn main() -> Result<()> {
                     hb,
                 ));
             }
+            let scheme = if tls.is_some() { "https" } else { "http" };
+            print_join_hints(&format!("{scheme}://{listen}"), raft);
             fleet_server::serve_with(&listen, store, raft_router, auth_cfg, tls, liveness).await?;
         }
         Cmd::Agent {
@@ -429,11 +450,22 @@ async fn main() -> Result<()> {
         Cmd::Apply { file } => {
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
-            let mut obj = parse_manifest(&text)?;
-            if obj.metadata.namespace == fleet_api::DEFAULT_NAMESPACE && cli.namespace != "default" {
-                obj.metadata.namespace = cli.namespace.clone();
+            let client = Client::new(&cli.server);
+            // A file may hold several `---`-separated resources; apply each. A
+            // ResourceDefinition earlier in the file registers a kind used later, so we
+            // wait for the server to pick it up before continuing.
+            for mut obj in parse_manifests(&text)? {
+                if obj.metadata.namespace == fleet_api::DEFAULT_NAMESPACE && cli.namespace != "default" {
+                    obj.metadata.namespace = cli.namespace.clone();
+                }
+                let new_plural = (obj.kind == "ResourceDefinition")
+                    .then(|| obj.spec.get("plural").and_then(|v| v.as_str()).map(String::from))
+                    .flatten();
+                client.apply(obj)?;
+                if let Some(plural) = new_plural {
+                    client.await_kind(&plural);
+                }
             }
-            Client::new(&cli.server).apply(obj)?
         }
         Cmd::Logs { app } => Client::new(&cli.server).logs(&app, &cli.namespace)?,
         Cmd::Exec { app, command } => {

@@ -76,6 +76,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_agent_with_and_without_token() {
+        // no token -> a plain agent (default roots, no bearer middleware)
+        std::env::remove_var("FLEET_TOKEN");
+        let _plain = build_agent();
+        // with a token -> the BearerAuth middleware branch is wired
+        std::env::set_var("FLEET_TOKEN", "secret-tok");
+        let _authed = build_agent();
+        std::env::remove_var("FLEET_TOKEN");
+    }
+
+    #[test]
     fn is_pem_detects_a_pem_file() {
         let dir = std::env::temp_dir().join(format!("fleet-pem-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

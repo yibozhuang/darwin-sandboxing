@@ -22,7 +22,9 @@ impl Client {
     }
 
     /// Best-effort: register the server's kinds locally so custom resources resolve.
-    fn sync_kinds(&self) {
+    /// Refresh the local kind registry from the server (picks up kinds registered via
+    /// ResourceDefinitions). Best-effort.
+    pub fn sync_kinds(&self) {
         if let Ok(r) = self.agent.get(&format!("{}/api/v1/kinds", self.base)).call() {
             if let Ok(kinds) = r.into_json::<Vec<fleet_api::kinds::KindInfo>>() {
                 for k in kinds {
@@ -30,6 +32,20 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// After applying a ResourceDefinition, wait (briefly) for the server to register
+    /// its kind, re-syncing the local registry so subsequent resources of that kind
+    /// resolve. Returns true once `plural` is known.
+    pub fn await_kind(&self, plural: &str) -> bool {
+        for _ in 0..40 {
+            self.sync_kinds();
+            if fleet_api::resolve(plural).is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(75));
+        }
+        false
     }
 
     fn plural(kind: &str) -> Result<String> {
@@ -306,9 +322,23 @@ fn indent(v: &serde_json::Value) -> String {
         .join("\n")
 }
 
-/// Turn a manifest (YAML or JSON) into an Object.
+/// Turn a single-document manifest (YAML or JSON) into an Object.
 pub fn parse_manifest(text: &str) -> Result<Object> {
     serde_norway::from_str(text).context("parsing manifest (expected YAML or JSON)")
+}
+
+/// Parse a manifest that may contain several `---`-separated documents into a list of
+/// Objects (empty/comment-only documents are skipped).
+pub fn parse_manifests(text: &str) -> Result<Vec<Object>> {
+    use serde::Deserialize;
+    let mut objs = Vec::new();
+    for doc in serde_norway::Deserializer::from_str(text) {
+        let obj = Object::deserialize(doc).context("parsing manifest document")?;
+        if !obj.kind.is_empty() || !obj.metadata.name.is_empty() {
+            objs.push(obj);
+        }
+    }
+    Ok(objs)
 }
 
 /// Surface the apiserver's JSON error body instead of a bare status code.

@@ -1,8 +1,9 @@
 # fleet REST API
 
 The control plane serves one uniform REST surface over every resource kind. The machine-
-readable contract is [openapi.yaml](openapi.yaml) (OpenAPI 3.1); this page is the prose
-overview.
+readable contract is [openapi.yaml](openapi.yaml) (OpenAPI 3.1), **generated from the Rust
+types** — run `make openapi` to regenerate it (schemas come from the spec structs via
+`schemars`, so they never drift). This page is the prose overview.
 
 Base URL: `http://<server>` (default `http://127.0.0.1:7070`), or HTTPS when TLS is on.
 

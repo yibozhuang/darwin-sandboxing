@@ -29,7 +29,10 @@ fleet server [--listen 127.0.0.1:7070] [--agent]
 | `--listen` | Address to serve the REST API on |
 | `--agent` | Also run a node agent in-process (single-machine dev) |
 | `--data-dir` | Persist state to disk (durable across restarts); omit for in-memory |
-| `--raft` / `--raft-id` / `--raft-addr` / `--join` | Run as a Raft consensus group (HA); `--join URL` joins an existing cluster |
+| `--raft` | Run as a Raft consensus group (HA); single node until members are added |
+| `--join <url>` | Add this node to an existing cluster (implies `--raft`) — the URL of any member |
+| `--raft-addr` | Address peers reach this node at (default `--listen`) |
+| `--raft-id` | Node id — **auto-derived** from the address; you rarely set it |
 | `--token` / `--token-file` | Admin bearer token (full access) |
 | `--viewer-token` | Read-only bearer token (GET only); repeatable |
 | `--tls-cert` / `--tls-key` / `--tls-client-ca` | Serve HTTPS; `--tls-client-ca` requires mutual TLS |
@@ -51,6 +54,26 @@ fleet agent --server http://CP:7070 [--node NAME] [--advertise IP]
 | `--overlay` | Join the cross-node UDP overlay (utun; needs root) |
 | `--resync` | Reconcile/poll interval in seconds |
 | `--mock-runtime` | In-memory runtime (no dsbx) — for testing |
+
+## Bootstrapping a cluster
+
+Three commands, in order of how much you need:
+
+```sh
+# 1. A control plane (single-machine dev: add --agent to also run a node here)
+fleet server                                   # in-memory
+fleet server --raft --data-dir /var/fleet      # HA-capable + durable
+
+# 2. Join nodes — run on each worker machine
+fleet agent --server http://<cp-host>:7070
+
+# 3. Add control-plane replicas for HA — run on each extra CP machine
+fleet server --join http://<cp-host>:7070 --raft-addr <this-host>:7070 --data-dir /var/fleet
+```
+
+`fleet server` prints these exact commands (with your address filled in) on startup.
+Node ids are derived automatically, so `--join` is the only flag you need to grow the
+control plane.
 
 ## Working with resources
 

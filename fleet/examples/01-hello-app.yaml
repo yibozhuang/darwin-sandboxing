@@ -1,0 +1,13 @@
+# The simplest thing you can deploy: an App = an image + a replica count.
+# The scheduler places the replicas on ready nodes; the agent runs each as a dsbx
+# sandbox. `image` is a keg image tag present on the nodes.
+#
+#   fleet apply -f 01-hello-app.yaml
+#   fleet get apps
+#   fleet logs hello
+kind: App
+metadata:
+  name: hello
+spec:
+  image: hello:1
+  replicas: 3

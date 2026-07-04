@@ -1,0 +1,24 @@
+# Health checks + safe rolling updates.
+#
+# `health` makes the agent probe each replica on its own IP. A TCP connect is the
+# readiness signal; add `path` for an HTTP GET expecting 2xx. Effects:
+#   - only replicas passing the probe receive traffic (their Service endpoint is gated);
+#   - a replica that fails `failure_threshold` times in a row is restarted (self-heal).
+#
+# `max_unavailable` bounds a rolling update (when you change `image`): at most that many
+# replicas are down at once, and the roll only advances as new replicas become ready.
+#
+#   fleet apply -f 03-health-and-rollout.yaml
+#   # later: edit image to api:2 and re-apply -> replicas roll safely
+kind: App
+metadata:
+  name: api
+spec:
+  image: api:1
+  replicas: 5
+  ports: [8080]
+  health:
+    port: 8080
+    path: /healthz          # omit `path` for a plain TCP-connect check
+    failure_threshold: 3
+  max_unavailable: 2        # roll up to 2 at a time (default 1)

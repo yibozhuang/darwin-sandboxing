@@ -1,0 +1,26 @@
+# A peer-to-peer stateful cluster (Redis Cluster, Cassandra, etc.).
+#
+# This is the case that drives fleet's networking: every replica gets its OWN overlay
+# IP and binds its STANDARD ports, and that IP is reachable fleet-wide over the overlay.
+# So replicas can gossip peer-to-peer by IP:port whether they're co-located or spread
+# across nodes — exactly what a clustered database assumes. No port games, no per-node
+# NodePorts. Replicas discover each other through the Service (`redis.fleet`).
+#
+# Each replica also keeps its own persistent volume; the cluster replicates data at the
+# app layer, so a lost node degrades but doesn't lose the cluster.
+#
+#   fleet apply -f 07-stateful-cluster.yaml
+#   fleet get services      # each replica's IP:6379
+kind: App
+metadata:
+  name: redis
+spec:
+  image: redis-cluster:7
+  replicas: 6               # co-located or spread — both work; they gossip over the overlay
+  ports: [6379, 16379]      # data + cluster-bus, on standard ports (no collisions)
+  strategy: spread
+  volumes:
+    - name: data
+      env: REDIS_DATA_DIR
+  health:
+    port: 6379

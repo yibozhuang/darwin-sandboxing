@@ -11,6 +11,7 @@ pub mod dns;
 pub mod events;
 pub mod liveness;
 pub mod metrics;
+pub mod openapi;
 pub mod namespace;
 pub mod network;
 pub mod placement;

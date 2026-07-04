@@ -35,6 +35,11 @@ lint: ## clippy (deny warnings) + rustfmt check
 fmt: ## Apply rustfmt
 	$(CARGO) fmt
 
+.PHONY: openapi
+openapi: ## Regenerate fleet/docs/openapi.yaml from the code (schemars)
+	$(CARGO) run -q -p fleet-server --example openapi > fleet/docs/openapi.yaml
+	@echo "wrote fleet/docs/openapi.yaml"
+
 .PHONY: coverage
 coverage: ## Unit-test line coverage summary
 	$(CARGO) llvm-cov --workspace --summary-only
