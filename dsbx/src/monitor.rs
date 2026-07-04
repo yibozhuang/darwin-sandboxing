@@ -76,12 +76,12 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 fn install_signal_forwarding(pid: i32) {
     FORWARD_PGID.store(pid, Ordering::SeqCst);
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        unsafe { libc::signal(sig, forward_signal as libc::sighandler_t) };
+        unsafe { libc::signal(sig, forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
     }
     // pause/resume control (sent by the CLI to the detached supervisor).
     unsafe {
-        libc::signal(libc::SIGUSR1, pause_handler as libc::sighandler_t);
-        libc::signal(libc::SIGUSR2, resume_handler as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, pause_handler as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        libc::signal(libc::SIGUSR2, resume_handler as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
 }
 
@@ -220,7 +220,7 @@ fn memory_sampler(
     while alive.load(Ordering::SeqCst) {
         ticks = ticks.wrapping_add(1);
         // ~1s cadence: reload limits from policy.json if it changed (`update`).
-        if ticks % 10 == 0 {
+        if ticks.is_multiple_of(10) {
             if let Some(ref p) = reload_path {
                 if let Ok(m) = std::fs::metadata(p).and_then(|md| md.modified()) {
                     if Some(m) != last_mtime {
