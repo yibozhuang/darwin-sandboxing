@@ -3,6 +3,10 @@
 //! `scale`. Manifests are YAML or JSON (both parse via the YAML reader). Kept
 //! deliberately simple; the web UI uses the same REST surface.
 
+// This module wraps `ureq`, whose `Error` enum is large; propagating it in `Result`s is
+// intentional (boxing every call would be churn for no runtime benefit).
+#![allow(clippy::result_large_err)]
+
 use anyhow::{bail, Context, Result};
 use fleet_api::{resolve, List, Object};
 

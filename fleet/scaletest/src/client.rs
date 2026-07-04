@@ -1,6 +1,10 @@
 //! HTTP helpers against the control plane: deploy/scale apps, run CLI ops, and poll
 //! `/metrics` for the scaling signals we assert on.
 
+// This module wraps `ureq`, whose `Error` enum is large; propagating it in `Result`s is
+// intentional (boxing every call would be churn for no runtime benefit).
+#![allow(clippy::result_large_err)]
+
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 

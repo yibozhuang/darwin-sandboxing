@@ -27,7 +27,7 @@ Download the latest release — a **universal** macOS binary (Apple Silicon + In
 
 ```sh
 VERSION=v0.1.0
-curl -fsSL "https://github.com/yibozhuang/dsbx/releases/download/$VERSION/darwin-sandboxing-$VERSION-macos-universal.tar.gz" | tar -xz
+curl -fsSL "https://github.com/yibozhuang/darwin-sandboxing/releases/download/$VERSION/darwin-sandboxing-$VERSION-macos-universal.tar.gz" | tar -xz
 sudo install "darwin-sandboxing-$VERSION-macos-universal/"{dsbx,keg,fleet} /usr/local/bin/
 dsbx --version && keg --version && fleet --version
 ```
