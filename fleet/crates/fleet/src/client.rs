@@ -289,26 +289,40 @@ impl Client {
         Ok(())
     }
 
+    /// GET an object, apply `edit`, PUT it — retrying on a version conflict, since
+    /// controllers may update the object (a Node's ready/count, an App's status)
+    /// between our read and write, especially under load.
+    fn update_retry(&self, url: &str, edit: impl Fn(&mut Object)) -> Result<()> {
+        for _ in 0..8 {
+            let mut obj: Object = self.agent.get(url).call().map_err(nice)?.into_json()?;
+            edit(&mut obj);
+            match self.agent.put(url).send_json(&obj) {
+                Ok(_) => return Ok(()),
+                Err(ureq::Error::Status(409, _)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(nice(e)),
+            }
+        }
+        bail!("{url} kept changing under concurrent updates; try again")
+    }
+
     /// `scale <app> <replicas>` — patch an App's replica count.
     pub fn scale(&self, name: &str, replicas: u32, ns: &str) -> Result<()> {
-        let plural = Self::plural("App")?;
-        let url = self.item_url(&plural, ns, name);
-        let mut obj: Object = self.agent.get(&url).call().map_err(nice)?.into_json()?;
-        obj.spec["replicas"] = serde_json::json!(replicas);
-        self.agent.put(&url).send_json(&obj).map_err(nice)?;
+        let url = self.item_url(&Self::plural("App")?, ns, name);
+        self.update_retry(&url, |obj| obj.spec["replicas"] = serde_json::json!(replicas))?;
         println!("App/{name} scaled to {replicas}");
         Ok(())
     }
 
     /// Set a node's scheduling state: `unschedulable` (cordon) + `draining` (evict).
     pub fn cordon(&self, node: &str, unschedulable: bool, draining: bool) -> Result<()> {
-        let plural = Self::plural("Node")?;
-        let url = self.item_url(&plural, "default", node);
-        let mut obj: Object = self.agent.get(&url).call().map_err(nice)?.into_json()?;
-        obj.spec["unschedulable"] = serde_json::json!(unschedulable);
-        obj.spec["draining"] = serde_json::json!(draining);
-        self.agent.put(&url).send_json(&obj).map_err(nice)?;
-        Ok(())
+        let url = self.item_url(&Self::plural("Node")?, "default", node);
+        self.update_retry(&url, |obj| {
+            obj.spec["unschedulable"] = serde_json::json!(unschedulable);
+            obj.spec["draining"] = serde_json::json!(draining);
+        })
     }
 }
 

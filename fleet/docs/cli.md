@@ -31,6 +31,7 @@ fleet server [--listen 127.0.0.1:7070] [--agent]
 | `--data-dir` | Persist state to disk (durable across restarts); omit for in-memory |
 | `--raft` | Run as a Raft consensus group (HA); single node until members are added |
 | `--join <url>` | Add this node to an existing cluster (implies `--raft`) — the URL of any member |
+| `--learner` | With `--join`: join as a non-voting **read replica** (scales reads without enlarging the write quorum) instead of a voter |
 | `--raft-addr` | Address peers reach this node at (default `--listen`) |
 | `--raft-id` | Node id — **auto-derived** from the address; you rarely set it |
 | `--token` / `--token-file` | Admin bearer token (full access) |
@@ -74,6 +75,12 @@ fleet server --join http://<cp-host>:7070 --raft-addr <this-host>:7070 --data-di
 `fleet server` prints these exact commands (with your address filled in) on startup.
 Node ids are derived automatically, so `--join` is the only flag you need to grow the
 control plane.
+
+**Voters vs learners.** Keep the voter count small (3 or 5) — every voter enlarges the
+write quorum, so more voters mean slower writes but more fault tolerance. To scale
+*reads* past that, add **learners** (`--join <url> --learner`): non-voting replicas that
+receive the data and serve reads without joining the quorum. Point read-heavy clients at
+learners, and writes/heartbeats at a voter.
 
 ## Working with resources
 

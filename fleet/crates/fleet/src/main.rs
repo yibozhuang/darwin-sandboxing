@@ -48,6 +48,11 @@ enum Cmd {
         /// Implies --raft. Pair with --data-dir for durability.
         #[arg(long)]
         join: Option<String>,
+        /// Join as a non-voting learner (read replica) instead of a voter. Learners
+        /// scale reads without enlarging the write quorum — use these to grow the
+        /// control plane past 3–5 voters.
+        #[arg(long)]
+        learner: bool,
         /// Admin bearer token — full access (clients send $FLEET_TOKEN).
         #[arg(long, env = "FLEET_TOKEN")]
         token: Option<String>,
@@ -155,7 +160,7 @@ enum RaftAction {
 /// Ask an existing cluster (via the leader's API address) to admit this node.
 /// Retries a few times, since the leader starts replicating to us immediately and
 /// our own `/raft` endpoints need a moment to come up.
-async fn join_cluster(leader: String, id: u64, addr: String) {
+async fn join_cluster(leader: String, id: u64, addr: String, voter: bool) {
     let leader = leader.trim_end_matches('/').to_string();
     for attempt in 1..=20 {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -163,7 +168,7 @@ async fn join_cluster(leader: String, id: u64, addr: String) {
         let res = tokio::task::spawn_blocking(move || {
             fleet_api::client::build_agent()
                 .post(&format!("{leader}/raft/join"))
-                .send_json(serde_json::json!({ "id": id, "addr": addr }))
+                .send_json(serde_json::json!({ "id": id, "addr": addr, "voter": voter }))
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.into_string().map_err(|e| e.to_string()))
         })
@@ -230,6 +235,7 @@ async fn main() -> Result<()> {
             raft_id,
             raft_addr,
             join,
+            learner,
             token,
             token_file,
             viewer_tokens,
@@ -282,7 +288,7 @@ async fn main() -> Result<()> {
                         None => rs.init_single(advertise).await?,
                         Some(leader) => {
                             tracing::info!(id, %leader, "joining raft cluster");
-                            tokio::spawn(join_cluster(leader.clone(), id, advertise));
+                            tokio::spawn(join_cluster(leader.clone(), id, advertise, !learner));
                         }
                     }
                 }

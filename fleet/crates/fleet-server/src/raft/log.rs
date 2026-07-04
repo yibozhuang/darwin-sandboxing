@@ -1,6 +1,8 @@
-//! In-memory Raft log storage. Holds the replicated log entries, the persisted
-//! vote, and the committed marker. (Disk persistence of the log is a follow-up; the
-//! state-machine snapshot already captures applied state.)
+//! Raft log storage: replicated entries in memory, persisted **append-only** to disk.
+//! Appends write only the new entries (O(new)) so a write burst — thousands of nodes
+//! registering — doesn't rewrite the whole log each time (that was O(n²)). The rare
+//! truncate (log conflict) and purge (post-snapshot compaction) paths rewrite the file;
+//! vote/committed/purge-point live in a tiny sibling metadata file.
 
 use super::{NodeId, TypeConfig};
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage};
@@ -8,29 +10,76 @@ use openraft::{Entry, LogId, OptionalSend, RaftLogReader, StorageError, Vote};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
+use std::io::{BufRead, Write};
 use std::ops::RangeBounds;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// Small, frequently-updated metadata (vote/committed/purge point) kept in its own file.
+#[derive(Default, Serialize, Deserialize)]
+struct Meta {
+    last_purged: Option<LogId<NodeId>>,
+    committed: Option<LogId<NodeId>>,
+    vote: Option<Vote<NodeId>>,
+}
+
+#[derive(Debug, Default)]
 struct Inner {
     last_purged: Option<LogId<NodeId>>,
     log: BTreeMap<u64, Entry<TypeConfig>>,
     committed: Option<LogId<NodeId>>,
     vote: Option<Vote<NodeId>>,
-    #[serde(skip)]
-    path: Option<PathBuf>,
+    path: Option<PathBuf>, // metadata file; entries live alongside it (.entries)
 }
 
 impl Inner {
-    /// Atomically persist the log to disk (best-effort) if a path is configured.
-    fn save(&self) {
+    fn entries_path(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_extension("entries"))
+    }
+
+    /// Persist the small metadata (O(1)).
+    fn save_meta(&self) {
         let Some(path) = &self.path else { return };
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let tmp = path.with_extension("tmp");
+        let meta = Meta { last_purged: self.last_purged, committed: self.committed, vote: self.vote };
+        if let Ok(bytes) = serde_json::to_vec(&meta) {
+            let tmp = path.with_extension("mtmp");
             if std::fs::write(&tmp, &bytes).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
             }
+        }
+    }
+
+    /// Append new entries to the log file (O(new)) — the hot path. Each entry is one
+    /// JSON line; the file grows until a purge/truncate rewrites it.
+    fn append_entries(&self, new: &[Entry<TypeConfig>]) {
+        let Some(ep) = self.entries_path() else { return };
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&ep) {
+            for e in new {
+                if let Ok(mut line) = serde_json::to_vec(e) {
+                    line.push(b'\n');
+                    let _ = f.write_all(&line);
+                }
+            }
+            let _ = f.flush();
+        }
+    }
+
+    /// Rewrite the whole entries file from the in-memory log (O(n)) — only on the rare
+    /// truncate (log conflict) / purge (post-snapshot compaction) paths.
+    fn rewrite_entries(&self) {
+        let Some(ep) = self.entries_path() else { return };
+        let tmp = ep.with_extension("etmp");
+        if let Ok(mut f) = std::fs::File::create(&tmp) {
+            for e in self.log.values() {
+                if let Ok(mut line) = serde_json::to_vec(e) {
+                    line.push(b'\n');
+                    if f.write_all(&line).is_err() {
+                        return;
+                    }
+                }
+            }
+            let _ = f.flush();
+            let _ = std::fs::rename(&tmp, &ep);
         }
     }
 }
@@ -41,16 +90,32 @@ pub struct LogStore {
 }
 
 impl LogStore {
-    /// Open a durable log at `path`, loading any existing entries/vote.
+    /// Open a durable log at `path`, loading metadata + the append-only entries file.
     pub fn open(path: PathBuf) -> Self {
-        let mut inner: Inner = std::fs::read(&path)
+        let meta: Meta = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        inner.path = Some(path);
-        LogStore {
-            inner: Arc::new(Mutex::new(inner)),
+        let entries_path = path.with_extension("entries");
+        let mut log = BTreeMap::new();
+        if let Ok(f) = std::fs::File::open(&entries_path) {
+            for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(e) = serde_json::from_str::<Entry<TypeConfig>>(&line) {
+                    log.insert(e.log_id.index, e);
+                }
+            }
         }
+        let inner = Inner {
+            last_purged: meta.last_purged,
+            committed: meta.committed,
+            vote: meta.vote,
+            log,
+            path: Some(path),
+        };
+        LogStore { inner: Arc::new(Mutex::new(inner)) }
     }
 }
 
@@ -88,7 +153,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
         let mut inner = self.inner.lock().unwrap();
         inner.vote = Some(*vote);
-        inner.save();
+        inner.save_meta();
         Ok(())
     }
 
@@ -98,7 +163,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     ) -> Result<(), StorageError<NodeId>> {
         let mut inner = self.inner.lock().unwrap();
         inner.committed = committed;
-        inner.save();
+        inner.save_meta();
         Ok(())
     }
 
@@ -116,10 +181,11 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     {
         {
             let mut inner = self.inner.lock().unwrap();
-            for e in entries {
-                inner.log.insert(e.log_id.index, e);
+            let new: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
+            for e in &new {
+                inner.log.insert(e.log_id.index, e.clone());
             }
-            inner.save();
+            inner.append_entries(&new);
         }
         callback.log_io_completed(Ok(()));
         Ok(())
@@ -128,7 +194,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         let mut inner = self.inner.lock().unwrap();
         inner.log.split_off(&log_id.index);
-        inner.save();
+        inner.rewrite_entries();
         Ok(())
     }
 
@@ -139,7 +205,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         for k in keys {
             inner.log.remove(&k);
         }
-        inner.save();
+        inner.rewrite_entries();
+        inner.save_meta();
         Ok(())
     }
 
