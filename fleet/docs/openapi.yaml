@@ -1,0 +1,309 @@
+openapi: 3.1.0
+info:
+  title: fleet control-plane API
+  description: >
+    Uniform REST surface over every resource kind in fleet, an orchestrator for macOS
+    sandbox fleets. Every kind shares the same object envelope and the same verbs.
+  version: v1
+  license:
+    name: See repository
+
+servers:
+  - url: http://127.0.0.1:7070
+    description: Local control plane (default)
+
+security:
+  - bearerAuth: []
+  - {}   # open when no tokens are configured
+
+tags:
+  - name: resources
+    description: Generic CRUD + watch over any kind
+  - name: cluster
+    description: Health, metrics, node heartbeats
+
+paths:
+  /api/v1/kinds:
+    get:
+      tags: [resources]
+      summary: List registered kinds
+      responses:
+        "200":
+          description: The kinds known to this server
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    kind: { type: string }
+                    plural: { type: string }
+                    namespaced: { type: boolean }
+
+  /api/v1/{plural}:
+    parameters:
+      - $ref: "#/components/parameters/Plural"
+    get:
+      tags: [resources]
+      summary: List objects of a kind, or watch changes
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+        - name: watch
+          in: query
+          required: false
+          description: If true, stream changes as Server-Sent Events instead of a snapshot.
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: A list (or, with watch=true, a text/event-stream of objects)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/List" }
+            text/event-stream:
+              schema: { type: string }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [resources]
+      summary: Create an object
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Object" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Object" }
+        "409": { $ref: "#/components/responses/Error" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /api/v1/{plural}/{namespace}/{name}:
+    parameters:
+      - $ref: "#/components/parameters/Plural"
+      - name: namespace
+        in: path
+        required: true
+        schema: { type: string }
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [resources]
+      summary: Get one object
+      responses:
+        "200":
+          description: The object
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Object" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [resources]
+      summary: Replace an object
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Object" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Object" }
+        "409": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [resources]
+      summary: Delete an object
+      responses:
+        "200": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /healthz:
+    get:
+      tags: [cluster]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: ok
+          content:
+            text/plain: { schema: { type: string, example: ok } }
+
+  /metrics:
+    get:
+      tags: [cluster]
+      summary: Prometheus metrics
+      security: []
+      responses:
+        "200":
+          description: Metrics in Prometheus text format
+          content:
+            text/plain: { schema: { type: string } }
+
+  /heartbeat:
+    post:
+      tags: [cluster]
+      summary: Node heartbeat (agents only; recorded in memory, never the store)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                node: { type: string }
+                sandbox_count: { type: integer }
+                sandbox_ips:
+                  type: object
+                  additionalProperties: { type: string }
+                ready:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200": { description: Recorded }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    Plural:
+      name: plural
+      in: path
+      required: true
+      description: The kind's plural (apps, services, ingresses, networkpolicies, nodes, ...)
+      schema: { type: string }
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error: { type: string }
+
+  schemas:
+    Metadata:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        namespace: { type: string, default: default }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+        annotations:
+          type: object
+          additionalProperties: { type: string }
+        uid: { type: string }
+        resourceVersion: { type: integer, description: Monotonic cluster revision }
+        creationTimestamp: { type: string, format: date-time }
+        deletionTimestamp: { type: string, format: date-time }
+
+    Object:
+      type: object
+      description: The envelope shared by every resource kind.
+      properties:
+        apiVersion: { type: string, default: v1 }
+        kind: { type: string }
+        metadata: { $ref: "#/components/schemas/Metadata" }
+        spec:
+          description: Desired state (user-owned). Shape depends on kind — see AppSpec etc.
+          type: object
+          additionalProperties: true
+        status:
+          description: Observed state (controller-owned).
+          type: object
+          additionalProperties: true
+
+    List:
+      type: object
+      properties:
+        kind: { type: string }
+        apiVersion: { type: string }
+        resourceVersion: { type: integer }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Object" }
+
+    # --- example spec shapes (the `spec` field for these kinds) ---
+
+    AppSpec:
+      type: object
+      required: [image]
+      properties:
+        image: { type: string }
+        replicas: { type: integer, default: 1 }
+        ports:
+          type: array
+          items: { type: integer }
+        env:
+          type: array
+          items: { type: string, description: "KEY=VALUE" }
+        resources:
+          type: object
+          properties:
+            cpu: { type: number, description: cores }
+            memory: { type: integer, description: bytes }
+        strategy: { type: string, enum: [spread, binpack], default: spread }
+        priority: { type: integer, default: 0 }
+        placement:
+          type: object
+          description: Node-label selector
+          additionalProperties: { type: string }
+        max_unavailable: { type: integer, default: 1 }
+        health: { $ref: "#/components/schemas/Probe" }
+        volumes:
+          type: array
+          items: { $ref: "#/components/schemas/VolumeMount" }
+
+    Probe:
+      type: object
+      required: [port]
+      properties:
+        port: { type: integer }
+        path: { type: string, description: HTTP GET path expecting 2xx (else TCP connect) }
+        failure_threshold: { type: integer, default: 3 }
+
+    VolumeMount:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        env: { type: string, description: App env var set to the volume's host path }
+
+    ServiceSpec:
+      type: object
+      properties:
+        app: { type: string }
+        ports:
+          type: array
+          items: { type: integer }
+
+    IngressSpec:
+      type: object
+      required: [port, service]
+      properties:
+        port: { type: integer }
+        service: { type: string }
+
+    NetworkPolicySpec:
+      type: object
+      required: [target]
+      properties:
+        target: { type: string }
+        allow_from:
+          type: array
+          items: { type: string }

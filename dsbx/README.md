@@ -68,7 +68,9 @@ State lives under `$DSBX_ROOT` (default `~/.dsbx/<id>/`).
 ## What it can and can't do
 
 **Enforced (Seatbelt + public APIs):** filesystem-write / exec confinement;
-network — all, **per-port** (`network_ports`), or denied; read blocking
+network — all, **per-port** (`network_ports`), or denied; **per-sandbox bind address**
+(`DSBX_BIND_IP` — an injected dylib rewrites `bind(0.0.0.0)` to a given IP, so many
+co-located sandboxes share standard ports without collision); read blocking
 (`deny_read`, `deny_home_reads`, or deny-host-data + `allow_read` shares);
 **GPU/Metal** access (`allow_gpu`, e.g. for MLX); **process-visibility isolation**
 (`hide_processes`); private per-sandbox `$TMPDIR` (`private_tmp`); a hardened
@@ -99,7 +101,9 @@ others can `keg run <ref>`.
 
 `policy.rs` (schema) · `sandbox.rs` (SBPL) · `spawn.rs` (fork→sandbox→exec) ·
 `monitor.rs` (tree caps, signals, accounting) · `daemon.rs` (detached supervisor) ·
-`state.rs` (registry) · `oci.rs` (bundle import) · `sys.rs` (FFI) · `main.rs` (CLI).
+`state.rs` (registry) · `oci.rs` (bundle import) · `interpose.rs` (embeds + injects the
+`bind()` interposer, built from `bindshim.rs` by `build.rs`) · `sys.rs` (FFI) ·
+`main.rs` (CLI).
 
 Build/test targets are in the root [`Makefile`](../Makefile) (`make build`,
 `make test`, `make lint`, `make coverage`).

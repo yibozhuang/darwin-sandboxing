@@ -252,6 +252,14 @@ fn ensure_account(account: &str, uid: u32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cidr_and_octet_helpers() {
+        assert_eq!(cidr_prefix("127.30.5.0/24"), "127.30.5");
+        assert_eq!(net24_of("127.30.5.42"), "127.30.5.0/24");
+        assert_eq!(host_octet("127.30.5.42"), Some(42));
+        assert_eq!(host_octet("garbage"), None);
+    }
+
     fn nref(name: &str, k: u8) -> NetRef {
         NetRef {
             network: name.into(),

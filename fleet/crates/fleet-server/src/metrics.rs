@@ -94,3 +94,40 @@ pub fn render_http(b: &mut String) {
         h.duration_count.load(Relaxed)
     ));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_increments_the_right_class_and_duration() {
+        // delta-based so it's robust to other tests touching the global counters
+        let (ok0, bad0, cnt0, sum0) = {
+            let h = http();
+            (
+                h.reqs_2xx.load(Relaxed),
+                h.reqs_4xx.load(Relaxed),
+                h.duration_count.load(Relaxed),
+                h.duration_ms_sum.load(Relaxed),
+            )
+        };
+        record(200, 5);
+        record(404, 7);
+        let h = http();
+        assert_eq!(h.reqs_2xx.load(Relaxed), ok0 + 1);
+        assert_eq!(h.reqs_4xx.load(Relaxed), bad0 + 1);
+        assert_eq!(h.duration_count.load(Relaxed), cnt0 + 2);
+        assert_eq!(h.duration_ms_sum.load(Relaxed), sum0 + 12);
+    }
+
+    #[test]
+    fn render_http_has_all_series() {
+        let mut s = String::new();
+        render_http(&mut s);
+        for class in ["2xx", "3xx", "4xx", "5xx"] {
+            assert!(s.contains(&format!("fleet_http_requests_total{{class=\"{class}\"}}")));
+        }
+        assert!(s.contains("fleet_http_request_duration_ms_sum"));
+        assert!(s.contains("fleet_http_request_duration_ms_count"));
+    }
+}

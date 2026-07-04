@@ -327,13 +327,20 @@ fn nice(e: ureq::Error) -> anyhow::Error {
 }
 
 fn print_table(kind: &str, items: &[Object]) {
+    print!("{}", render_table(kind, items));
+}
+
+/// Render the `get` table for a kind (pure — testable).
+pub fn render_table(kind: &str, items: &[Object]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
     if items.is_empty() {
-        println!("No {kind} found.");
-        return;
+        let _ = writeln!(out, "No {kind} found.");
+        return out;
     }
     match kind {
         "App" => {
-            println!("{:<20} {:<8} {:<28} AGE", "NAME", "READY", "IMAGE");
+            let _ = writeln!(out, "{:<20} {:<8} {:<28} AGE", "NAME", "READY", "IMAGE");
             for o in items {
                 let want = o.spec.get("replicas").and_then(|v| v.as_u64()).unwrap_or(1);
                 let ready = o
@@ -342,7 +349,7 @@ fn print_table(kind: &str, items: &[Object]) {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let image = o.spec.get("image").and_then(|v| v.as_str()).unwrap_or("-");
-                println!(
+                let _ = writeln!(out, 
                     "{:<20} {:<8} {:<28} {}",
                     o.metadata.name,
                     format!("{ready}/{want}"),
@@ -352,28 +359,28 @@ fn print_table(kind: &str, items: &[Object]) {
             }
         }
         "ResourceDefinition" => {
-            println!("{:<20} {:<16} {:<18} AGE", "NAME", "KIND", "PLURAL");
+            let _ = writeln!(out, "{:<20} {:<16} {:<18} AGE", "NAME", "KIND", "PLURAL");
             for o in items {
                 let g = |k: &str| o.spec.get(k).and_then(|v| v.as_str()).unwrap_or("-");
-                println!("{:<20} {:<16} {:<18} {}", o.metadata.name, g("kind"), g("plural"), age(o));
+                let _ = writeln!(out, "{:<20} {:<16} {:<18} {}", o.metadata.name, g("kind"), g("plural"), age(o));
             }
         }
         "Namespace" => {
-            println!("{:<24} AGE", "NAME");
+            let _ = writeln!(out, "{:<24} AGE", "NAME");
             for o in items {
-                println!("{:<24} {}", o.metadata.name, age(o));
+                let _ = writeln!(out, "{:<24} {}", o.metadata.name, age(o));
             }
         }
         "Ingress" => {
-            println!("{:<18} {:<8} {:<14} AGE", "NAME", "PORT", "SERVICE");
+            let _ = writeln!(out, "{:<18} {:<8} {:<14} AGE", "NAME", "PORT", "SERVICE");
             for o in items {
                 let port = o.spec.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
                 let svc = o.spec.get("service").and_then(|v| v.as_str()).unwrap_or("-");
-                println!("{:<18} {:<8} {:<14} {}", o.metadata.name, port, svc, age(o));
+                let _ = writeln!(out, "{:<18} {:<8} {:<14} {}", o.metadata.name, port, svc, age(o));
             }
         }
         "NetworkPolicy" => {
-            println!("{:<18} {:<12} {:<24} AGE", "NAME", "TARGET", "ALLOW-FROM");
+            let _ = writeln!(out, "{:<18} {:<12} {:<24} AGE", "NAME", "TARGET", "ALLOW-FROM");
             for o in items {
                 let target = o.spec.get("target").and_then(|v| v.as_str()).unwrap_or("-");
                 let allow = o
@@ -383,11 +390,11 @@ fn print_table(kind: &str, items: &[Object]) {
                     .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "(deny all)".into());
-                println!("{:<18} {:<12} {:<24} {}", o.metadata.name, target, allow, age(o));
+                let _ = writeln!(out, "{:<18} {:<12} {:<24} {}", o.metadata.name, target, allow, age(o));
             }
         }
         "Service" => {
-            println!("{:<18} {:<10} {:<6} ENDPOINTS", "NAME", "APP", "PORTS");
+            let _ = writeln!(out, "{:<18} {:<10} {:<6} ENDPOINTS", "NAME", "APP", "PORTS");
             for o in items {
                 let app = o.spec.get("app").and_then(|v| v.as_str()).unwrap_or("-");
                 let ports = o
@@ -397,18 +404,18 @@ fn print_table(kind: &str, items: &[Object]) {
                     .map(|a| a.iter().filter_map(|p| p.as_u64()).map(|p| p.to_string()).collect::<Vec<_>>().join(","))
                     .unwrap_or_default();
                 let n = o.status.get("endpoints").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                println!("{:<18} {:<10} {:<6} {}", o.metadata.name, app, ports, n);
+                let _ = writeln!(out, "{:<18} {:<10} {:<6} {}", o.metadata.name, app, ports, n);
             }
         }
         "Network" => {
-            println!("{:<20} {:<20} AGE", "NAME", "CIDR");
+            let _ = writeln!(out, "{:<20} {:<20} AGE", "NAME", "CIDR");
             for o in items {
                 let cidr = o.status.get("cidr").and_then(|v| v.as_str()).unwrap_or("-");
-                println!("{:<20} {:<20} {}", o.metadata.name, cidr, age(o));
+                let _ = writeln!(out, "{:<20} {:<20} {}", o.metadata.name, cidr, age(o));
             }
         }
         "Event" => {
-            println!("{:<6} {:<16} {:<18} MESSAGE", "AGE", "REASON", "OBJECT");
+            let _ = writeln!(out, "{:<6} {:<16} {:<18} MESSAGE", "AGE", "REASON", "OBJECT");
             // oldest first so the newest is at the bottom (like a log)
             let mut evs: Vec<&Object> = items.iter().collect();
             evs.sort_by_key(|o| o.metadata.creation_timestamp.clone());
@@ -424,7 +431,7 @@ fn print_table(kind: &str, items: &[Object]) {
                         )
                     })
                     .unwrap_or_default();
-                println!(
+                let _ = writeln!(out, 
                     "{:<6} {:<16} {:<18} {}",
                     age(o),
                     o.spec.get("reason").and_then(|v| v.as_str()).unwrap_or("-"),
@@ -434,7 +441,7 @@ fn print_table(kind: &str, items: &[Object]) {
             }
         }
         "Node" => {
-            println!("{:<20} {:<10} {:<14} {:<10} AGE", "NAME", "READY", "SCHEDULABLE", "SANDBOXES");
+            let _ = writeln!(out, "{:<20} {:<10} {:<14} {:<10} AGE", "NAME", "READY", "SCHEDULABLE", "SANDBOXES");
             for o in items {
                 let ready = o.status.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                 let n = o.status.get("sandbox_count").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -445,7 +452,7 @@ fn print_table(kind: &str, items: &[Object]) {
                 } else {
                     "Schedulable"
                 };
-                println!(
+                let _ = writeln!(out, 
                     "{:<20} {:<10} {:<14} {:<10} {}",
                     o.metadata.name,
                     if ready { "Ready" } else { "NotReady" },
@@ -456,9 +463,9 @@ fn print_table(kind: &str, items: &[Object]) {
             }
         }
         _ => {
-            println!("{:<24} {:<16} AGE", "NAME", "NAMESPACE");
+            let _ = writeln!(out, "{:<24} {:<16} AGE", "NAME", "NAMESPACE");
             for o in items {
-                println!(
+                let _ = writeln!(out, 
                     "{:<24} {:<16} {}",
                     o.metadata.name,
                     o.metadata.namespace,
@@ -467,6 +474,7 @@ fn print_table(kind: &str, items: &[Object]) {
             }
         }
     }
+    out
 }
 
 /// Human age from the creation_timestamp (unix seconds).
@@ -510,5 +518,63 @@ mod tests {
         let j = parse_manifest(r#"{"kind":"App","metadata":{"name":"api"},"spec":{"image":"a:1"}}"#)
             .unwrap();
         assert_eq!(j.metadata.name, "api");
+    }
+
+    fn obj(kind: &str, name: &str, spec: serde_json::Value, status: serde_json::Value) -> Object {
+        let mut o = Object::new(kind, name);
+        o.spec = spec;
+        o.status = status;
+        o
+    }
+
+    #[test]
+    fn renders_app_table() {
+        let app = obj("App", "web", serde_json::json!({"image":"web:1","replicas":3}), serde_json::json!({"readyReplicas":2}));
+        let out = render_table("App", &[app]);
+        assert!(out.contains("NAME") && out.contains("READY") && out.contains("IMAGE"));
+        assert!(out.contains("web") && out.contains("2/3") && out.contains("web:1"));
+    }
+
+    #[test]
+    fn renders_node_ingress_and_empty() {
+        assert!(render_table("App", &[]).contains("No App found"));
+        let node = obj("Node", "node-a", serde_json::json!({"unschedulable":true}), serde_json::json!({"ready":true,"sandbox_count":5}));
+        let out = render_table("Node", &[node]);
+        assert!(out.contains("node-a") && out.contains("Ready") && out.contains("Cordoned") && out.contains('5'));
+        let drain = obj("Node", "node-b", serde_json::json!({"draining":true}), serde_json::json!({"ready":true}));
+        assert!(render_table("Node", &[drain]).contains("Draining"));
+        let ing = obj("Ingress", "in", serde_json::json!({"port":9090,"service":"web"}), serde_json::Value::Null);
+        let out = render_table("Ingress", &[ing]);
+        assert!(out.contains("9090") && out.contains("web"));
+    }
+
+    #[test]
+    fn renders_policy_service_and_unknown_kind() {
+        let np = obj("NetworkPolicy", "lock", serde_json::json!({"target":"db","allow_from":["api"]}), serde_json::Value::Null);
+        let out = render_table("NetworkPolicy", &[np]);
+        assert!(out.contains("db") && out.contains("api"));
+        let deny = obj("NetworkPolicy", "shut", serde_json::json!({"target":"db"}), serde_json::Value::Null);
+        assert!(render_table("NetworkPolicy", &[deny]).contains("deny all"));
+        let svc = obj("Service", "web", serde_json::json!({"app":"web","ports":[8080]}), serde_json::json!({"endpoints":[{"address":"x"}]}));
+        let out = render_table("Service", &[svc]);
+        assert!(out.contains("web") && out.contains("8080"));
+        // an unknown kind falls back to the generic NAME/NAMESPACE table
+        assert!(render_table("Widget", &[Object::new("Widget", "w1")]).contains("w1"));
+    }
+
+    #[test]
+    fn age_formats_by_magnitude() {
+        let mut o = Object::new("App", "x");
+        assert_eq!(age(&o), "-", "no timestamp");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        o.metadata.creation_timestamp = Some((now - 30).to_string());
+        assert!(age(&o).ends_with('s'));
+        o.metadata.creation_timestamp = Some((now - 2 * 3600).to_string());
+        assert!(age(&o).ends_with('h'));
+        o.metadata.creation_timestamp = Some((now - 3 * 86400).to_string());
+        assert!(age(&o).ends_with('d'));
     }
 }
