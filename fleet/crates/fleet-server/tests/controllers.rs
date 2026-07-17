@@ -147,3 +147,67 @@ async fn controllers_reconcile_an_app_end_to_end() {
         "service endpoints built from reported overlay IPs"
     );
 }
+
+/// `readyReplicas` must report what the agents actually run, never what the scheduler
+/// merely planned. It used to be set to the placement count, so an App whose replicas all
+/// failed to start (bad image, failing pull, crash-loop) still displayed "N/N READY" —
+/// the worst lie an orchestrator can tell an operator. Placement is intent;
+/// liveness (agent heartbeats) is the truth.
+#[tokio::test]
+async fn ready_replicas_reflect_reality_not_placement() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let live = Liveness::default();
+    let tick = Duration::from_millis(60);
+    tokio::spawn(scheduler::run(
+        store.clone(),
+        live.clone(),
+        tick,
+        Default::default(),
+    ));
+
+    // A live node, and an App with 2 replicas.
+    live.record("node-a", 0, Default::default(), Default::default());
+    let mut node = Object::new("Node", "node-a");
+    node.status = serde_json::json!({ "ready": true, "heartbeat": now_secs(), "cpu_cores": 8.0 });
+    store.create(node).await.unwrap();
+    let app = Object::new("App", "web").with_spec(&AppSpec {
+        image: "web:1".into(),
+        replicas: 2,
+        ..Default::default()
+    });
+    store.create(app).await.unwrap();
+
+    // The scheduler places both...
+    let placed = eventually(|| async {
+        store
+            .get("App", "default", "web")
+            .await
+            .map(|a| a.status.get("scheduledReplicas").and_then(|v| v.as_u64()) == Some(2))
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(placed, "scheduler should place both replicas");
+
+    // ...but the agent reports NOTHING running (e.g. the image won't pull), so ready is 0.
+    let a = store.get("App", "default", "web").await.unwrap();
+    assert_eq!(
+        a.status.get("readyReplicas").and_then(|v| v.as_u64()),
+        Some(0),
+        "nothing is running, so READY must be 0 — not the placement count"
+    );
+
+    // Now the agent heartbeats that one replica is up and healthy.
+    let placement: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(a.status.get("placement").unwrap().clone()).unwrap();
+    let one = placement.keys().next().unwrap().clone();
+    live.record("node-a", 1, Default::default(), [one].into_iter().collect());
+    let one_ready = eventually(|| async {
+        store
+            .get("App", "default", "web")
+            .await
+            .map(|a| a.status.get("readyReplicas").and_then(|v| v.as_u64()) == Some(1))
+            .unwrap_or(false)
+    })
+    .await;
+    assert!(one_ready, "READY must follow what the agent reports (1/2)");
+}
