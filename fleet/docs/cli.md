@@ -9,8 +9,71 @@ One binary (`fleet`) is the control plane, the node agent, and the client.
 | `--server <url>` | `FLEET_SERVER` | `http://127.0.0.1:7070` | Control-plane API address |
 | `-n, --namespace <ns>` | | `default` | Namespace for the command |
 
-Client auth (when the server has tokens): set `FLEET_TOKEN`. For mTLS, set `FLEET_CA`,
-`FLEET_CLIENT_CERT`, `FLEET_CLIENT_KEY`.
+Client auth comes from **`~/.fleet/config.toml`** (written by `fleet config fetch`), so
+normally you set nothing. Environment variables override the file for one-offs:
+`FLEET_SERVER`, `FLEET_TOKEN`, `FLEET_CA`, and `FLEET_CLIENT_CERT`/`FLEET_CLIENT_KEY` for
+mTLS. `FLEET_HOME` relocates `~/.fleet` (handy for several clusters).
+
+## Installing a cluster (`fleet bootstrap`)
+
+`fleet bootstrap` installs fleet as a **launchd service** (starts at boot, restarts on
+crash, logs to `/var/log/dev.dsbx.fleet-*.log`). It needs root, which fleet wants anyway
+for per-sandbox IPs, pf, and the overlay.
+
+A **control plane is a control plane and a node is a node** — separate processes, even on
+the same machine. A machine that does both just runs both services, and its agent joins
+over the network exactly like every other node: same token, same code path, no special
+case.
+
+```sh
+# 1. On the control-plane machine — mints a PKI + tokens, starts the CP, prints both tokens.
+sudo fleet bootstrap server --advertise node-a.local
+
+# 2. On EVERY node, including the control-plane machine itself:
+sudo fleet bootstrap agent --server https://node-a.local:7070 --token flt_node_<…>
+
+# 3. On your laptop:
+fleet config fetch --server https://node-a.local:7070 --token flt_admin_<…>
+fleet get nodes
+```
+
+| Command | What it does |
+|---|---|
+| `fleet bootstrap server --advertise <host> [--listen 0.0.0.0:7070]` | Mint `/etc/fleet/pki` + `/etc/fleet/tokens.toml`, run the CP under launchd. Idempotent — re-running reuses the PKI/tokens, so it won't invalidate nodes. |
+| `fleet bootstrap agent --server <url> --token <flt_node_…> [--node <name>]` | Pin the cluster CA, run a node agent under launchd. |
+| `fleet config fetch --server <url> --token <flt_admin_…>` | Verify + save this cluster's config to `~/.fleet/config.toml`. |
+| `fleet config show` | Show the saved config (token redacted). |
+
+### Tokens, and why they carry a fingerprint
+
+`fleet bootstrap server` mints two tokens, shaped `flt_<role>_<ca-fingerprint>_<secret>`:
+
+- **`flt_admin_…`** — cluster admin, for you and your CLI. Never give it to a node.
+- **`flt_node_…`** — what agents join with. Least privilege: reads cluster state, reports
+  its own Node/App status, **cannot delete anything** or touch Namespaces /
+  ResourceDefinitions. So a compromised node can't drop your workloads.
+
+The embedded CA fingerprint solves the bootstrap chicken-and-egg. A new machine has no CA,
+so it can't verify the control plane's certificate. It fetches the CA from the open
+`GET /bootstrap` endpoint (a CA is public — the server already presents it in every TLS
+handshake) **sending no credentials**, then checks that CA against the fingerprint in its
+token. Only if they match does it store the config and send the token, over fully verified
+TLS. An impostor can serve its own CA, but can't match the pin — the join aborts before any
+secret is exposed. No trust-on-first-use, no copying certs around by hand.
+
+### If you lose `~/.fleet/config.toml`
+
+Re-run the same fetch — it's the recovery path, not just the setup path:
+
+```sh
+fleet config fetch --server https://node-a.local:7070 --token flt_admin_<…>
+```
+
+Lost the token too? It's on the control plane, root-only:
+
+```sh
+ssh admin@node-a.local 'sudo cat /etc/fleet/tokens.toml'
+```
 
 ## Running the cluster
 

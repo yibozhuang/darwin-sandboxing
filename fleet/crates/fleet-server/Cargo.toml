@@ -20,6 +20,7 @@ ureq.workspace = true
 openraft.workspace = true
 uuid.workspace = true
 rcgen = "0.13"
+sha2 = "0.10"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pemfile = "2"

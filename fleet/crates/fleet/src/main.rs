@@ -2,7 +2,7 @@
 //! (control plane), and later `agent` (node) and client subcommands. Local dev and
 //! a datacenter run the same binary; only flags differ.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::sync::Arc;
 
@@ -71,6 +71,19 @@ enum Cmd {
         /// read/write within that namespace only (repeatable).
         #[arg(long = "ns-token")]
         ns_tokens: Vec<String>,
+        /// Node-agent token (`flt_node_…`): the credential joining agents authenticate
+        /// with. Least-privilege — reads cluster state, reports its own Node/App status,
+        /// never deletes — so no node needs the admin token. Repeatable.
+        #[arg(long = "node-token")]
+        node_tokens: Vec<String>,
+        /// The CA (PEM) this cluster is rooted in — served at `GET /bootstrap` so new
+        /// nodes and clients can fetch and pin it. Set by `fleet bootstrap server`.
+        #[arg(long)]
+        ca: Option<std::path::PathBuf>,
+        /// The address to advertise to nodes/clients (e.g. `https://node-a.local:7070`).
+        /// Returned by `/bootstrap`; defaults to `--listen`.
+        #[arg(long)]
+        advertise: Option<String>,
         /// Serve the API over HTTPS with this cert (PEM) + --tls-key.
         #[arg(long)]
         tls_cert: Option<std::path::PathBuf>,
@@ -126,6 +139,16 @@ enum Cmd {
     Logs { app: String },
     /// Print fleet and dsbx versions.
     Version,
+    /// Manage this machine's client config (`~/.fleet/config.toml`).
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Install fleet as a launchd service on this machine (needs root).
+    Bootstrap {
+        #[command(subcommand)]
+        action: BootstrapAction,
+    },
     /// Run a command inside one of an App's replicas.
     Exec {
         app: String,
@@ -163,6 +186,64 @@ enum Cmd {
 enum RaftAction {
     /// Remove a node from the cluster's voter set.
     Remove { id: u64 },
+}
+
+/// Show a token's shape without leaking it: keep the non-secret prefix
+/// (`flt_<role>_<ca-fingerprint>_`) and mask the secret.
+fn redact(token: &str) -> String {
+    match token.rsplit_once('_') {
+        Some((prefix, secret)) if !secret.is_empty() => format!("{prefix}_{}", "*".repeat(8)),
+        _ => "*".repeat(8),
+    }
+}
+
+#[derive(Subcommand)]
+enum BootstrapAction {
+    /// Stand up a control plane here: mint a PKI + tokens, run it under launchd, and
+    /// print the tokens (admin for you, node for joining agents). Idempotent.
+    Server {
+        /// The hostname nodes and clients will dial, e.g. `node-a.local`. It goes in
+        /// the server certificate, so it must be the name they actually use.
+        #[arg(long)]
+        advertise: String,
+        /// Address to listen on (default: all interfaces, so other nodes can reach it).
+        #[arg(long, default_value = "0.0.0.0:7070")]
+        listen: String,
+    },
+    /// Join this machine to a cluster as a node, under launchd. Run this on every node —
+    /// including the machine running the control plane.
+    Agent {
+        /// The control plane, e.g. `https://node-a.local:7070`.
+        #[arg(long)]
+        server: String,
+        /// The node token (`flt_node_…`) from `fleet bootstrap server`.
+        #[arg(long, env = "FLEET_TOKEN")]
+        token: String,
+        /// This node's name in the cluster (default: its hostname).
+        #[arg(long)]
+        node: Option<String>,
+        /// The address other components use to reach this node (default: its hostname).
+        #[arg(long)]
+        advertise: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Fetch this cluster's config from its control plane and save it to
+    /// `~/.fleet/config.toml`. Also the recovery path if that file is lost — just run it
+    /// again with a valid token. The token pins the cluster CA, so the control plane is
+    /// verified before the token is ever sent.
+    Fetch {
+        /// Control-plane address, e.g. `https://node-a.local:7070`.
+        #[arg(long)]
+        server: String,
+        /// A cluster token (`flt_admin_…`), from `fleet bootstrap server`.
+        #[arg(long, env = "FLEET_TOKEN")]
+        token: String,
+    },
+    /// Show the saved config (the token is redacted).
+    Show,
 }
 
 /// Ask an existing cluster (via the leader's API address) to admit this node.
@@ -236,6 +317,10 @@ async fn main() -> Result<()> {
         sub.init();
     }
 
+    // ~/.fleet/config.toml -> environment, so client commands need no exported vars.
+    // Anything already in the environment wins, so explicit overrides still work.
+    fleet::config::load_into_env();
+
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Server {
@@ -250,6 +335,9 @@ async fn main() -> Result<()> {
             token_file,
             viewer_tokens,
             ns_tokens,
+            node_tokens,
+            ca,
+            advertise,
             tls_cert,
             tls_key,
             tls_client_ca,
@@ -276,7 +364,10 @@ async fn main() -> Result<()> {
                         .filter(|s| !s.is_empty())
                 })
             });
-            let auth_cfg = if admin.is_some() || !viewer_tokens.is_empty() || !ns_tokens.is_empty()
+            let auth_cfg = if admin.is_some()
+                || !viewer_tokens.is_empty()
+                || !ns_tokens.is_empty()
+                || !node_tokens.is_empty()
             {
                 let mut cfg = fleet_server::AuthConfig::new(admin, viewer_tokens);
                 // --ns-token <namespace>:<token> -> a tenant token scoped to that namespace.
@@ -290,10 +381,16 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                // --node-token -> what joining agents authenticate with (Role::Node).
+                for tok in &node_tokens {
+                    cfg = cfg.with_node_token(tok.clone());
+                }
                 Some(cfg)
             } else {
                 None
             };
+            // The same node token is what we present when proxying logs/exec to a node.
+            let node_token_for_proxy = node_tokens.first().cloned();
             // --join implies raft (you can only join a consensus group).
             let raft = raft || join.is_some();
             let mut raft_router = None;
@@ -421,7 +518,9 @@ async fn main() -> Result<()> {
                     });
                 let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let log_port =
-                    fleet_agent::serve_logs(dsbx_root, "local".to_string(), sandbox_count).await?;
+                    // In-process dev agent: same machine, so no token needed (see serve_logs docs).
+                    fleet_agent::serve_logs(dsbx_root, "local".to_string(), sandbox_count, None)
+                        .await?;
                 let address = format!("http://127.0.0.1:{log_port}");
                 // Upsert the node so a restart refreshes the log-server address (the port
                 // is ephemeral; a stale one from a previous run breaks `fleet logs`).
@@ -465,8 +564,38 @@ async fn main() -> Result<()> {
                 ));
             }
             let scheme = if tls.is_some() { "https" } else { "http" };
+            // logs/exec as apiserver subresources: clients only ever talk to the CP, which
+            // authenticates them and proxies to the node using the cluster node token.
+            let mut extra = Some(match raft_router {
+                Some(r) => r.merge(fleet_server::proxy::router(
+                    fleet_server::proxy::ProxyState {
+                        store: store.clone(),
+                        node_token: node_token_for_proxy.clone(),
+                    },
+                )),
+                None => fleet_server::proxy::router(fleet_server::proxy::ProxyState {
+                    store: store.clone(),
+                    node_token: node_token_for_proxy.clone(),
+                }),
+            });
+            if let Some(ca_path) = &ca {
+                let ca_pem = std::fs::read_to_string(ca_path)
+                    .with_context(|| format!("reading --ca {}", ca_path.display()))?;
+                let info = fleet_server::bootstrap::BootstrapInfo {
+                    ca_pem,
+                    server: advertise
+                        .clone()
+                        .unwrap_or_else(|| format!("{scheme}://{listen}")),
+                };
+                let br = fleet_server::bootstrap::router(info);
+                extra = Some(match extra {
+                    Some(r) => r.merge(br),
+                    None => br,
+                });
+                tracing::info!("serving GET /bootstrap (CA pinning for joins)");
+            }
             print_join_hints(&format!("{scheme}://{listen}"), raft);
-            fleet_server::serve_with(&listen, store, raft_router, auth_cfg, tls, liveness).await?;
+            fleet_server::serve_with(&listen, store, extra, auth_cfg, tls, liveness).await?;
         }
         Cmd::Agent {
             node,
@@ -491,8 +620,15 @@ async fn main() -> Result<()> {
                     .join(".dsbx")
                 });
             let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            // This node's endpoint (logs/exec) is reachable on the network, and /exec runs
+            // commands inside sandboxes — so it requires our cluster token. The control
+            // plane holds the same token (--node-token) and presents it when it proxies a
+            // `fleet logs`/`fleet exec` on a client's behalf. Unauthenticated only when
+            // this agent itself has no token (single-machine dev on localhost).
+            let node_token = std::env::var("FLEET_TOKEN").ok().filter(|t| !t.is_empty());
             let port =
-                fleet_agent::serve_logs(dsbx_root, name.clone(), sandbox_count.clone()).await?;
+                fleet_agent::serve_logs(dsbx_root, name.clone(), sandbox_count.clone(), node_token)
+                    .await?;
             fleet_agent::register_node(&cli.server, &name, &format!("http://{advertise}:{port}"))?;
             let store: Arc<dyn fleet_api::Store> =
                 Arc::new(fleet_agent::RemoteStore::new(&cli.server));
@@ -567,6 +703,73 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Logs { app } => Client::new(&cli.server).logs(&app, &cli.namespace)?,
+        Cmd::Bootstrap { action } => match action {
+            BootstrapAction::Server { advertise, listen } => {
+                let port = listen
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(7070);
+                let t = fleet::bootstrap::server(&advertise, &listen, port)?;
+                let url = format!("https://{advertise}:{port}");
+                println!("control plane running under launchd at {url}");
+                println!("  pki    {}/pki", fleet::bootstrap::ETC);
+                println!("  state  {}", fleet::bootstrap::VAR);
+                println!(
+                    "  tokens {}/tokens.toml   (0600, root-only)\n",
+                    fleet::bootstrap::ETC
+                );
+                println!("Join every node (including this machine) with:");
+                println!(
+                    "  sudo fleet bootstrap agent --server {url} --token {}\n",
+                    t.node
+                );
+                println!("Point your laptop at it with:");
+                println!("  fleet config fetch --server {url} --token {}", t.admin);
+            }
+            BootstrapAction::Agent {
+                server,
+                token,
+                node,
+                advertise,
+            } => {
+                let host = advertise.unwrap_or_else(default_node_name);
+                fleet::bootstrap::agent(&server, &token, node.as_deref(), &host)?;
+                println!("node agent running under launchd, joined to {server}");
+                println!(
+                    "  ca   {}/ca.pem   (pinned via the token's fingerprint)",
+                    fleet::bootstrap::ETC
+                );
+                println!("  logs /var/log/dev.dsbx.fleet-agent.log");
+            }
+        },
+        Cmd::Config { action } => match action {
+            ConfigAction::Fetch { server, token } => {
+                let c = fleet::config::fetch(&server, &token)?;
+                println!("verified {}'s CA and saved config", c.server);
+                println!("  config {}", fleet::config::path().display());
+                if let Some(ca) = &c.ca {
+                    println!("  ca     {}", ca.display());
+                }
+                println!("\n`fleet get nodes` should now work with no environment variables.");
+            }
+            ConfigAction::Show => match fleet::config::Config::load() {
+                Some(c) => {
+                    println!("config {}", fleet::config::path().display());
+                    println!("  server {}", c.server);
+                    println!("  token  {}", redact(&c.token));
+                    println!(
+                        "  ca     {}",
+                        c.ca.map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "(none)".into())
+                    );
+                }
+                None => {
+                    println!("no config at {}", fleet::config::path().display());
+                    println!("get one with: fleet config fetch --server <url> --token <token>");
+                }
+            },
+        },
         Cmd::Version => {
             println!("fleet {}", env!("CARGO_PKG_VERSION"));
             // The node agent runs workloads via dsbx; show its version too (best-effort —

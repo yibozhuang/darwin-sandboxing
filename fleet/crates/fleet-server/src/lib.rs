@@ -6,6 +6,7 @@
 //! needs no new route. gRPC (agents), the scheduler, controllers, and Raft land in
 //! later phases behind this same store seam.
 
+pub mod bootstrap;
 pub mod crd;
 pub mod dns;
 pub mod events;
@@ -15,11 +16,13 @@ pub mod namespace;
 pub mod network;
 pub mod openapi;
 pub mod placement;
+pub mod proxy;
 pub mod raft;
 pub mod scheduler;
 pub mod service;
 pub mod subnet;
 pub mod tls;
+pub mod token;
 pub mod ui;
 
 use axum::extract::{Path, Query, State};
@@ -99,12 +102,23 @@ pub struct TlsOpts {
     pub client_ca: Option<std::path::PathBuf>,
 }
 
-/// A token's access level. Admin may mutate; Viewer is read-only (GET).
+/// A token's access level. Admin may mutate; Viewer is read-only (GET); Node is what a
+/// node agent gets — see [`Role::Node`].
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
     Admin,
+    /// A node agent. It reads cluster state and writes back what it observes (registers
+    /// its Node + heartbeats, reports App replica status, emits Events) — but may not
+    /// **delete** anything, nor touch cluster-shaping kinds (Namespace,
+    /// ResourceDefinition). So a compromised node can't drop workloads or reshape the
+    /// cluster, which handing every node the admin token would allow.
+    Node,
     Viewer,
 }
+
+/// The kinds (by plural) a `Role::Node` agent may write: its own registration/heartbeat,
+/// the App status it observes, and Events. Everything else is read-only for a node.
+const NODE_WRITABLE: &[&str] = &["nodes", "apps", "events"];
 
 /// What a token maps to: a role, optionally **scoped to one namespace** (multi-tenancy).
 /// `namespace: None` is cluster-wide; `Some(ns)` may only touch resources in `ns`.
@@ -155,6 +169,18 @@ impl AuthConfig {
         );
         self
     }
+    /// Add a node-agent token ([`Role::Node`]): what every joining agent authenticates
+    /// with, so no node ever needs the cluster admin token.
+    pub fn with_node_token(mut self, token: impl Into<String>) -> Self {
+        self.tokens.insert(
+            token.into(),
+            Principal {
+                role: Role::Node,
+                namespace: None,
+            },
+        );
+        self
+    }
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty()
     }
@@ -165,7 +191,7 @@ impl AuthConfig {
     fn decide(
         &self,
         path: &str,
-        is_get: bool,
+        method: &str,
         token: Option<&str>,
         target: Option<&str>,
     ) -> AuthOutcome {
@@ -175,15 +201,39 @@ impl AuthConfig {
         let Some(p) = token.and_then(|t| self.tokens.get(t)) else {
             return AuthOutcome::Unauthorized;
         };
+        let is_get = method == "GET";
+        // `…/exec` runs arbitrary commands inside a sandbox — cluster-admin only, whatever
+        // the kind's normal rules say. Checked before anything else so no role can widen
+        // its way into it (a node may write Apps, but must never exec on one).
+        let is_exec = path.ends_with("/exec");
         match &p.namespace {
-            // Cluster-scoped token: Admin does anything; Viewer reads only.
-            None if p.role == Role::Admin || is_get => AuthOutcome::Allow,
-            None => AuthOutcome::Forbidden,
+            // Cluster-scoped token.
+            None => match p.role {
+                Role::Admin => AuthOutcome::Allow,
+                Role::Viewer if is_get => AuthOutcome::Allow,
+                Role::Viewer => AuthOutcome::Forbidden,
+                // A node agent: reads anything, writes only the kinds it reports on, and
+                // never deletes. `/heartbeat` is handled by is_open_path.
+                Role::Node if is_exec => AuthOutcome::Forbidden,
+                Role::Node if is_get => AuthOutcome::Allow,
+                Role::Node if method == "DELETE" => AuthOutcome::Forbidden,
+                Role::Node if plural_of(path).is_some_and(|p| NODE_WRITABLE.contains(&p)) => {
+                    AuthOutcome::Allow
+                }
+                Role::Node => AuthOutcome::Forbidden,
+            },
             // Namespace-scoped token (tenant): full access within its own namespace only.
             Some(ns) if target == Some(ns.as_str()) => AuthOutcome::Allow,
             Some(_) => AuthOutcome::Forbidden,
         }
     }
+}
+
+/// The kind's plural from an `/api/v1/<plural>[/...]` path.
+fn plural_of(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/v1/")?
+        .split('/')
+        .find(|s| !s.is_empty())
 }
 
 /// The namespace a request addresses: from the path (`/api/v1/<plural>/<ns>[/<name>]`) or
@@ -214,7 +264,13 @@ enum AuthOutcome {
 
 /// Paths served without auth (health, metrics, UI, inter-node Raft RPCs).
 fn is_open_path(path: &str) -> bool {
-    path == "/" || path == "/healthz" || path == "/metrics" || path.starts_with("/raft/")
+    // `/bootstrap` is open by design — it serves only the public CA cert, and a client
+    // cannot verify TLS until it has that CA. See `crate::bootstrap`.
+    path == "/"
+        || path == "/healthz"
+        || path == "/metrics"
+        || path == "/bootstrap"
+        || path.starts_with("/raft/")
 }
 
 /// Serve the apiserver, optionally merging an extra router (e.g. the Raft RPC
@@ -276,13 +332,14 @@ pub async fn shutdown_signal() {
 }
 
 /// Enforce token auth + RBAC on `/api/v1/*`; leaves the dashboard, health, and Raft
-/// RPCs open. A Viewer token may only read (GET); mutations require Admin.
+/// RPCs open. Viewer may only read (GET); Node may read + write the kinds it reports on
+/// but never delete; mutations otherwise require Admin.
 async fn auth(
     State(cfg): State<Arc<AuthConfig>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let is_get = req.method() == axum::http::Method::GET;
+    let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let target = target_namespace(&path, req.uri().query());
     let token = req
@@ -291,7 +348,7 @@ async fn auth(
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(|t| t.trim().to_string());
-    match cfg.decide(&path, is_get, token.as_deref(), target.as_deref()) {
+    match cfg.decide(&path, &method, token.as_deref(), target.as_deref()) {
         AuthOutcome::Allow => next.run(req).await,
         AuthOutcome::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
         AuthOutcome::Forbidden => (
@@ -568,34 +625,134 @@ mod tests {
         let cfg = AuthConfig::new(["admin-tok".to_string()], ["view-tok".to_string()]);
         let n: Option<&str> = None;
         // open path: always allowed, even without a token
-        assert_eq!(cfg.decide("/healthz", true, None, n), AuthOutcome::Allow);
+        assert_eq!(cfg.decide("/healthz", "GET", None, n), AuthOutcome::Allow);
         // guarded path, no/unknown token -> unauthorized
         assert_eq!(
-            cfg.decide("/api/v1/apps", true, None, n),
+            cfg.decide("/api/v1/apps", "GET", None, n),
             AuthOutcome::Unauthorized
         );
         assert_eq!(
-            cfg.decide("/api/v1/apps", true, Some("nope"), n),
+            cfg.decide("/api/v1/apps", "GET", Some("nope"), n),
             AuthOutcome::Unauthorized
         );
         // admin may read and write
         assert_eq!(
-            cfg.decide("/api/v1/apps", true, Some("admin-tok"), n),
+            cfg.decide("/api/v1/apps", "GET", Some("admin-tok"), n),
             AuthOutcome::Allow
         );
         assert_eq!(
-            cfg.decide("/api/v1/apps", false, Some("admin-tok"), n),
+            cfg.decide("/api/v1/apps", "PUT", Some("admin-tok"), n),
             AuthOutcome::Allow
         );
         // viewer may read but not write
         assert_eq!(
-            cfg.decide("/api/v1/apps", true, Some("view-tok"), n),
+            cfg.decide("/api/v1/apps", "GET", Some("view-tok"), n),
             AuthOutcome::Allow
         );
         assert_eq!(
-            cfg.decide("/api/v1/apps", false, Some("view-tok"), n),
+            cfg.decide("/api/v1/apps", "PUT", Some("view-tok"), n),
             AuthOutcome::Forbidden
         );
+    }
+
+    #[test]
+    fn node_token_reads_all_writes_only_what_it_reports_never_deletes() {
+        let cfg = AuthConfig::new(["admin-tok".to_string()], []).with_node_token("node-tok");
+        let n: Option<&str> = None;
+        let d = |path: &str, m: &str| cfg.decide(path, m, Some("node-tok"), n);
+
+        // Reads: an agent needs the whole cluster picture.
+        for p in [
+            "/api/v1/apps",
+            "/api/v1/services",
+            "/api/v1/networkpolicies",
+            "/api/v1/nodes/default/node-a",
+        ] {
+            assert_eq!(d(p, "GET"), AuthOutcome::Allow, "node should read {p}");
+        }
+        // Writes: only the kinds it reports on (register/heartbeat, App status, Events).
+        assert_eq!(d("/api/v1/nodes", "POST"), AuthOutcome::Allow);
+        assert_eq!(d("/api/v1/nodes/default/node-a", "PUT"), AuthOutcome::Allow);
+        assert_eq!(d("/api/v1/apps/default/web", "PUT"), AuthOutcome::Allow);
+        assert_eq!(d("/api/v1/events", "POST"), AuthOutcome::Allow);
+        // ...but never deletes — a compromised node can't drop workloads.
+        assert_eq!(
+            d("/api/v1/apps/default/web", "DELETE"),
+            AuthOutcome::Forbidden
+        );
+        assert_eq!(
+            d("/api/v1/nodes/default/node-a", "DELETE"),
+            AuthOutcome::Forbidden
+        );
+        // ...and can't reshape the cluster.
+        assert_eq!(d("/api/v1/namespaces", "POST"), AuthOutcome::Forbidden);
+        assert_eq!(
+            d("/api/v1/resourcedefinitions", "POST"),
+            AuthOutcome::Forbidden
+        );
+        // An unknown token is still unauthorized.
+        assert_eq!(
+            cfg.decide("/api/v1/apps", "GET", Some("nope"), n),
+            AuthOutcome::Unauthorized
+        );
+    }
+
+    #[test]
+    fn exec_subresource_is_admin_only() {
+        let cfg = AuthConfig::new(["admin-tok".to_string()], ["view-tok".to_string()])
+            .with_node_token("node-tok")
+            .with_ns_token("team-a", "a-tok");
+        let n: Option<&str> = None;
+        let exec = "/api/v1/apps/default/web/exec";
+        // A node token may PUT apps (status) — but exec runs arbitrary commands in a
+        // sandbox, so it must NOT ride in on that permission.
+        assert_eq!(
+            cfg.decide("/api/v1/apps/default/web", "PUT", Some("node-tok"), n),
+            AuthOutcome::Allow,
+            "precondition: a node may write App status"
+        );
+        assert_eq!(
+            cfg.decide(exec, "POST", Some("node-tok"), n),
+            AuthOutcome::Forbidden,
+            "a node must never exec"
+        );
+        assert_eq!(
+            cfg.decide(exec, "POST", Some("view-tok"), n),
+            AuthOutcome::Forbidden,
+            "a viewer must never exec"
+        );
+        assert_eq!(
+            cfg.decide(exec, "POST", None, n),
+            AuthOutcome::Unauthorized,
+            "no token, no exec"
+        );
+        // Cluster admin may; and a tenant admin may within their own namespace.
+        assert_eq!(
+            cfg.decide(exec, "POST", Some("admin-tok"), n),
+            AuthOutcome::Allow
+        );
+        assert_eq!(
+            cfg.decide(
+                "/api/v1/apps/team-a/web/exec",
+                "POST",
+                Some("a-tok"),
+                Some("team-a")
+            ),
+            AuthOutcome::Allow,
+            "a tenant may exec into its own App"
+        );
+        // Logs are a read: a viewer may read them.
+        assert_eq!(
+            cfg.decide("/api/v1/apps/default/web/logs", "GET", Some("view-tok"), n),
+            AuthOutcome::Allow
+        );
+    }
+
+    #[test]
+    fn plural_of_extracts_kind() {
+        assert_eq!(plural_of("/api/v1/apps"), Some("apps"));
+        assert_eq!(plural_of("/api/v1/apps/default/web"), Some("apps"));
+        assert_eq!(plural_of("/healthz"), None);
     }
 
     #[test]
@@ -607,21 +764,21 @@ mod tests {
         assert_eq!(
             cfg.decide(
                 "/api/v1/apps/team-a/web",
-                true,
+                "GET",
                 Some("a-tok"),
                 Some("team-a")
             ),
             AuthOutcome::Allow
         );
         assert_eq!(
-            cfg.decide("/api/v1/apps/team-a", false, Some("a-tok"), Some("team-a")),
+            cfg.decide("/api/v1/apps/team-a", "PUT", Some("a-tok"), Some("team-a")),
             AuthOutcome::Allow
         );
         // tenant A into team-b -> forbidden
         assert_eq!(
             cfg.decide(
                 "/api/v1/apps/team-b/web",
-                true,
+                "GET",
                 Some("a-tok"),
                 Some("team-b")
             ),
@@ -629,14 +786,14 @@ mod tests {
         );
         // tenant A on a cluster-wide (all-namespaces) op -> forbidden
         assert_eq!(
-            cfg.decide("/api/v1/apps", true, Some("a-tok"), None),
+            cfg.decide("/api/v1/apps", "GET", Some("a-tok"), None),
             AuthOutcome::Forbidden
         );
         // cluster admin still reaches any namespace
         assert_eq!(
             cfg.decide(
                 "/api/v1/apps/team-b/web",
-                false,
+                "PUT",
                 Some("admin"),
                 Some("team-b")
             ),

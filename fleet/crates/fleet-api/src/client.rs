@@ -76,6 +76,70 @@ pub fn is_pem(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A TLS verifier that accepts **any** server certificate.
+///
+/// This exists for exactly one purpose: the very first `GET /bootstrap`, where the client
+/// does not yet own the cluster CA and therefore *cannot* verify anything. It is safe only
+/// because that request sends **no credentials** and the response is public CA material
+/// which the caller must then verify against its token's fingerprint. Never use this agent
+/// for an authenticated request — see [`bootstrap_agent`].
+mod danger {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+    #[derive(Debug)]
+    pub(super) struct AcceptAny;
+
+    impl ServerCertVerifier for AcceptAny {
+        fn verify_server_cert(
+            &self,
+            _e: &CertificateDer<'_>,
+            _i: &[CertificateDer<'_>],
+            _s: &ServerName<'_>,
+            _o: &[u8],
+            _n: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &CertificateDer<'_>,
+            _d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &CertificateDer<'_>,
+            _d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+}
+
+/// An agent for the **unauthenticated** `GET /bootstrap` call only — it does not verify
+/// the server certificate (it can't: the CA is what we're fetching) and carries no bearer
+/// token. The caller MUST verify the returned CA against its token's fingerprint before
+/// trusting the cluster or sending any credential. Every later request uses
+/// [`build_agent`] with the now-verified CA.
+pub fn bootstrap_agent() -> ureq::Agent {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(danger::AcceptAny))
+        .with_no_client_auth();
+    ureq::AgentBuilder::new().tls_config(Arc::new(cfg)).build()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
