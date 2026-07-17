@@ -366,6 +366,30 @@ async fn auth(
     }
 }
 
+/// Overlay the **live** heartbeat onto a Node being read.
+///
+/// Heartbeats deliberately never reach the durable store (see [`liveness`]) — at thousands
+/// of nodes that would be thousands of disk writes per second. The consequence is that a
+/// stored Node answers "is it ready?" but not "when did it last check in?": its
+/// `status.heartbeat` is only the *registration* timestamp (kept because the scheduler
+/// falls back to it during the registration→first-heartbeat gap). Reading that as a
+/// heartbeat is how you end up reporting a healthy node as 12 minutes stale.
+///
+/// So compute the age here, from the in-memory feed, at read time. Server-side, because an
+/// age is immune to client/server clock skew in a way a raw timestamp isn't.
+fn with_liveness(mut o: Object, live: &liveness::Liveness) -> Object {
+    if o.kind == "Node" {
+        if let Some(b) = live.beat(&o.metadata.name) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            o.status["heartbeat_age_secs"] = serde_json::json!(now.saturating_sub(b.last_seen));
+        }
+    }
+    o
+}
+
 // ---- discovery ----
 
 async fn list_kinds() -> impl IntoResponse {
@@ -525,11 +549,16 @@ async fn list_or_watch(
             .map(|ev| Ok::<Event, Infallible>(Event::default().json_data(&ev).unwrap_or_default()));
         return Ok(Sse::new(stream).into_response());
     }
-    let list = st
+    let mut list = st
         .store
         .list(&kind, q.namespace.as_deref())
         .await
         .map_err(err)?;
+    list.items = list
+        .items
+        .into_iter()
+        .map(|o| with_liveness(o, &st.liveness))
+        .collect();
     Ok(Json(list).into_response())
 }
 
@@ -555,7 +584,12 @@ async fn list_ns(
     Path((plural, namespace)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
-    let list = st.store.list(&kind, Some(&namespace)).await.map_err(err)?;
+    let mut list = st.store.list(&kind, Some(&namespace)).await.map_err(err)?;
+    list.items = list
+        .items
+        .into_iter()
+        .map(|o| with_liveness(o, &st.liveness))
+        .collect();
     Ok(Json(list))
 }
 
@@ -585,7 +619,7 @@ async fn get_one(
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
     let obj = st.store.get(&kind, &namespace, &name).await.map_err(err)?;
-    Ok(Json(obj))
+    Ok(Json(with_liveness(obj, &st.liveness)))
 }
 
 async fn update(
@@ -873,6 +907,46 @@ mod tests {
         );
         // It must not be mistaken for an open path either.
         assert!(!is_open_path("/api/v1/version"));
+    }
+
+    /// A stored Node's `status.heartbeat` is its *registration* time, not a heartbeat —
+    /// heartbeats never reach the store. Reading it as liveness reported healthy nodes as
+    /// minutes stale. The live age must come from the in-memory feed, at read time.
+    #[tokio::test]
+    async fn node_reads_carry_the_live_heartbeat_not_the_registration_time() {
+        let live = liveness::Liveness::default();
+        let mut node = Object::new("Node", "mini1");
+        // Registered long ago; that must NOT be mistaken for the heartbeat.
+        node.status = serde_json::json!({ "ready": true, "heartbeat": 1_000_000_u64 });
+
+        // Never seen: no live age at all (rather than a wrong one).
+        let bare = with_liveness(node.clone(), &live);
+        assert!(
+            bare.status.get("heartbeat_age_secs").is_none(),
+            "a node that never checked in must not report a heartbeat age"
+        );
+        // The stale registration timestamp is left untouched for the scheduler's fallback.
+        assert_eq!(
+            bare.status.get("heartbeat").and_then(|v| v.as_u64()),
+            Some(1_000_000)
+        );
+
+        // Once it beats, the age is fresh — despite the ancient registration time.
+        live.record("mini1", 0, Default::default(), Default::default());
+        let fresh = with_liveness(node.clone(), &live);
+        let age = fresh
+            .status
+            .get("heartbeat_age_secs")
+            .and_then(|v| v.as_u64())
+            .expect("a node that just beat must report an age");
+        assert!(age < 5, "just-beat node should be ~0s old, got {age}s");
+
+        // Only Nodes get enriched — this is Node liveness, not a general field.
+        let app = Object::new("App", "web");
+        assert!(with_liveness(app, &live)
+            .status
+            .get("heartbeat_age_secs")
+            .is_none());
     }
 
     #[test]

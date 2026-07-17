@@ -658,6 +658,15 @@ fn gib(bytes: u64) -> String {
     }
 }
 
+/// "3s ago" / "12m ago" / "2h ago" — seconds are noise past a minute.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 90 => format!("{s}s ago"),
+        s if s < 5400 => format!("{}m ago", s / 60),
+        s => format!("{}h ago", s / 3600),
+    }
+}
+
 /// Render a Node's status for a human: what the machine is, what it can do, and how to
 /// reach it — instead of the raw JSON an operator has to decode.
 fn print_node_status(st: &serde_json::Value) {
@@ -760,12 +769,21 @@ fn print_node_status(st: &serde_json::Value) {
     if !links.is_empty() {
         println!("  Links:      {}", links.join(", "));
     }
-    if let Some(hb) = n("heartbeat") {
+    // The live heartbeat, computed by the control plane from its in-memory feed (heartbeats
+    // never reach the durable store). Absent if this node has never checked in.
+    match n("heartbeat_age_secs") {
+        Some(age) => println!("\nHeartbeat:  {}", ago(age)),
+        None => println!("\nHeartbeat:  (never seen by the control plane)"),
+    }
+    // `status.heartbeat` is NOT a heartbeat — it's when the agent registered (the
+    // scheduler keeps it as a fallback for the registration→first-heartbeat gap). Label it
+    // for what it is; calling it a heartbeat made healthy nodes look minutes stale.
+    if let Some(reg) = n("heartbeat") {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
-            .unwrap_or(hb);
-        println!("\nHeartbeat:  {}s ago", now.saturating_sub(hb));
+            .unwrap_or(reg);
+        println!("Registered: {}", ago(now.saturating_sub(reg)));
     }
 }
 
