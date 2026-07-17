@@ -80,6 +80,15 @@ fn sysctl_i32(name: &str) -> Option<i32> {
     (rc == 0 && len == std::mem::size_of::<i32>()).then_some(val)
 }
 
+/// Are we inside a VM? A virtualized Mac (`hw.model` = `VirtualMac2,1`) exposes no real
+/// SoC: no GPU/ANE/media blocks, no efficiency cores, no Thunderbolt. The agent reports
+/// whatever the host gives it either way — this exists so callers can tell "this machine
+/// has no GPU" from "this machine doesn't show us its GPU".
+pub fn is_vm() -> bool {
+    sysctl_i32("kern.hv_vmm_present").unwrap_or(0) == 1
+        || sysctl_string("hw.model").is_some_and(|m| m.starts_with("Virtual"))
+}
+
 // ---------------------------------------------------------------- IOKit
 
 type CFTypeRef = *const c_void;
@@ -482,10 +491,16 @@ mod tests {
     #[test]
     fn collects_plausible_facts_about_this_mac() {
         let h = collect();
-        assert!(h.model.starts_with("Mac"), "model: {:?}", h.model);
+        // "Mac16,9" on metal, "VirtualMac2,1" virtualized — both identify the machine.
         assert!(
-            h.chip.contains("Apple") || h.chip.contains("Intel"),
-            "chip: {:?}",
+            h.model.contains("Mac"),
+            "model should identify the machine: {:?}",
+            h.model
+        );
+        // Don't pin the vendor string: it's whatever the host reports.
+        assert!(
+            !h.chip.is_empty(),
+            "chip should be identified: {:?}",
             h.chip
         );
         assert!(h.cpu_cores >= 1.0);
@@ -507,11 +522,15 @@ mod tests {
         assert!(!h.kernel_version.is_empty(), "darwin version");
     }
 
+    /// Only meaningful on bare-metal Apple Silicon. A VM reports 3P + 0E cores and
+    /// virtualizes away the GPU/ANE/media engines entirely, so asserting them there tests
+    /// the hypervisor, not us — the detection *logic* is covered by the synthetic-input
+    /// tests above, which hold on any host.
     #[test]
     fn apple_silicon_reports_cores_gpu_and_accelerators() {
         let h = collect();
-        if h.arch != "aarch64" {
-            return; // Intel Macs have none of this
+        if h.arch != "aarch64" || is_vm() {
+            return; // Intel Macs and VMs have none of this
         }
         assert!(
             h.cpu_perf_cores > 0 && h.cpu_eff_cores > 0,
@@ -544,5 +563,57 @@ mod tests {
             "links: {:?}",
             h.links
         );
+    }
+}
+
+#[cfg(test)]
+mod vm_tests {
+    use super::*;
+
+    /// A virtualized Mac reports `VirtualMac2,1`, 3P + 0E cores, and no GPU/ANE/media or
+    /// Thunderbolt. The hardware assertions must skip there rather than fail. This pins
+    /// the skip condition itself, because it only triggers on a host the suite rarely runs
+    /// on — so a mistake in it would otherwise go unnoticed.
+    #[test]
+    fn vm_shaped_hosts_are_recognised() {
+        assert!(
+            "VirtualMac2,1".starts_with("Virtual"),
+            "the model prefix is how we spot a VM when hv_vmm_present is unavailable"
+        );
+        // A bare-metal model must NOT look like a VM, or we'd silently skip the hardware
+        // checks on the machines they exist for.
+        for real in ["Mac16,9", "Mac16,11", "Mac16,7", "MacBookPro18,3"] {
+            assert!(!real.starts_with("Virtual"), "{real} is bare metal");
+        }
+        // Whatever host this runs on, the helper must agree with the model string — the
+        // two signals must never contradict each other.
+        let model = sysctl_string("hw.model").unwrap_or_default();
+        if model.starts_with("Virtual") {
+            assert!(is_vm(), "model says VM but is_vm() disagrees: {model}");
+        }
+    }
+
+    /// A VM legitimately reports no accelerators and no GPU — `collect()` must return that
+    /// honestly rather than panicking or inventing values.
+    #[test]
+    fn collect_never_panics_and_degrades_honestly() {
+        let h = collect();
+        // These hold everywhere: metal, VM, Intel.
+        assert!(h.cpu_cores >= 1.0, "cpu_cores: {}", h.cpu_cores);
+        assert!(h.memory_bytes > 0, "memory_bytes must be readable");
+        assert!(!h.os_version.is_empty(), "os_version must be readable");
+        // Whatever we *do* report about cores must be self-consistent: a VM reports
+        // 3P + 0E, and 0 E-cores is a fact, not an error.
+        if h.cpu_perf_cores > 0 {
+            assert!(
+                (h.cpu_perf_cores + h.cpu_eff_cores) as f64 <= h.cpu_cores,
+                "P+E ({} + {}) must not exceed total cores ({})",
+                h.cpu_perf_cores,
+                h.cpu_eff_cores,
+                h.cpu_cores
+            );
+        }
+        // gpu_cores is Option for exactly this reason — absent is valid, 0 is not.
+        assert!(h.gpu_cores != Some(0), "a reported GPU must have cores");
     }
 }

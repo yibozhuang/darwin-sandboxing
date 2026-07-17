@@ -706,11 +706,24 @@ fn update_lowers_cpu_cap_live() {
         .args(["--cpu", "20"])
         .output()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(2000));
-    let pct = parse_after(&stats(&root, &id), "cpu:", '%');
+    // Applying a live cap is deliberately *reactive*, and the path is: `update` rewrites
+    // policy.json -> the supervisor notices the mtime (~1s cadence) -> the duty-cycle
+    // throttle converges on the new target (~1s). Measured end-to-end that lands at
+    // ~2-2.5s, so a fixed 2s sleep + a single sample sits exactly on the knee of the curve
+    // and flakes on a loaded machine (seen: 52%, 62%). Poll for the outcome instead: this
+    // still fails loudly if `update` never takes effect, without asserting on a stopwatch.
+    let mut pct = f64::NAN;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        pct = parse_after(&stats(&root, &id), "cpu:", '%');
+        if pct < 45.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
     assert!(
-        (0.0..60.0).contains(&pct),
-        "update should lower cpu (~{pct}%)"
+        (0.0..45.0).contains(&pct),
+        "update --cpu 20 should have throttled the group; still at ~{pct}% after 10s"
     );
     ctl(&root)
         .arg("kill")
