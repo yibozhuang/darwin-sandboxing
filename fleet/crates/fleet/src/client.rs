@@ -97,48 +97,20 @@ impl Client {
     }
 
     /// `exec <app> -- <cmd>` — run a command in one of the App's replicas.
+    ///
+    /// Goes through the apiserver, which authenticates us and proxies to the node. The
+    /// client never contacts a node directly: node endpoints are reachable on the network
+    /// and `/exec` runs arbitrary commands, so only the control plane may call them.
     pub fn exec(&self, app: &str, cmd: &[String], ns: &str) -> Result<()> {
-        let obj: Object = self
-            .agent
-            .get(&self.item_url(&Self::plural("App")?, ns, app))
-            .call()
-            .map_err(nice)?
-            .into_json()?;
-        let placement: std::collections::BTreeMap<String, String> = obj
-            .status
-            .get("placement")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let (replica, node) = placement
-            .iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("{app} has no running replicas"))?;
-        let addr = self
-            .node_address(node)?
-            .ok_or_else(|| anyhow::anyhow!("node {node} has no address"))?;
         let out = self
             .agent
-            .post(&format!("{addr}/exec/{replica}"))
+            .post(&format!("{}/api/v1/apps/{ns}/{app}/exec", self.base))
             .send_json(cmd)
             .map_err(nice)?
             .into_string()
             .unwrap_or_default();
         print!("{out}");
         Ok(())
-    }
-
-    /// The advertised address of a node, if any.
-    fn node_address(&self, node: &str) -> Result<Option<String>> {
-        let n: Object = self
-            .agent
-            .get(&self.item_url(&Self::plural("Node")?, "default", node))
-            .call()
-            .map_err(nice)?
-            .into_json()?;
-        Ok(n.status
-            .get("address")
-            .and_then(|v| v.as_str())
-            .map(String::from))
     }
 
     /// `raft` — show the control plane's Raft cluster status.
@@ -185,55 +157,19 @@ impl Client {
         Ok(())
     }
 
-    /// `logs <app>` — fetch each replica's output from the node that runs it.
+    /// `logs <app>` — every replica's output.
+    ///
+    /// Goes through the apiserver, which authenticates us, resolves the App's placement,
+    /// and proxies to each node. The client never contacts a node directly.
     pub fn logs(&self, app: &str, ns: &str) -> Result<()> {
-        let obj: Object = self
+        let out = self
             .agent
-            .get(&self.item_url(&Self::plural("App")?, ns, app))
+            .get(&format!("{}/api/v1/apps/{ns}/{app}/logs", self.base))
             .call()
             .map_err(nice)?
-            .into_json()?;
-        let placement: std::collections::BTreeMap<String, String> = obj
-            .status
-            .get("placement")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .into_string()
             .unwrap_or_default();
-        if placement.is_empty() {
-            println!("(no running replicas)");
-            return Ok(());
-        }
-        // node name -> advertised agent address
-        let nodes: List = self
-            .agent
-            .get(&format!("{}/api/v1/nodes", self.base))
-            .call()
-            .map_err(nice)?
-            .into_json()?;
-        let addr: std::collections::BTreeMap<String, String> = nodes
-            .items
-            .iter()
-            .filter_map(|n| {
-                Some((
-                    n.metadata.name.clone(),
-                    n.status.get("address")?.as_str()?.to_string(),
-                ))
-            })
-            .collect();
-
-        for (replica, node) in placement {
-            match addr.get(&node) {
-                Some(a) => match self.agent.get(&format!("{a}/logs/{replica}")).call() {
-                    Ok(r) => {
-                        let text = r.into_string().unwrap_or_default();
-                        for line in text.lines() {
-                            println!("[{replica}] {line}");
-                        }
-                    }
-                    Err(_) => println!("[{replica}] (logs unavailable on {node})"),
-                },
-                None => println!("[{replica}] (node {node} has no address)"),
-            }
-        }
+        print!("{out}");
         Ok(())
     }
 

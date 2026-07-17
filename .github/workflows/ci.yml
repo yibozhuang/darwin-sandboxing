@@ -30,6 +30,46 @@ jobs:
       - name: Unit + integration tests
         run: cargo test --workspace # includes api/raft/controllers/examples/cli integration tests
 
+  release-smoke:
+    # The test suite runs DEBUG binaries (CARGO_BIN_EXE_* is the debug build), so an
+    # optimization-dependent bug can pass every test and still ship broken.
+    name: release binaries actually work
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries
+        run: cargo build --release -p dsbx -p keg -p fleet
+      - name: dsbx supervises, enforces caps, and execs (release)
+        run: |
+          set -euo pipefail
+          export DSBX_ROOT="$RUNNER_TEMP/dsbx"
+          cc -O2 -o "$RUNNER_TEMP/spin" dsbx/tests/fixtures/spin.c
+
+          # 1. Foreground run must exit 0 and print a summary (it segfaulted: exit 139).
+          printf 'command = "/bin/sleep"\nargs = ["1"]\n[isolation]\n' > "$RUNNER_TEMP/fg.toml"
+          out=$(./target/release/dsbx run -p "$RUNNER_TEMP/fg.toml" 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "summary" || { echo "::error::no summary — supervisor died"; exit 1; }
+
+          # 2. The CPU cap must actually be enforced by the release build.
+          printf 'command = "%s"\nargs = ["3"]\n[isolation]\n' "$RUNNER_TEMP/spin" > "$RUNNER_TEMP/b.toml"
+          printf 'command = "%s"\nargs = ["3"]\n[isolation]\n[limits]\ncpu_percent = 25\n' "$RUNNER_TEMP/spin" > "$RUNNER_TEMP/t.toml"
+          b=$(./target/release/dsbx run -p "$RUNNER_TEMP/b.toml" 2>&1 | grep -o 'tree_cpu=[0-9.]*' | cut -d= -f2)
+          t=$(./target/release/dsbx run -p "$RUNNER_TEMP/t.toml" 2>&1 | grep -o 'tree_cpu=[0-9.]*' | cut -d= -f2)
+          echo "baseline=${b}s throttled=${t}s"
+          awk -v b="$b" -v t="$t" 'BEGIN { if (b <= 0 || t/b >= 0.7) { print "::error::cpu cap not enforced in release"; exit 1 } }'
+
+          # 3. Detached + exec must work (the control socket needs a live supervisor).
+          printf 'command = "/bin/sleep"\nargs = ["60"]\n[isolation]\n' > "$RUNNER_TEMP/d.toml"
+          id=$(./target/release/dsbx run -d -p "$RUNNER_TEMP/d.toml" | tail -1)
+          sleep 1
+          ./target/release/dsbx exec "$id" /bin/echo exec-ok | grep -q exec-ok \
+            || { echo "::error::exec broken in release"; exit 1; }
+          ./target/release/dsbx delete "$id" -f
+
   scale-smoke:
     name: scale smoke (control-plane gauntlet)
     runs-on: macos-14
@@ -48,5 +88,3 @@ jobs:
             --cp-nodes 3 --cp-learners 1 \
             --ramp-batch 150 --ramp-delay-ms 40 \
             --resync 8 --drain-pct 10 --churn-pct 10
-        # exits non-zero if the control plane fails to scale, place, reschedule,
-        # scale, or recover — the full day-2 gauntlet, just at CI-friendly size.

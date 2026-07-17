@@ -41,8 +41,11 @@ On create, clients may omit `apiVersion`/`kind` (the URL's plural is authoritati
 | `GET` | `/api/v1/{plural}/{namespace}/{name}` | Get one object |
 | `PUT` | `/api/v1/{plural}/{namespace}/{name}` | Replace an object |
 | `DELETE` | `/api/v1/{plural}/{namespace}/{name}` | Delete an object |
+| `GET` | `/api/v1/apps/{namespace}/{name}/logs` | Every replica's output (proxied to its node) |
+| `POST` | `/api/v1/apps/{namespace}/{name}/exec` | Run `["cmd","arg"]` in a replica (**admin only**) |
 | `GET` | `/healthz` | Liveness (`ok`) |
 | `GET` | `/metrics` | Prometheus metrics (open, no auth) |
+| `GET` | `/bootstrap` | This cluster's CA + advertised address (open — see Auth) |
 | `POST` | `/heartbeat` | Node liveness (agents only; in-memory, off the store) |
 
 `{plural}` is the kind's plural: `apps`, `services`, `ingresses`, `networkpolicies`,
@@ -69,14 +72,33 @@ Non-2xx responses carry `{ "error": "<message>" }`. Common codes: `404` (no such
 object/kind), `409` (create conflict / version mismatch), `400` (bad body), `401`/`403`
 (auth), `422` (validation).
 
+### logs / exec are proxied
+
+`logs` and `exec` are **subresources of the apiserver**, not node endpoints: the CP
+authenticates the caller, resolves the App's placement, and forwards to the node itself.
+Clients never contact a node directly — a node's port is reachable on the network and
+`/exec` runs arbitrary commands in a sandbox, so only the control plane may call it (it
+authenticates there with the cluster node token). `exec` is admin-only for every role: a
+node token may write App status but must never exec.
+
 ## Auth
 
-- **Bearer token** — `Authorization: Bearer <token>`. Admin tokens may mutate; viewer
-  tokens are GET-only (else `403`). No tokens configured = open.
+- **Bearer token** — `Authorization: Bearer <token>`, shaped `flt_<role>_<ca-fp>_<secret>`.
+  Roles: **admin** (mutate anything), **viewer** (GET only), **node** (an agent: reads
+  state, writes its own Node/App status + Events, never deletes, never execs), and
+  **namespace-scoped admin** (a tenant: full access within one namespace only). No tokens
+  configured = open.
 - **mTLS** — when the server runs with `--tls-client-ca`, clients must present a client
   cert signed by that CA.
 
 `/healthz`, `/metrics`, and `/raft/*` are always open.
+
+**`GET /bootstrap`** is also open, by design: it serves the cluster's CA certificate and
+advertised address — public material the server already presents in every TLS handshake. A
+joining node/client has no CA yet, so it cannot verify the server; it fetches the CA here
+**sending no credentials**, checks it against the fingerprint embedded in its token, and
+only then sends that token over verified TLS. An impostor can answer, but can't match the
+pin, so the join aborts before any secret is exposed.
 
 ## Scheduling policy
 

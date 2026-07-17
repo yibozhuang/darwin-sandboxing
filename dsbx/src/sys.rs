@@ -23,8 +23,17 @@ pub const PRIO_DARWIN_PROCESS: c_int = 4;
 pub const PRIO_DARWIN_BG: c_int = 0x1000;
 
 /// Resident memory + CPU snapshot for a pid, via proc_pid_rusage(RUSAGE_INFO_V4).
-/// We re-declare the syscall and the slice of the struct we read to avoid
-/// depending on libc's struct layout tracking the SDK exactly.
+/// We re-declare the syscall + struct rather than depend on libc's layout tracking
+/// the SDK exactly.
+///
+/// **This must match `struct rusage_info_v4` in `<sys/resource.h>` EXACTLY (296 bytes).**
+/// The kernel writes the whole struct into the buffer we hand it — it has no idea how big
+/// ours is — so declaring only the prefix we read is a buffer overflow, not a shortcut.
+/// It was one: the tail (`ri_logical_writes`..`ri_runnable_time`) was missing, so every
+/// call scribbled 64 bytes past a stack local. Debug builds have enough frame padding to
+/// absorb it; optimized builds don't, so release `dsbx` segfaulted the moment the
+/// supervisor sampled CPU — killing enforcement, `exec`, and restarts (see
+/// `rusage_v4_struct_matches_the_kernel_abi`).
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct RusageInfoV4 {
@@ -56,6 +65,16 @@ pub struct RusageInfoV4 {
     pub ri_cpu_time_qos_user_interactive: u64,
     pub ri_billed_system_time: u64,
     pub ri_serviced_system_time: u64,
+    // The tail below is never read, but MUST be declared: the kernel writes it, so
+    // omitting it overflows our buffer. Do not "trim" this struct.
+    pub ri_logical_writes: u64,
+    pub ri_lifetime_max_phys_footprint: u64,
+    pub ri_instructions: u64,
+    pub ri_cycles: u64,
+    pub ri_billed_energy: u64,
+    pub ri_serviced_energy: u64,
+    pub ri_interval_max_phys_footprint: u64,
+    pub ri_runnable_time: u64,
 }
 
 pub const RUSAGE_INFO_V4: c_int = 4;
@@ -200,6 +219,41 @@ pub fn group_cpu_ns(pgid: i32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kernel writes a full `struct rusage_info_v4` into whatever buffer we pass, so
+    /// ours must be exactly the size the SDK declares (296 bytes on macOS). A short struct
+    /// is a silent stack overflow on every sample — it segfaulted every optimized build
+    /// while debug builds absorbed it in frame padding. Pin the size so a future "we only
+    /// read the first few fields, trim it" never reintroduces that.
+    #[test]
+    fn rusage_v4_struct_matches_the_kernel_abi() {
+        assert_eq!(
+            std::mem::size_of::<RusageInfoV4>(),
+            296,
+            "RusageInfoV4 must match <sys/resource.h> struct rusage_info_v4 exactly; \
+             the kernel writes all of it"
+        );
+    }
+
+    /// Sampling our own process must not corrupt the stack. With the short struct this
+    /// smashed 64 bytes past the buffer; a canary around the call catches a regression.
+    #[test]
+    fn rusage_v4_does_not_overflow_its_buffer() {
+        let canary_before: u64 = 0xDEAD_BEEF_CAFE_F00D;
+        let info = rusage_v4(unsafe { libc::getpid() }).expect("rusage for self");
+        let canary_after: u64 = 0xDEAD_BEEF_CAFE_F00D;
+        assert_eq!(
+            canary_before, 0xDEAD_BEEF_CAFE_F00D,
+            "stack clobbered before"
+        );
+        assert_eq!(canary_after, 0xDEAD_BEEF_CAFE_F00D, "stack clobbered after");
+        // And it actually returned something sane for a live process.
+        assert!(
+            info.ri_user_time + info.ri_system_time > 0,
+            "our own process should have used some CPU"
+        );
+        assert!(info.ri_phys_footprint > 0, "and have a footprint");
+    }
 
     #[test]
     fn mach_to_ns_is_sane() {

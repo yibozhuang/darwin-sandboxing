@@ -606,13 +606,16 @@ dependencies = [
  "fleet-api",
  "fleet-server",
  "keg",
+ "libc",
  "serde",
  "serde_json",
  "serde_norway",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "ureq",
+ "uuid",
 ]
 
 [[package]]
@@ -686,6 +689,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "tokio",
  "tokio-stream",
  "tower",

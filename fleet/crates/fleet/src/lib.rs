@@ -2,7 +2,9 @@
 //! integration tests (and any embedder). The binary (`main.rs`) parses args and wires
 //! the server/agent; the reusable HTTP client lives here.
 
+pub mod bootstrap;
 pub mod client;
+pub mod config;
 
 /// A stable, unique Raft node id derived from a node's advertised address, so users
 /// rarely set `--raft-id` and a restart keeps the same id (distinct addresses get

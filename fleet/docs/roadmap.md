@@ -15,6 +15,13 @@ Open follow-ups. Architecture is in [design.md](design.md); the networking model
 - **Overlay hardening.** Opt-in WireGuard encryption + tunnel demand-peering; a cross-node
   throughput benchmark (needs two hosts); `NetworkPolicy` for UDP/egress; IPv6 in the bind
   interposer.
+- **Per-node identity (mTLS client certs).** Today every agent shares one cluster **node
+  token**: agents present it to the control plane, and the CP presents it to node endpoints
+  when proxying `logs`/`exec`. That closed the real hole (the node endpoint used to be
+  unauthenticated on `0.0.0.0`, i.e. LAN-wide RCE via `/exec`), but one shared secret means
+  a compromised node could call *another* node's `/exec`, and the CP can't distinguish
+  which node is calling. Fix: issue each node a CA-signed client cert at
+  `fleet bootstrap agent` and authorize on its CN, so a node can only act as itself.
 - **Autoscaling.** Scale an App's replicas on a metric (e.g. CPU) — not started.
 - **Web UI.** A dashboard on the stable REST API (the API is designed for it: watch on every
   kind + summary/aggregate endpoints so a browser never lists 5000 nodes to draw a page).

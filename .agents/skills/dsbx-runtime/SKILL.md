@@ -50,3 +50,10 @@ these policies from Dsbxfiles.
 - **Test-fixture trap:** a memhog that writes-but-never-reads pages gets its stores dead-eliminated
   at `-O2` → nothing becomes resident → the memory cap never trips. Fixtures must read touched
   memory back into a printed checksum.
+- **Hand-declared FFI structs must be the size the *kernel* writes, not the prefix you read.**
+  `RusageInfoV4` must match `<sys/resource.h>`'s `rusage_info_v4` exactly (296 B) — it was
+  truncated to 232 B, so `proc_pid_rusage` overflowed a stack buffer by 64 B on every sample.
+  Debug frame padding hid it; **release segfaulted the supervisor**, silently killing resource
+  caps, `exec`, and restarts. A `size_of` test now pins it — never "trim" such a struct.
+- **`cargo test` runs DEBUG binaries** (`CARGO_BIN_EXE_*`), so optimization-dependent bugs pass
+  every test and still ship. Release behavior needs the `release-smoke` CI job.
