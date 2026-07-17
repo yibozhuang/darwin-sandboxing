@@ -29,6 +29,26 @@ const LAUNCHD: &str = "/Library/LaunchDaemons";
 const SERVER_LABEL: &str = "dev.dsbx.fleet-server";
 const AGENT_LABEL: &str = "dev.dsbx.fleet-agent";
 
+/// launchd starts daemons with **no `HOME`**, and both keg (`~/.keg/store`) and dsbx
+/// (`~/.dsbx`) fall back to `/tmp` when it's unset. That would put a node's image store and
+/// sandbox state in a world-writable, reboot-wiped directory — images a local user could
+/// tamper with, and a store that silently differs from the one `sudo keg build` uses (which
+/// gets `HOME=/var/root`), so the agent wouldn't find locally built images at all. Pin it.
+const ROOT_HOME: &str = "/var/root";
+
+/// The environment every fleet daemon runs with.
+fn daemon_env(extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("HOME".to_string(), ROOT_HOME.to_string()),
+        (
+            "PATH".to_string(),
+            "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+        ),
+    ];
+    env.extend_from_slice(extra);
+    env
+}
+
 /// The tokens a control plane mints at bootstrap, saved 0600 on the CP.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Tokens {
@@ -109,17 +129,22 @@ fn install_service(label: &str, body: &str) -> Result<()> {
         .args(["bootout", &format!("system/{label}")])
         .output();
     std::fs::write(&p, body).with_context(|| format!("writing {}", p.display()))?;
-    let out = std::process::Command::new("launchctl")
-        .args(["bootstrap", "system", &p.to_string_lossy()])
-        .output()
-        .context("launchctl bootstrap")?;
-    if !out.status.success() {
-        bail!(
-            "launchctl bootstrap {label} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    // `bootout` is asynchronous: the job can still be tearing down when we ask launchd to
+    // load the new one, and that bootstrap fails ("service already loaded"/EBUSY) leaving
+    // the daemon down entirely. Retry briefly until the old job is really gone.
+    let mut last = String::new();
+    for attempt in 0..20 {
+        let out = std::process::Command::new("launchctl")
+            .args(["bootstrap", "system", &p.to_string_lossy()])
+            .output()
+            .context("launchctl bootstrap")?;
+        if out.status.success() {
+            return Ok(());
+        }
+        last = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1).min(5)));
     }
-    Ok(())
+    bail!("launchctl bootstrap {label} failed after retries: {last}");
 }
 
 /// `fleet bootstrap server` — mint a PKI + tokens and run the control plane under launchd.
@@ -186,7 +211,7 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
     ]
     .to_vec();
     std::fs::create_dir_all(VAR)?;
-    install_service(SERVER_LABEL, &plist(SERVER_LABEL, &args, &[]))?;
+    install_service(SERVER_LABEL, &plist(SERVER_LABEL, &args, &daemon_env(&[])))?;
     Ok(tokens)
 }
 
@@ -226,10 +251,10 @@ pub fn agent(server: &str, token_str: &str, node: Option<&str>, advertise: &str)
         args.push(n.to_string());
     }
     // The agent authenticates exactly like the CLI: bearer token + pinned CA, from env.
-    let env = vec![
+    let env = daemon_env(&[
         ("FLEET_TOKEN".to_string(), token_str.trim().to_string()),
         ("FLEET_CA".to_string(), ca.to_string_lossy().to_string()),
-    ];
+    ]);
     install_service(AGENT_LABEL, &plist(AGENT_LABEL, &args, &env))
 }
 
@@ -237,13 +262,32 @@ pub fn agent(server: &str, token_str: &str, node: Option<&str>, advertise: &str)
 mod tests {
     use super::*;
 
+    /// launchd gives daemons no HOME, and keg/dsbx then fall back to `/tmp` for the image
+    /// store and sandbox state — world-writable, wiped on reboot, and a different store
+    /// than `sudo keg build` uses, so the agent silently can't find local images and tries
+    /// to pull them from the internet instead. Every daemon must get an explicit HOME.
+    #[test]
+    fn daemon_env_pins_home_so_stores_are_not_in_tmp() {
+        let env = daemon_env(&[("FLEET_TOKEN".into(), "flt_node_x_y".into())]);
+        let get = |k: &str| {
+            env.iter()
+                .find(|(a, _)| a == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(get("HOME"), "/var/root", "HOME must be pinned, never unset");
+        assert!(get("PATH").contains("/usr/local/bin"), "fleet execs dsbx");
+        assert_eq!(get("FLEET_TOKEN"), "flt_node_x_y", "extras are kept");
+    }
+
     #[test]
     fn plist_is_well_formed_and_escapes_xml() {
         let body = plist(
             "dev.dsbx.test",
             &["/usr/local/bin/fleet".into(), "server".into(), "a&b".into()],
-            &[("FLEET_TOKEN".into(), "flt_node_x_y".into())],
+            &daemon_env(&[("FLEET_TOKEN".into(), "flt_node_x_y".into())]),
         );
+        assert!(body.contains("<key>HOME</key><string>/var/root</string>"));
         assert!(body.starts_with("<?xml"));
         assert!(body.contains("<key>Label</key><string>dev.dsbx.test</string>"));
         assert!(body.contains("<string>/usr/local/bin/fleet</string>"));

@@ -309,9 +309,20 @@ pub async fn schedule(
         let placement = &placements[i];
         let placed = placement.len();
         let nodes: BTreeSet<&String> = placement.values().collect();
+        // `readyReplicas` must be what the *agents report running*, not what we just
+        // decided to place. Those differ whenever a replica can't actually start (bad
+        // image, failing pull, crash-loop) — and reporting the placement count there made
+        // `fleet get apps` show "3/3 READY" for an App whose every start was failing, which
+        // is the worst possible lie for an orchestrator to tell. Placement is our intent;
+        // liveness (fed by agent heartbeats) is the observed truth.
+        let ready = placement
+            .iter()
+            .filter(|(replica, node)| live.replica_ready(node, replica))
+            .count();
         let new_status = serde_json::json!({
             "replicas": requests_replicas(app),
-            "readyReplicas": placed,
+            "readyReplicas": ready,
+            "scheduledReplicas": placed,
             "placement": placement,
         });
         // A stateful replica that changed nodes lost its node-local volume data (the

@@ -23,6 +23,17 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
 
+      - name: Tag must match the crate version
+        run: |
+          set -euo pipefail
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag=$tag  crate=$crate"
+          [ "$tag" = "$crate" ] || {
+            echo "::error::tag $GITHUB_REF_NAME != Cargo.toml version $crate — bump the workspace version"
+            exit 1
+          }
+
       - name: Build release binaries for both arches
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do

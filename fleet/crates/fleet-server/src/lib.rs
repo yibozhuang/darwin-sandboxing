@@ -213,10 +213,14 @@ impl AuthConfig {
                 Role::Viewer if is_get => AuthOutcome::Allow,
                 Role::Viewer => AuthOutcome::Forbidden,
                 // A node agent: reads anything, writes only the kinds it reports on, and
-                // never deletes. `/heartbeat` is handled by is_open_path.
+                // never deletes.
                 Role::Node if is_exec => AuthOutcome::Forbidden,
                 Role::Node if is_get => AuthOutcome::Allow,
                 Role::Node if method == "DELETE" => AuthOutcome::Forbidden,
+                // Its liveness ping. `/heartbeat` is guarded (not an open path) and lives
+                // outside `/api/v1`, so it has no plural to match below — without this arm
+                // every node's heartbeat 403s and the whole cluster goes NotReady.
+                Role::Node if path == "/heartbeat" => AuthOutcome::Allow,
                 Role::Node if plural_of(path).is_some_and(|p| NODE_WRITABLE.contains(&p)) => {
                     AuthOutcome::Allow
                 }
@@ -670,6 +674,20 @@ mod tests {
         ] {
             assert_eq!(d(p, "GET"), AuthOutcome::Allow, "node should read {p}");
         }
+        // Its liveness ping — the agent POSTs this every few seconds. It is NOT an open
+        // path and lives outside /api/v1, so it needs an explicit arm; without it every
+        // node 403s, goes NotReady, and nothing schedules anywhere.
+        assert_eq!(
+            d("/heartbeat", "POST"),
+            AuthOutcome::Allow,
+            "a node MUST be able to heartbeat"
+        );
+        // ...but the heartbeat endpoint is still guarded for everyone else.
+        assert_eq!(
+            cfg.decide("/heartbeat", "POST", None, n),
+            AuthOutcome::Unauthorized,
+            "/heartbeat must not be open"
+        );
         // Writes: only the kinds it reports on (register/heartbeat, App status, Events).
         assert_eq!(d("/api/v1/nodes", "POST"), AuthOutcome::Allow);
         assert_eq!(d("/api/v1/nodes/default/mini1", "PUT"), AuthOutcome::Allow);
