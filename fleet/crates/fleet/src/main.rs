@@ -225,6 +225,11 @@ enum BootstrapAction {
         /// The address other components use to reach this node (default: its hostname).
         #[arg(long)]
         advertise: Option<String>,
+        /// Reconcile/heartbeat interval in seconds (default: the agent's own default, 2).
+        /// Raising it trades reconcile latency for fewer timer wakeups on this node and
+        /// fewer requests to the control plane — worth it on power-conscious fleets.
+        #[arg(long)]
+        resync: Option<u64>,
     },
 }
 
@@ -732,9 +737,10 @@ async fn main() -> Result<()> {
                 token,
                 node,
                 advertise,
+                resync,
             } => {
                 let host = advertise.unwrap_or_else(default_node_name);
-                fleet::bootstrap::agent(&server, &token, node.as_deref(), &host)?;
+                fleet::bootstrap::agent(&server, &token, node.as_deref(), &host, resync)?;
                 println!("node agent running under launchd, joined to {server}");
                 println!(
                     "  ca   {}/ca.pem   (pinned via the token's fingerprint)",
@@ -771,13 +777,29 @@ async fn main() -> Result<()> {
             },
         },
         Cmd::Version => {
-            println!("fleet {}", env!("CARGO_PKG_VERSION"));
+            println!("fleet {}   (client)", env!("CARGO_PKG_VERSION"));
             // The node agent runs workloads via dsbx; show its version too (best-effort —
             // a remote CLI-only host may not have dsbx installed).
             let dsbx = keg::runtime::locate_dsbx();
             match std::process::Command::new(&dsbx).arg("--version").output() {
-                Ok(o) if o.status.success() => print!("{}", String::from_utf8_lossy(&o.stdout)),
+                Ok(o) if o.status.success() => {
+                    println!("{}   (runtime)", String::from_utf8_lossy(&o.stdout).trim())
+                }
                 _ => println!("dsbx (not found at {})", dsbx.display()),
+            }
+            // ...and the cluster we're pointed at, if there is one. Skew between the client
+            // and the control plane is exactly what this is for, so call it out.
+            match Client::new(&cli.server).server_version() {
+                Some(v) => {
+                    println!("fleet {v}   (control plane at {})", cli.server);
+                    if v != env!("CARGO_PKG_VERSION") {
+                        println!(
+                            "\nwarning: client {} != control plane {v} — version skew",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                    }
+                }
+                None => println!("(no control plane reached at {})", cli.server),
             }
         }
         Cmd::Exec { app, command } => {

@@ -217,7 +217,13 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
 
 /// `fleet bootstrap agent --server --token` — pin the cluster CA, then run a node agent
 /// under launchd. The same call on every machine, including the one hosting the CP.
-pub fn agent(server: &str, token_str: &str, node: Option<&str>, advertise: &str) -> Result<()> {
+pub fn agent(
+    server: &str,
+    token_str: &str,
+    node: Option<&str>,
+    advertise: &str,
+    resync: Option<u64>,
+) -> Result<()> {
     require_root()?;
     let token = Token::parse(token_str)?;
     if token.role != TokenRole::Node {
@@ -249,6 +255,13 @@ pub fn agent(server: &str, token_str: &str, node: Option<&str>, advertise: &str)
     if let Some(n) = node {
         args.push("--node".into());
         args.push(n.to_string());
+    }
+    // How often the agent reconciles + heartbeats. The default (2s) is tuned for fast
+    // convergence; raising it trades reconcile latency for fewer wakeups on both the node
+    // and the control plane, which is what you want on battery/efficiency-minded fleets.
+    if let Some(r) = resync {
+        args.push("--resync".into());
+        args.push(r.to_string());
     }
     // The agent authenticates exactly like the CLI: bearer token + pinned CA, from env.
     let env = daemon_env(&[

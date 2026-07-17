@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 mod health;
+pub mod hwinfo;
 pub mod ingress;
 mod keg_runtime;
 mod logserver;

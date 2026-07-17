@@ -173,6 +173,22 @@ impl Client {
         Ok(())
     }
 
+    /// The control plane's version, if we can reach and authenticate to one.
+    ///
+    /// `Ok(None)` means "no control plane answered" (not configured, down, or we lack a
+    /// token) — that's normal for a bare `fleet version`, so it must not read as an error.
+    pub fn server_version(&self) -> Option<String> {
+        self.agent
+            .get(&format!("{}/api/v1/version", self.base))
+            .call()
+            .ok()?
+            .into_json::<serde_json::Value>()
+            .ok()?
+            .get("version")?
+            .as_str()
+            .map(String::from)
+    }
+
     /// `describe <kind> <name>` — full detail of one object + its related events.
     pub fn describe(&self, kind: &str, name: &str, ns: &str) -> Result<()> {
         let plural = Self::plural(kind)?;
@@ -184,8 +200,16 @@ impl Client {
             .map_err(nice)?
             .into_json()?;
         println!("Name:       {}", obj.metadata.name);
-        println!("Namespace:  {}", obj.metadata.namespace);
+        // Cluster-scoped kinds (Node, Namespace) don't live in a namespace — printing
+        // "Namespace: default" for them is worse than noise, it's wrong.
+        if resolve(kind).map(|k| k.namespaced).unwrap_or(true) {
+            println!("Namespace:  {}", obj.metadata.namespace);
+        }
         println!("Kind:       {}", obj.kind);
+        // The build actually running out there, so skew is visible where you look for it.
+        if let Some(v) = obj.status.get("version").and_then(|v| v.as_str()) {
+            println!("Version:    {v}");
+        }
         if !obj.metadata.labels.is_empty() {
             println!("Labels:     {:?}", obj.metadata.labels);
         }
@@ -193,7 +217,12 @@ impl Client {
         if !obj.spec.is_null() {
             println!("Spec:\n{}", indent(&obj.spec));
         }
-        if !obj.status.is_null() {
+        // A Node's status is machine-readable capacity (raw bytes for the scheduler); show
+        // an operator the readable version instead of a JSON blob. Everything is still in
+        // the API for scripts.
+        if canon == "Node" {
+            print_node_status(&obj.status);
+        } else if !obj.status.is_null() {
             println!("Status:\n{}", indent(&obj.status));
         }
         // Related events (best-effort; empty if the events endpoint is unavailable).
@@ -524,8 +553,8 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
         "Node" => {
             let _ = writeln!(
                 out,
-                "{:<20} {:<10} {:<14} {:<10} AGE",
-                "NAME", "READY", "SCHEDULABLE", "SANDBOXES"
+                "{:<20} {:<10} {:<14} {:<10} {:<9} AGE",
+                "NAME", "READY", "SCHEDULABLE", "SANDBOXES", "VERSION"
             );
             for o in items {
                 let ready = o
@@ -555,13 +584,21 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
                 } else {
                     "Schedulable"
                 };
+                // An agent that predates version reporting shows "-" rather than a
+                // wrong/blank guess.
+                let ver = o
+                    .status
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
                 let _ = writeln!(
                     out,
-                    "{:<20} {:<10} {:<14} {:<10} {}",
+                    "{:<20} {:<10} {:<14} {:<10} {:<9} {}",
                     o.metadata.name,
                     if ready { "Ready" } else { "NotReady" },
                     sched,
                     n,
+                    ver,
                     age(o)
                 );
             }
@@ -606,6 +643,129 @@ fn age(o: &Object) -> String {
         format!("{}h", s / 3600)
     } else {
         format!("{}d", s / 86400)
+    }
+}
+
+/// Bytes as a human "128 Gi". The API keeps exact bytes (the scheduler bin-packs on them);
+/// this is only for reading.
+fn gib(bytes: u64) -> String {
+    const GI: f64 = (1u64 << 30) as f64;
+    let g = bytes as f64 / GI;
+    if g >= 10.0 {
+        format!("{g:.0} Gi")
+    } else {
+        format!("{g:.1} Gi")
+    }
+}
+
+/// Render a Node's status for a human: what the machine is, what it can do, and how to
+/// reach it — instead of the raw JSON an operator has to decode.
+fn print_node_status(st: &serde_json::Value) {
+    let s = |k: &str| st.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let n = |k: &str| st.get(k).and_then(|v| v.as_u64());
+    let list = |k: &str| -> Vec<String> {
+        st.get(k)
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let ready = st.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+    let schedulable = !st
+        .get("unschedulable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    println!(
+        "Ready:      {}    Schedulable: {}    Sandboxes: {}",
+        if ready { "True" } else { "False" },
+        if schedulable { "True" } else { "False" },
+        n("sandbox_count").unwrap_or(0)
+    );
+
+    println!("\nHardware:");
+    let (model, chip) = (s("model"), s("chip"));
+    if !model.is_empty() {
+        println!(
+            "  Model:      {model}{}",
+            if chip.is_empty() {
+                String::new()
+            } else {
+                format!("  ({chip})")
+            }
+        );
+    }
+    if let Some(c) = st.get("cpu_cores").and_then(|v| v.as_f64()) {
+        let (p, e) = (
+            n("cpu_perf_cores").unwrap_or(0),
+            n("cpu_eff_cores").unwrap_or(0),
+        );
+        let split = if p + e > 0 {
+            format!("  ({p} performance + {e} efficiency)")
+        } else {
+            String::new()
+        };
+        println!("  CPU:        {c:.0} cores{split}");
+    }
+    if let Some(g) = n("gpu_cores") {
+        println!("  GPU:        {g} cores");
+    }
+    if let Some(m) = n("memory_bytes") {
+        println!("  Memory:     {}", gib(m));
+    }
+
+    let accel = list("accelerators");
+    if !accel.is_empty() {
+        println!("\nAccelerators:");
+        for a in &accel {
+            let what = match a.as_str() {
+                "neural-engine" => "Apple Neural Engine",
+                "prores" => "ProRes encode/decode",
+                "video-encode" => "H.264 / HEVC",
+                "video-decode" => "H.264 / HEVC",
+                "jpeg" => "hardware JPEG",
+                "secure-enclave" => "SEP",
+                _ => "",
+            };
+            println!("  {a:<16} {what}");
+        }
+    }
+
+    let (osv, build, kern) = (s("os_version"), s("os_build"), s("kernel_version"));
+    if !osv.is_empty() {
+        let mut line = format!("  macOS {osv}");
+        if !build.is_empty() {
+            line.push_str(&format!("  (build {build})"));
+        }
+        if !kern.is_empty() {
+            line.push_str(&format!("  ·  Darwin {kern}"));
+        }
+        let arch = s("arch");
+        if !arch.is_empty() {
+            line.push_str(&format!("  ·  {arch}"));
+        }
+        println!("\nOS:\n{line}");
+    }
+
+    println!("\nNetwork:");
+    println!("  Address:    {}", s("address"));
+    let subnet = s("subnet");
+    if !subnet.is_empty() {
+        println!("  Subnet:     {subnet}");
+    }
+    let links = list("links");
+    if !links.is_empty() {
+        println!("  Links:      {}", links.join(", "));
+    }
+    if let Some(hb) = n("heartbeat") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(hb);
+        println!("\nHeartbeat:  {}s ago", now.saturating_sub(hb));
     }
 }
 
