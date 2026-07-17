@@ -109,6 +109,15 @@ priority (+ preemption). See [api.md → Scheduling policy](api.md).
 ## Security & tenancy
 
 - **mTLS** on every hop (`fleet gen-certs`; CA + server/client certs, rustls — no openssl).
+- **Per-node identity.** Every node holds its own short-lived (90d, auto-renewed at
+  half-life), CA-signed certificate — not a credential shared across the fleet. It's issued
+  only once an operator mints that node a one-time join ticket (`fleet join-ticket --node
+  <name>`); the certificate's Common Name is assigned by the control plane from the
+  identity it authenticated, never from the CSR. A node may then act only as itself: it can
+  report its own status but is refused another's, and the control plane's proxied
+  `fleet logs`/`fleet exec` calls into a node's own endpoint are mTLS too, restricted to
+  the control plane's identity specifically. See `fleet_server::{csr,jointicket,tls}` and
+  `fleet::nodecert`.
 - **RBAC** — admin tokens mutate, viewer tokens are read-only; bearer token → role.
 - Sandboxes stay confined by **dsbx** (Seatbelt + UID drop + rlimits); the orchestrator
   adds network policy + namespace tenancy on top.

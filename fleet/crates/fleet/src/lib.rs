@@ -5,6 +5,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod config;
+pub mod nodecert;
 
 /// A stable, unique Raft node id derived from a node's advertised address, so users
 /// rarely set `--raft-id` and a restart keeps the same id (distinct addresses get

@@ -335,6 +335,37 @@ impl Client {
             obj.spec["draining"] = serde_json::json!(draining);
         })
     }
+
+    /// `join-ticket --node <name>` — mint the one-time ticket that node needs to obtain
+    /// its own certificate (see `fleet_server::jointicket`). Cluster-admin only; hand the
+    /// printed ticket to `fleet bootstrap agent --join-ticket` on that node.
+    pub fn mint_join_ticket(&self, node: &str, ttl_secs: Option<u64>) -> Result<()> {
+        let resp: fleet_server::jointicket::MintResponse = self
+            .agent
+            .post(&format!("{}/api/v1/join-tickets", self.base))
+            .send_json(serde_json::json!({ "node": node, "ttl_secs": ttl_secs }))
+            .map_err(nice)?
+            .into_json()
+            .context("parsing the join-ticket response")?;
+        println!("join ticket for {}:", resp.node);
+        println!("  {}", resp.ticket);
+        println!(
+            "  expires {}s from now — join with:",
+            resp.expires_at.saturating_sub(now_secs())
+        );
+        println!(
+            "  sudo fleet bootstrap agent --server <url> --token <node-token> \\\n       --node {} --join-ticket {}",
+            resp.node, resp.ticket
+        );
+        Ok(())
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Pretty-print a JSON value indented two spaces (for `describe`).

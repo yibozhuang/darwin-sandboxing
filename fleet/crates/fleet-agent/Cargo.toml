@@ -20,5 +20,13 @@ libc = "0.2"
 # dep across the workspace boundary; only keg's lib is pulled, not its CLI bin.
 keg = { path = "../../../keg" }
 
-[dev-dependencies]
+# The node's own /logs+/exec endpoint serves mTLS when it holds a certificate, reusing the
+# control plane's TLS/identity plumbing (fleet-server doesn't depend back on fleet-agent,
+# so this isn't circular) rather than a second, divergent rustls-acceptor implementation.
 fleet-server.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+rcgen = { version = "0.13", features = ["x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2"

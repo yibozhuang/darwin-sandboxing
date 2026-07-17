@@ -50,57 +50,124 @@ async fn serves_sandbox_logs_and_node_metrics() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The node endpoint is reachable on the network and `/exec` runs arbitrary commands
-/// inside a sandbox — so with a cluster token set, it must refuse anyone who can't present
-/// it. Without this, any host on the LAN could exec into any workload.
-#[tokio::test]
-async fn requires_the_cluster_token_for_logs_and_exec() {
-    let dir = std::env::temp_dir().join(format!("fleet-logsrv-auth-{}", std::process::id()));
+/// A real node's endpoint is reachable on the network and `/exec` runs arbitrary commands
+/// inside a sandbox — so with a certificate, it must be mandatory mTLS, verified against
+/// the cluster CA, and only the control plane's own identity may reach it. Without this,
+/// any host on the LAN — or any other node in the cluster, each holding its own otherwise
+/// valid certificate — could exec into any workload.
+#[tokio::test(flavor = "multi_thread")]
+async fn requires_the_control_planes_identity_over_mtls_for_logs_and_exec() {
+    let dir = std::env::temp_dir().join(format!("fleet-logsrv-mtls-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("web-0")).unwrap();
     std::fs::write(dir.join("web-0").join("stdout.log"), "secret output\n").unwrap();
+
+    let pki = std::env::temp_dir().join(format!("fleet-logsrv-pki-{}", uuid::Uuid::new_v4()));
+    fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
+    let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
+    let ca_key = std::fs::read_to_string(pki.join("ca-key.pem")).unwrap();
+
+    // This node's own TLS identity (server side of the listener). Named "localhost" so
+    // the SAN matches what the test client actually dials — its Common Name (and this
+    // node's `serve_logs` label) is a separate, unrelated "node-a".
+    let node_cert = pki.join("node-a-cert.pem");
+    let node_key = pki.join("node-a-key.pem");
+    {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let csr = rcgen::CertificateParams::new(vec![])
+            .unwrap()
+            .serialize_request(&key)
+            .unwrap()
+            .pem()
+            .unwrap();
+        let cert = fleet_server::tls::sign_node_csr(&ca, &ca_key, &csr, "localhost").unwrap();
+        std::fs::write(&node_cert, cert).unwrap();
+        std::fs::write(&node_key, key.serialize_pem()).unwrap();
+    }
 
     let count = Arc::new(AtomicU64::new(1));
     let port = fleet_agent::serve_logs(
         dir.clone(),
         "node-a".into(),
         count,
-        Some("flt_node_abc_supersecret".into()),
+        Some(fleet_agent::NodeTls {
+            cert: node_cert,
+            key: node_key,
+            ca: pki.join("ca.pem"),
+        }),
     )
     .await
     .unwrap();
-    let base = format!("http://127.0.0.1:{port}");
+    let base = format!("https://localhost:{port}");
 
-    let status = |url: String, tok: Option<&'static str>| {
-        tokio::task::spawn_blocking(move || {
-            let r = ureq::get(&url);
-            let r = match tok {
-                Some(t) => r.set("Authorization", &format!("Bearer {t}")),
-                None => r,
-            };
-            match r.call() {
-                Ok(r) => r.status(),
-                Err(ureq::Error::Status(c, _)) => c,
-                Err(e) => panic!("transport: {e}"),
-            }
+    // A client identity, signed by the real cluster CA, with the given CN.
+    let client_for = |cn: &str| -> ureq::Agent {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut ca.as_bytes()).flatten() {
+            roots.add(c).unwrap();
+        }
+        let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let csr = rcgen::CertificateParams::new(vec![])
+            .unwrap()
+            .serialize_request(&key)
+            .unwrap()
+            .pem()
+            .unwrap();
+        let cert_pem = fleet_server::tls::sign_node_csr(&ca, &ca_key, &csr, cn).unwrap();
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
+            .flatten()
+            .collect();
+        let k = rustls_pemfile::private_key(&mut key.serialize_pem().as_bytes())
+            .unwrap()
+            .unwrap();
+        let cfg = builder.with_client_auth_cert(certs, k).unwrap();
+        ureq::AgentBuilder::new().tls_config(Arc::new(cfg)).build()
+    };
+    let no_client_cert = || -> ureq::Agent {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut ca.as_bytes()).flatten() {
+            roots.add(c).unwrap();
+        }
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        ureq::AgentBuilder::new().tls_config(Arc::new(cfg)).build()
+    };
+
+    let status = |agent: ureq::Agent, url: String| {
+        tokio::task::spawn_blocking(move || match agent.get(&url).call() {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(c, _)) => c,
+            Err(e) => panic!("transport: {e}"),
         })
     };
 
-    // No token, or a wrong one -> refused. (This is the LAN attacker.)
+    // No client certificate at all: the handshake completes (so /healthz+/metrics stay
+    // reachable by a plain scraper below), but the identity check refuses everything else.
+    let logs_url = format!("{base}/logs/web-0");
     assert_eq!(
-        status(format!("{base}/logs/web-0"), None).await.unwrap(),
-        401
+        status(no_client_cert(), logs_url.clone()).await.unwrap(),
+        401,
+        "no client cert at all must be refused for a protected route"
     );
+
+    // A cert signed by the real CA, but the wrong identity (some *other* node's own
+    // certificate) — the LAN-attacker-with-a-valid-cluster-cert case this exists for.
     assert_eq!(
-        status(format!("{base}/logs/web-0"), Some("wrong"))
+        status(client_for("bravo.local"), logs_url.clone())
             .await
             .unwrap(),
-        401
+        401,
+        "a certificate that isn't the control plane's must be refused"
     );
+
     // The exec route is the dangerous one — it must be closed too.
     let exec_code = tokio::task::spawn_blocking({
-        let base = base.clone();
-        move || match ureq::post(&format!("{base}/exec/web-0")).send_json(vec!["id"]) {
+        let (agent, url) = (client_for("bravo.local"), format!("{base}/exec/web-0"));
+        move || match agent.post(&url).send_json(vec!["id"]) {
             Ok(r) => r.status(),
             Err(ureq::Error::Status(c, _)) => c,
             Err(e) => panic!("transport: {e}"),
@@ -108,21 +175,33 @@ async fn requires_the_cluster_token_for_logs_and_exec() {
     })
     .await
     .unwrap();
-    assert_eq!(exec_code, 401, "unauthenticated exec must be refused");
+    assert_eq!(exec_code, 401, "an untrusted identity must never exec");
 
-    // The control plane, presenting the cluster token, gets through.
+    // The control plane's own identity gets through.
     assert_eq!(
         status(
-            format!("{base}/logs/web-0"),
-            Some("flt_node_abc_supersecret")
+            client_for(fleet_server::tls::CP_CLIENT_CN),
+            logs_url.clone()
         )
         .await
         .unwrap(),
         200
     );
-    // Health/metrics stay open for scrapers (no payloads).
-    assert_eq!(status(format!("{base}/healthz"), None).await.unwrap(), 200);
-    assert_eq!(status(format!("{base}/metrics"), None).await.unwrap(), 200);
+
+    // Health/metrics stay open for scrapers, even without a client cert.
+    assert_eq!(
+        status(no_client_cert(), format!("{base}/healthz"))
+            .await
+            .unwrap(),
+        200
+    );
+    assert_eq!(
+        status(no_client_cert(), format!("{base}/metrics"))
+            .await
+            .unwrap(),
+        200
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&pki);
 }

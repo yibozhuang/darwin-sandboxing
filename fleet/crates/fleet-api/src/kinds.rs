@@ -44,6 +44,10 @@ fn builtins() -> Vec<KindInfo> {
         k("Ingress", "ingresses", true),
         k("Event", "events", true),
         k("ResourceDefinition", "resourcedefinitions", false),
+        // Per-node, single-use join tickets (see fleet_server::jointicket). Registered so
+        // an operator can `fleet get jointickets` / delete a stale one; minting and
+        // redemption go through their own bespoke endpoints, not generic create.
+        k("JoinTicket", "jointickets", false),
     ]
 }
 

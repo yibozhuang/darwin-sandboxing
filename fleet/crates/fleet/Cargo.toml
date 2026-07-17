@@ -22,7 +22,11 @@ serde_json.workspace = true
 ureq.workspace = true
 serde_norway.workspace = true
 toml = "0.8"
+time = "0.3"
+rcgen = { version = "0.13", features = ["x509-parser"] }
 libc = "0.2"
 
 [dev-dependencies]
+rustls-pemfile = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 uuid.workspace = true
