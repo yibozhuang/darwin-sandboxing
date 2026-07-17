@@ -57,6 +57,9 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
         .route("/metrics", get(metrics))
         .route("/heartbeat", axum::routing::post(heartbeat))
         .route("/api/v1/kinds", get(list_kinds))
+        // Static segments win over the `:plural` wildcard below (same as /kinds), so this
+        // doesn't shadow a kind named "version".
+        .route("/api/v1/version", get(version))
         .route("/api/v1/:plural", get(list_or_watch).post(create))
         // Namespaced collection: list + create WITHIN a namespace (namespace in the path).
         // Tenants (namespace-scoped tokens) use these so access control is enforced on the
@@ -367,6 +370,17 @@ async fn auth(
 
 async fn list_kinds() -> impl IntoResponse {
     Json(registry())
+}
+
+/// What version this control plane is running.
+///
+/// Guarded like the rest of `/api/v1` rather than open: a version string tells an
+/// unauthenticated scanner exactly which CVEs to try, and every caller that needs it
+/// (`fleet version`) already has a token. Version *skew* between the CLI, the control
+/// plane, and the agents is the thing this exists to make visible — it is otherwise
+/// invisible until something misbehaves.
+async fn version() -> impl IntoResponse {
+    Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))
 }
 
 /// Prometheus text-format metrics — cluster-wide gauges from the store. Open (like
@@ -834,6 +848,31 @@ mod tests {
             Some("team-a")
         );
         assert_eq!(target_namespace("/api/v1/apps", None), None);
+    }
+
+    /// The version endpoint must not be reachable without a token: telling an anonymous
+    /// scanner exactly which build you run is free CVE targeting, and every legitimate
+    /// caller (`fleet version`) already authenticates.
+    #[test]
+    fn version_endpoint_requires_a_token() {
+        let cfg = AuthConfig::new(["admin-tok".to_string()], ["view-tok".to_string()]);
+        let n: Option<&str> = None;
+        assert_eq!(
+            cfg.decide("/api/v1/version", "GET", None, n),
+            AuthOutcome::Unauthorized,
+            "version must not be public"
+        );
+        // Any authenticated reader may see it.
+        assert_eq!(
+            cfg.decide("/api/v1/version", "GET", Some("view-tok"), n),
+            AuthOutcome::Allow
+        );
+        assert_eq!(
+            cfg.decide("/api/v1/version", "GET", Some("admin-tok"), n),
+            AuthOutcome::Allow
+        );
+        // It must not be mistaken for an open path either.
+        assert!(!is_open_path("/api/v1/version"));
     }
 
     #[test]

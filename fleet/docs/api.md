@@ -35,6 +35,7 @@ On create, clients may omit `apiVersion`/`kind` (the URL's plural is authoritati
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/v1/kinds` | List registered kinds (name, plural, namespaced) |
+| `GET` | `/api/v1/version` | The control plane's version (authenticated — see Auth) |
 | `GET` | `/api/v1/{plural}` | List objects of a kind (optionally `?namespace=`) |
 | `GET` | `/api/v1/{plural}?watch=true` | Stream changes as Server-Sent Events |
 | `POST` | `/api/v1/{plural}` | Create an object |

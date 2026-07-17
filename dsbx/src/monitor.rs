@@ -22,9 +22,42 @@ use std::time::{Duration, Instant};
 static MEM_CAP: AtomicU64 = AtomicU64::new(0);
 static CPU_PCT: AtomicU32 = AtomicU32::new(0);
 
+/// Signalled when the live CPU cap changes, so the throttle can **park** instead of
+/// polling while it has nothing to enforce.
+///
+/// Why this matters: the throttle runs per sandbox and used to wake every 100ms even with
+/// no cap set — 10 wakeups/sec each (plus a pointless `SIGCONT` to the whole group) purely
+/// to decide to do nothing. On Apple Silicon idle power is governed by timer wakeups, not
+/// CPU%, so dozens of idle sandboxes kept the SoC out of its deep idle states for no
+/// benefit. Parked, an uncapped sandbox costs zero wakeups; `update --cpu N` notifies here
+/// and throttling engages immediately.
+static CPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CPU_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Safety net for a parked throttle: bounded so a missed notification can't wedge
+/// enforcement forever (notifications come from `set_live_limits`, incl. policy reload).
+const IDLE_PARK: Duration = Duration::from_secs(5);
+
+/// Park the calling thread until the CPU cap changes or `timeout` elapses.
+fn park_throttle(timeout: Duration) {
+    let g = CPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = CPU_WAKE.wait_timeout(g, timeout);
+}
+
+/// Wake a parked throttle (cap changed, or we're shutting down).
+fn wake_throttle() {
+    // Take and release the lock so a thread between "checked the cap" and "started
+    // waiting" can't miss this notification.
+    drop(CPU_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    CPU_WAKE.notify_all();
+}
+
 fn set_live_limits(limits: &Limits) {
     MEM_CAP.store(limits.memory_bytes.unwrap_or(0), Ordering::SeqCst);
     CPU_PCT.store(limits.cpu_percent.unwrap_or(0), Ordering::SeqCst);
+    // A parked throttle is waiting on exactly this change (`update --cpu N`, or a policy
+    // reload) — without the wake it would idle until IDLE_PARK expires.
+    wake_throttle();
 }
 
 /// Re-read limits from a persisted policy.json and apply them live.
@@ -147,6 +180,9 @@ pub fn supervise(
 
     let (code, cpu_user_s, cpu_sys_s, peak_rss) = wait_for(pid);
     alive.store(false, Ordering::SeqCst);
+    // The throttle may be parked waiting for a cap change; without this the join below
+    // would stall until IDLE_PARK expires, delaying every sandbox's exit by seconds.
+    wake_throttle();
     for h in handles {
         let _ = h.join();
     }
@@ -223,15 +259,15 @@ fn memory_sampler(
     alive: Arc<AtomicBool>,
     reload_path: Option<PathBuf>,
 ) {
-    let tick = Duration::from_millis(100);
     let mut last_mtime = reload_path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-    let mut ticks: u32 = 0;
+    let mut last_reload_check = Instant::now();
     while alive.load(Ordering::SeqCst) {
-        ticks = ticks.wrapping_add(1);
-        // ~1s cadence: reload limits from policy.json if it changed (`update`).
-        if ticks.is_multiple_of(10) {
+        // ~1s cadence: reload limits from policy.json if it changed (`update`). Driven by
+        // elapsed time, not a tick count, because the sleep below is now variable.
+        if last_reload_check.elapsed() >= Duration::from_secs(1) {
+            last_reload_check = Instant::now();
             if let Some(ref p) = reload_path {
                 if let Ok(m) = std::fs::metadata(p).and_then(|md| md.modified()) {
                     if Some(m) != last_mtime {
@@ -262,7 +298,26 @@ fn memory_sampler(
             return;
         }
 
-        thread::sleep(tick);
+        thread::sleep(sampler_interval(cap, fp));
+    }
+}
+
+/// How long to sleep before the next memory sample, given the cap and current footprint.
+///
+/// The cap is reactive (macOS has no hard memory cap), so responsiveness only matters as
+/// the footprint approaches it: near the limit we keep the original 100ms so enforcement
+/// is as prompt as before, and back off when there's headroom. An *uncapped* sandbox is
+/// only sampled for the peak-usage summary, so 1s is plenty — that's the common case, and
+/// it removes ~10 wakeups/sec per sandbox, which is what actually costs power on Apple
+/// Silicon (timer wakeups keep the SoC out of deep idle).
+fn sampler_interval(cap: u64, footprint: u64) -> Duration {
+    if cap == 0 {
+        return Duration::from_secs(1); // peak tracking only
+    }
+    match footprint as f64 / cap as f64 {
+        r if r > 0.75 => Duration::from_millis(100), // close to the cap: unchanged
+        r if r > 0.50 => Duration::from_millis(250),
+        _ => Duration::from_millis(500),
     }
 }
 
@@ -284,18 +339,31 @@ fn cpu_throttle(pid: i32, alive: Arc<AtomicBool>) {
     let mut last_t = Instant::now();
 
     while alive.load(Ordering::SeqCst) {
-        // While paused, don't touch the group (a SIGCONT would un-pause it).
+        // While paused, don't touch the group (a SIGCONT would un-pause it). We can't be
+        // notified out of this — the pause/resume handlers are signal handlers and taking
+        // a lock there isn't async-signal-safe — so use a short timed park.
         if PAUSED.load(Ordering::SeqCst) {
-            thread::sleep(period);
+            park_throttle(Duration::from_millis(250));
             continue;
         }
         // Live cap (updatable): 0 or >=100 means no throttle (full core).
         let pct = CPU_PCT.load(Ordering::SeqCst);
-        let limit = if pct == 0 || pct >= 100 {
-            1.0
-        } else {
-            pct as f64 / 100.0
-        };
+        if pct == 0 || pct >= 100 {
+            // Nothing to enforce. Park rather than spin: polling here cost 10 wakeups/sec
+            // per sandbox (plus a needless SIGCONT to the group) to conclude there was
+            // nothing to do. `set_live_limits` wakes us the instant a cap appears.
+            park_throttle(IDLE_PARK);
+            // A park can be arbitrarily long, so the next measurement window would be
+            // nonsense — restart the convergence state from now.
+            workingrate = 1.0;
+            last_cpu = match cpu_ns(pid) {
+                Some(c) => c,
+                None => return, // tree gone
+            };
+            last_t = Instant::now();
+            continue;
+        }
+        let limit = pct as f64 / 100.0;
         let twork = period.mul_f64(workingrate.clamp(0.0, 1.0));
         let tsleep = period.checked_sub(twork).unwrap_or_default();
 
@@ -353,6 +421,60 @@ fn cpu_ns(pid: i32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::converge_workingrate;
+    use super::*;
+
+    /// The sampler used to poll every 100ms forever. Enforcement only needs to be prompt
+    /// as the footprint nears the cap (the cap is reactive by design), so it must stay at
+    /// 100ms there — but back off with headroom, and especially when there's no cap at all
+    /// (the common case), where we're only tracking peak usage for the summary. Timer
+    /// wakeups, not CPU%, are what cost power on Apple Silicon.
+    #[test]
+    fn sampler_backs_off_with_headroom_but_stays_prompt_near_the_cap() {
+        let gib = 1u64 << 30;
+        // No cap: peak tracking only -> slow.
+        assert_eq!(sampler_interval(0, 500 * gib), Duration::from_secs(1));
+        // Near the cap: as responsive as it ever was.
+        assert_eq!(
+            sampler_interval(10 * gib, 9 * gib),
+            Duration::from_millis(100)
+        );
+        // Mid-range and idle: progressively cheaper.
+        assert_eq!(
+            sampler_interval(10 * gib, 6 * gib),
+            Duration::from_millis(250)
+        );
+        assert_eq!(sampler_interval(10 * gib, gib), Duration::from_millis(500));
+        // Monotonic: more headroom must never sample *more* often.
+        assert!(
+            sampler_interval(10 * gib, 9 * gib) < sampler_interval(10 * gib, 6 * gib)
+                && sampler_interval(10 * gib, 6 * gib) < sampler_interval(10 * gib, gib),
+            "interval must grow with headroom"
+        );
+    }
+
+    /// A parked throttle must wake promptly when a cap is applied (`dsbx update --cpu N`)
+    /// or on shutdown — otherwise enforcement would lag by IDLE_PARK and every sandbox's
+    /// exit would stall on the join.
+    #[test]
+    fn parked_throttle_is_woken_by_a_cap_change() {
+        let woke = std::sync::Arc::new(AtomicBool::new(false));
+        let w = woke.clone();
+        let h = thread::spawn(move || {
+            park_throttle(Duration::from_secs(30)); // would hang without a notify
+            w.store(true, Ordering::SeqCst);
+        });
+        thread::sleep(Duration::from_millis(150)); // let it actually park
+        set_live_limits(&Limits {
+            cpu_percent: Some(25),
+            ..Default::default()
+        });
+        h.join().unwrap();
+        assert!(
+            woke.load(Ordering::SeqCst),
+            "a cap change must wake the park"
+        );
+        set_live_limits(&Limits::default()); // clean slate for other tests
+    }
 
     #[test]
     fn converge_reduces_rate_when_over_limit() {

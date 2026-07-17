@@ -199,18 +199,37 @@ impl Store for RemoteStore {
     }
 }
 
-/// Register this node with the control plane (idempotent). Reports basic capacity;
-/// richer capacity + heartbeat/lease come with the scheduler phase.
+/// Register this node with the control plane (idempotent).
+///
+/// The capacity reported here is what the scheduler bin-packs against, so it must be
+/// real: a missing `memory_bytes` makes the scheduler treat the node as having
+/// *infinite* RAM (`unwrap_or(u64::MAX)`), so memory requests are silently ignored and
+/// replicas pile onto a node until it OOMs.
 pub fn register_node(server: &str, name: &str, address: &str) -> anyhow::Result<()> {
     let base = server.trim_end_matches('/');
     let agent = build_agent();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get() as f64)
         .unwrap_or(1.0);
+    let hw = crate::hwinfo::collect();
     let mut node = Object::new("Node", name);
     node.status = serde_json::json!({
+        // The agent's own build. Version skew between the CLI, the control plane, and the
+        // agents is invisible until something breaks — surface it in `fleet get nodes`.
+        "version": env!("CARGO_PKG_VERSION"),
         "cpu_cores": cores,
-        "os_version": std::env::consts::OS,
+        "cpu_perf_cores": hw.cpu_perf_cores,
+        "cpu_eff_cores": hw.cpu_eff_cores,
+        "memory_bytes": hw.memory_bytes,
+        "model": hw.model,
+        "chip": hw.chip,
+        "gpu_cores": hw.gpu_cores,
+        "accelerators": hw.accelerators,
+        "links": hw.links,
+        "os_version": hw.os_version,
+        "os_build": hw.os_build,
+        "kernel_version": hw.kernel_version,
+        "arch": hw.arch,
         "ready": true,
         "sandbox_count": 0,
         "heartbeat": crate::now_secs(),
