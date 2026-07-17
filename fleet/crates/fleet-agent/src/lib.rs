@@ -23,7 +23,7 @@ mod remote;
 mod sandbox_ip;
 pub mod utun;
 pub use keg_runtime::KegRuntime;
-pub use logserver::serve_logs;
+pub use logserver::{serve_logs, NodeTls};
 pub use netpolicy::NetPolicy;
 // net still provides the *.fleet scoped-resolver install; its pf-isolation code
 // (NetManager) is retained (re-exported) for the future NetworkPolicy layer.

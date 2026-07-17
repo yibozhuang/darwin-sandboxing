@@ -176,7 +176,7 @@ async fn a_node_token_can_run_a_node_but_not_wreck_the_cluster() {
     let nt = node.to_string();
 
     // A node registers itself and reports status — it must be able to do its job.
-    let reg = r#"{"kind":"Node","metadata":{"name":"node-a"},"spec":{},"status":{}}"#;
+    let reg = r#"{"kind":"Node","metadata":{"name":"alpha"},"spec":{},"status":{}}"#;
     assert_eq!(
         call(nt.clone(), "POST", "/api/v1/nodes".into(), Some(reg.into()))
             .await
@@ -198,7 +198,7 @@ async fn a_node_token_can_run_a_node_but_not_wreck_the_cluster() {
         call(
             nt.clone(),
             "DELETE",
-            "/api/v1/nodes/default/node-a".into(),
+            "/api/v1/nodes/default/alpha".into(),
             None
         )
         .await
@@ -224,7 +224,7 @@ async fn a_node_token_can_run_a_node_but_not_wreck_the_cluster() {
         call(
             admin.to_string(),
             "DELETE",
-            "/api/v1/nodes/default/node-a".into(),
+            "/api/v1/nodes/default/alpha".into(),
             None
         )
         .await

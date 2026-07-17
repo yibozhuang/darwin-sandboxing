@@ -27,20 +27,25 @@ case.
 
 ```sh
 # 1. On the control-plane machine — mints a PKI + tokens, starts the CP, prints both tokens.
-sudo fleet bootstrap server --advertise node-a.local
+sudo fleet bootstrap server --advertise alpha.local
 
-# 2. On EVERY node, including the control-plane machine itself:
-sudo fleet bootstrap agent --server https://node-a.local:7070 --token flt_node_<…>
+# 2. Mint each node a one-time join ticket (run anywhere authenticated as admin):
+fleet --server https://alpha.local:7070 --token flt_admin_<…> join-ticket --node bravo.local
 
-# 3. On your laptop:
-fleet config fetch --server https://node-a.local:7070 --token flt_admin_<…>
+# 3. On that node, join with both the node token and its own ticket:
+sudo fleet bootstrap agent --server https://alpha.local:7070 --token flt_node_<…> \
+     --node bravo.local --join-ticket fjt_<…>
+
+# 4. On your laptop:
+fleet config fetch --server https://alpha.local:7070 --token flt_admin_<…>
 fleet get nodes
 ```
 
 | Command | What it does |
 |---|---|
 | `fleet bootstrap server --advertise <host> [--listen 0.0.0.0:7070]` | Mint `/etc/fleet/pki` + `/etc/fleet/tokens.toml`, run the CP under launchd. Idempotent — re-running reuses the PKI/tokens, so it won't invalidate nodes. |
-| `fleet bootstrap agent --server <url> --token <flt_node_…> [--node <name>]` | Pin the cluster CA, run a node agent under launchd. |
+| `fleet join-ticket --node <name> [--ttl-secs 3600]` | Mint the one-time ticket that node needs to obtain its own certificate. Admin only; print it once and hand it to that node. |
+| `fleet bootstrap agent --server <url> --token <flt_node_…> --join-ticket <fjt_…> [--node <name>]` | Pin the cluster CA, obtain this node's certificate (consuming the ticket), run a node agent under launchd. |
 | `fleet config fetch --server <url> --token <flt_admin_…>` | Verify + save this cluster's config to `~/.fleet/config.toml`. |
 | `fleet config show` | Show the saved config (token redacted). |
 
@@ -61,18 +66,73 @@ token. Only if they match does it store the config and send the token, over full
 TLS. An impostor can serve its own CA, but can't match the pin — the join aborts before any
 secret is exposed. No trust-on-first-use, no copying certs around by hand.
 
+### Per-node identity
+
+Each node is issued its own **certificate** at join, naming it, signed by the cluster CA —
+required, not optional: a node can't run without one.
+
+```
+fleet join-ticket --node bravo.local
+  -> a one-time ticket naming exactly this node, admin-only, shown once
+
+sudo fleet bootstrap agent --server https://alpha.local:7070 --token flt_node_<…> \
+     --node bravo.local --join-ticket fjt_<…>
+  -> generates a keypair on the node (the private key never leaves it)
+  -> sends a CSR + the ticket; the control plane checks the ticket, signs the CSR as
+     CN=<this node>, and consumes the ticket (it cannot be redeemed again)
+  -> /etc/fleet/node.crt + node.key (0600); the agent presents them on every call, and its
+     own /logs+/exec endpoint (which the control plane calls to serve `fleet logs`/`fleet
+     exec`) is mTLS, open only to the control plane's own identity
+```
+
+Why it matters: with only a shared secret, every agent — and every *caller* of that secret
+— is indistinguishable, so any node could overwrite any other node's status, and any
+holder of the join token could mint a certificate for any name. With a certificate the
+control plane knows *which* node is calling and holds it to acting as itself — `bravo`
+reporting `charlie`'s status gets a **403**. Reads stay cluster-wide (an agent needs the
+whole picture).
+
+- **The control plane never trusts the CSR's Common Name.** It assigns the name from the
+  identity it authenticated; a CSR is attacker-controlled input.
+- **A join ticket is single-node, single-use, and time-limited.** It names exactly one
+  node and is consumed the instant it's redeemed — a second attempt with the same ticket,
+  or a ticket minted for a different name, is refused. This is what stops the shared node
+  token from being enough, by itself, to obtain any node's certificate.
+- **Certificates last 90 days and the agent renews them automatically** — it checks every
+  6h and renews once past half-life (45d), so a stolen credential expires; that's the point
+  of certificates over a token. Renewal authenticates with the certificate the node already
+  holds (no ticket needed — it's proving it's already this node, not joining fresh). The
+  45-day slack means a control plane that's down (or an operator on holiday) doesn't lock
+  nodes out: a failed attempt is logged with the time remaining, retried on the next check,
+  and never discards the working certificate.
+- **After renewing, the agent exits and launchd restarts it** (`KeepAlive`) — a sub-second
+  gap roughly every 45 days. Its HTTPS client reads the certificate at startup and can't
+  swap it while running, so the alternative is presenting a certificate already replaced.
+  Renewal runs only for the certificate the bootstrap installed at `/etc/fleet/node.crt`;
+  an externally-managed one (a different `FLEET_CLIENT_CERT`) is left to its owner, and an
+  agent run outside launchd has nothing to restart it. Watch it happen:
+  `log show --predicate 'process == "fleet"' | grep renew`, or `/var/log/dev.dsbx.fleet-agent.log`.
+- **A node holding a certificate may only renew *itself***, never request another name.
+- A raw `fleet agent` (not `bootstrap agent`) needs `FLEET_CLIENT_CERT`/`FLEET_CLIENT_KEY`/
+  `FLEET_CA` already pointing at a valid certificate — it refuses to start otherwise, rather
+  than opening an unauthenticated port on the network. `fleet bootstrap agent` is what
+  obtains one; there's no other supported way to run a real (networked) node.
+
+The CA private key lives only on the control plane (`/etc/fleet/pki/ca-key.pem`, 0600).
+Anyone holding it can mint any identity.
+
 ### If you lose `~/.fleet/config.toml`
 
 Re-run the same fetch — it's the recovery path, not just the setup path:
 
 ```sh
-fleet config fetch --server https://node-a.local:7070 --token flt_admin_<…>
+fleet config fetch --server https://alpha.local:7070 --token flt_admin_<…>
 ```
 
 Lost the token too? It's on the control plane, root-only:
 
 ```sh
-ssh admin@node-a.local 'sudo cat /etc/fleet/tokens.toml'
+ssh admin@alpha.local 'sudo cat /etc/fleet/tokens.toml'
 ```
 
 ## Running the cluster
@@ -105,37 +165,41 @@ fleet server [--listen 127.0.0.1:7070] [--agent]
 ### `fleet agent` — node
 
 ```sh
-fleet agent --server http://CP:7070 [--node NAME] [--advertise IP]
+fleet agent --server https://CP:7070 [--node NAME] [--advertise IP]
             [--dns IP:PORT] [--overlay] [--resync 2] [--mock-runtime]
 ```
 
 | Flag | Meaning |
 |---|---|
 | `--server` | Control-plane API address to join |
-| `--node` | This node's name (default: hostname) |
-| `--advertise` | IP peers/log-fetches use to reach this node (default `127.0.0.1`) |
+| `--node` | This node's name (default: hostname). The control plane reaches this node's `logs`/`exec` endpoint over mTLS **by this name** — it's the only host the node's certificate is valid for — so the name must resolve/route from the control plane. Name the node by an IP if its hostname doesn't. |
+| `--advertise` | This node's reachable IP for the cross-node overlay (default `127.0.0.1`). Not used for the log endpoint — see `--node`. |
 | `--dns` | Install `/etc/resolver/fleet` pointing at cluster DNS (root) |
 | `--overlay` | Join the cross-node UDP overlay (utun; needs root) |
 | `--resync` | Reconcile/poll interval in seconds |
 | `--mock-runtime` | In-memory runtime (no dsbx) — for testing |
 
+This is the bare command the launchd service (`fleet bootstrap agent`) actually runs; it
+needs `FLEET_CLIENT_CERT`/`FLEET_CLIENT_KEY`/`FLEET_CA` already set, pointing at a valid
+certificate (see [Per-node identity](#per-node-identity)) — it refuses to start otherwise.
+Running it directly is only useful once you already hold a certificate; to join a node for
+the first time, use `fleet bootstrap agent`, which obtains one.
+
 ## Bootstrapping a cluster
 
-Three commands, in order of how much you need:
-
 ```sh
-# 1. A control plane (single-machine dev: add --agent to also run a node here)
-fleet server                                   # in-memory
-fleet server --raft --data-dir /var/fleet      # HA-capable + durable
+# Single-machine dev: everything in one process, no certificates involved.
+fleet server --agent                           # in-memory
+fleet server --agent --raft --data-dir /var/fleet   # HA-capable + durable
 
-# 2. Join nodes — run on each worker machine
-fleet agent --server http://<cp-host>:7070
+# A real (multi-machine) cluster: see "Installing a cluster" above for the full,
+# certificate-issuing join flow (fleet bootstrap server / join-ticket / bootstrap agent).
 
-# 3. Add control-plane replicas for HA — run on each extra CP machine
-fleet server --join http://<cp-host>:7070 --raft-addr <this-host>:7070 --data-dir /var/fleet
+# Add control-plane replicas for HA — run on each extra CP machine
+fleet server --join https://<cp-host>:7070 --raft-addr <this-host>:7070 --data-dir /var/fleet
 ```
 
-`fleet server` prints these exact commands (with your address filled in) on startup.
+`fleet server` prints join commands (with your address filled in) on startup.
 Node ids are derived automatically, so `--join` is the only flag you need to grow the
 control plane.
 
@@ -159,7 +223,7 @@ learners, and writes/heartbeats at a voter.
 
 `<kind>` accepts singular, plural, or lowercase (`app`, `apps`, `App`). Kinds:
 `apps`, `services`, `ingresses`, `networkpolicies`, `networks`, `nodes`, `events`,
-`namespaces`, `resourcedefinitions`.
+`namespaces`, `resourcedefinitions`, `jointickets`.
 
 ## App lifecycle
 
@@ -175,6 +239,7 @@ learners, and writes/heartbeats at a voter.
 | Command | Description |
 |---|---|
 | `fleet gen-certs [--dir certs] [--san ...]` | Generate a TLS PKI (CA + server + client certs) |
+| `fleet join-ticket --node <name> [--ttl-secs 3600]` | Mint the one-time ticket a node needs to obtain its own certificate (admin only) |
 | `fleet raft` | Show Raft cluster status |
 | `fleet raft remove <id>` | Remove a node from the Raft cluster |
 

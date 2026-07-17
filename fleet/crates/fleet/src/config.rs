@@ -9,7 +9,7 @@
 //! Getting one is a single call against the apiserver — no SSH, no copying files around:
 //!
 //! ```text
-//! fleet config fetch --server https://node-a.local:7070 --token flt_admin_<fp>_<secret>
+//! fleet config fetch --server https://alpha.local:7070 --token flt_admin_<fp>_<secret>
 //! ```
 //!
 //! and the same command re-run is also the recovery path if the file is lost.
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 /// The on-disk client config (`~/.fleet/config.toml`).
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Config {
-    /// Control-plane address, e.g. `https://node-a.local:7070`.
+    /// Control-plane address, e.g. `https://alpha.local:7070`.
     pub server: String,
     /// Bearer token (`flt_admin_…`). Secret — the file is written 0600.
     pub token: String,
@@ -171,7 +171,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let p = tmp_home().join("config.toml");
         let c = Config {
-            server: "https://node-a.local:7070".into(),
+            server: "https://alpha.local:7070".into(),
             token: "flt_admin_abc_def".into(),
             ca: Some(PathBuf::from("/x/ca.pem")),
         };

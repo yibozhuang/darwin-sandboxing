@@ -8,13 +8,16 @@
 
 pub mod bootstrap;
 pub mod crd;
+pub mod csr;
 pub mod dns;
 pub mod events;
+pub mod jointicket;
 pub mod liveness;
 pub mod metrics;
 pub mod namespace;
 pub mod network;
 pub mod openapi;
+pub mod peercert;
 pub mod placement;
 pub mod proxy;
 pub mod raft;
@@ -188,15 +191,38 @@ impl AuthConfig {
         self.tokens.is_empty()
     }
 
-    /// Pure authorization decision. `target` is the namespace the request addresses
-    /// (`None` = cluster-wide / all-namespaces). Open paths always allow; otherwise the
-    /// principal's role + namespace scope decide.
+    /// Pure authorization decision for a caller with no proven certificate identity.
+    /// Production traffic goes through [`decide_as`](Self::decide_as), which also takes the
+    /// peer identity; this is the no-certificate case, kept for the tests that predate it.
+    #[cfg(test)]
     fn decide(
         &self,
         path: &str,
         method: &str,
         token: Option<&str>,
         target: Option<&str>,
+    ) -> AuthOutcome {
+        self.decide_as(path, method, token, target, None)
+    }
+
+    /// As [`decide`](Self::decide), plus the identity the caller's client certificate
+    /// proved (`peer`), if any.
+    ///
+    /// This is what turns "some node" into "*this* node". With only a shared token every
+    /// agent is indistinguishable, so any node could write any other node's status. A
+    /// certificate is proof of possession — rustls validated it against the cluster CA —
+    /// so when one is present we hold a `Role::Node` to acting **as itself**.
+    ///
+    /// Absent a certificate, a node token still works cluster-wide for node-writable
+    /// kinds, unscoped to any one node — the bearer token alone proves "a node", not
+    /// "which node".
+    fn decide_as(
+        &self,
+        path: &str,
+        method: &str,
+        token: Option<&str>,
+        target: Option<&str>,
+        peer: Option<&str>,
     ) -> AuthOutcome {
         if is_open_path(path) {
             return AuthOutcome::Allow;
@@ -224,6 +250,14 @@ impl AuthConfig {
                 // outside `/api/v1`, so it has no plural to match below — without this arm
                 // every node's heartbeat 403s and the whole cluster goes NotReady.
                 Role::Node if path == "/heartbeat" => AuthOutcome::Allow,
+                // Writing a Node object: with a proven identity, only its own. Without one
+                // (no client cert), unchanged.
+                Role::Node if plural_of(path) == Some("nodes") => {
+                    match (peer, node_name_of(path)) {
+                        (Some(me), Some(t)) if me != t => AuthOutcome::Forbidden,
+                        _ => AuthOutcome::Allow,
+                    }
+                }
                 Role::Node if plural_of(path).is_some_and(|p| NODE_WRITABLE.contains(&p)) => {
                     AuthOutcome::Allow
                 }
@@ -234,6 +268,18 @@ impl AuthConfig {
             Some(_) => AuthOutcome::Forbidden,
         }
     }
+}
+
+/// The object name from `/api/v1/nodes/<ns>/<name>` — i.e. which Node is being written.
+/// `None` for a collection request (`POST /api/v1/nodes`), where the name is in the body.
+fn node_name_of(path: &str) -> Option<&str> {
+    let segs: Vec<&str> = path
+        .strip_prefix("/api/v1/")?
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    // <plural>/<namespace>/<name>
+    (segs.len() >= 3).then(|| segs[2])
 }
 
 /// The kind's plural from an `/api/v1/<plural>[/...]` path.
@@ -273,10 +319,18 @@ enum AuthOutcome {
 fn is_open_path(path: &str) -> bool {
     // `/bootstrap` is open by design — it serves only the public CA cert, and a client
     // cannot verify TLS until it has that CA. See `crate::bootstrap`.
+    //
+    // `/api/v1/csr` is open too, but for the opposite reason: it does its own
+    // authorization inline (mTLS self-identity for a renewal, a one-time join ticket for
+    // a first join — see `crate::csr`'s module docs), because neither caller fits the
+    // generic bearer-token model this middleware enforces for everything else. Minting a
+    // ticket (`/api/v1/join-tickets`) is a different, ordinary admin action and stays
+    // behind the normal gate below.
     path == "/"
         || path == "/healthz"
         || path == "/metrics"
         || path == "/bootstrap"
+        || path == "/api/v1/csr"
         || path.starts_with("/raft/")
 }
 
@@ -355,15 +409,56 @@ async fn auth(
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(|t| t.trim().to_string());
-    match cfg.decide(&path, &method, token.as_deref(), target.as_deref()) {
+    // The identity this connection's client certificate proved, if any — attached by the
+    // TLS acceptor (see `peercert`). rustls already validated it against the cluster CA.
+    let peer = req
+        .extensions()
+        .get::<crate::peercert::PeerIdentity>()
+        .map(|p| p.0.clone());
+    match cfg.decide_as(
+        &path,
+        &method,
+        token.as_deref(),
+        target.as_deref(),
+        peer.as_deref(),
+    ) {
         AuthOutcome::Allow => next.run(req).await,
-        AuthOutcome::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
-        AuthOutcome::Forbidden => (
-            StatusCode::FORBIDDEN,
-            "forbidden: not permitted for this token/namespace",
-        )
-            .into_response(),
+        AuthOutcome::Unauthorized => refuse(req, StatusCode::UNAUTHORIZED, "unauthorized").await,
+        AuthOutcome::Forbidden => {
+            refuse(
+                req,
+                StatusCode::FORBIDDEN,
+                "forbidden: not permitted for this token/namespace",
+            )
+            .await
+        }
     }
+}
+
+/// How much of a refused request's body we're willing to read just to be polite. Large
+/// enough for any real spec, small enough that an unauthenticated caller can't make us
+/// buffer whatever it likes.
+const MAX_DRAIN: usize = 256 * 1024;
+
+/// Refuse a request — without stranding the body it was still sending.
+///
+/// A rejected write arrives with a body. Answering without reading it leaves unread bytes
+/// in the socket, and a connection closed with unread data is closed *abruptly* (a TCP
+/// reset), which can destroy the response in flight: the client sees a transport error
+/// instead of the 401/403 we carefully decided on. That turns "you may not do that" into
+/// "something broke" — the wrong message, and a much harder one to debug. Reading the body
+/// first lets the connection close cleanly and the status actually arrive.
+///
+/// A body over [`MAX_DRAIN`] is abandoned: that caller is already being refused, and
+/// buffering an unbounded body on its say-so would be the worse bug.
+async fn refuse(
+    req: axum::extract::Request,
+    status: StatusCode,
+    msg: &'static str,
+) -> axum::response::Response {
+    let (_, body) = req.into_parts();
+    let _ = axum::body::to_bytes(body, MAX_DRAIN).await;
+    (status, msg).into_response()
 }
 
 /// Overlay the **live** heartbeat onto a Node being read.
@@ -664,10 +759,11 @@ mod tests {
 
     #[test]
     fn open_paths_bypass_auth() {
-        for p in ["/", "/healthz", "/metrics", "/raft/append"] {
+        for p in ["/", "/healthz", "/metrics", "/raft/append", "/api/v1/csr"] {
             assert!(is_open_path(p), "{p} should be open");
         }
-        for p in ["/api/v1/apps", "/heartbeat"] {
+        // csr does its own auth inline; minting the ticket it consumes stays guarded.
+        for p in ["/api/v1/apps", "/heartbeat", "/api/v1/join-tickets"] {
             assert!(!is_open_path(p), "{p} should be guarded");
         }
     }
@@ -718,7 +814,7 @@ mod tests {
             "/api/v1/apps",
             "/api/v1/services",
             "/api/v1/networkpolicies",
-            "/api/v1/nodes/default/node-a",
+            "/api/v1/nodes/default/alpha",
         ] {
             assert_eq!(d(p, "GET"), AuthOutcome::Allow, "node should read {p}");
         }
@@ -738,7 +834,7 @@ mod tests {
         );
         // Writes: only the kinds it reports on (register/heartbeat, App status, Events).
         assert_eq!(d("/api/v1/nodes", "POST"), AuthOutcome::Allow);
-        assert_eq!(d("/api/v1/nodes/default/node-a", "PUT"), AuthOutcome::Allow);
+        assert_eq!(d("/api/v1/nodes/default/alpha", "PUT"), AuthOutcome::Allow);
         assert_eq!(d("/api/v1/apps/default/web", "PUT"), AuthOutcome::Allow);
         assert_eq!(d("/api/v1/events", "POST"), AuthOutcome::Allow);
         // ...but never deletes — a compromised node can't drop workloads.
@@ -747,7 +843,7 @@ mod tests {
             AuthOutcome::Forbidden
         );
         assert_eq!(
-            d("/api/v1/nodes/default/node-a", "DELETE"),
+            d("/api/v1/nodes/default/alpha", "DELETE"),
             AuthOutcome::Forbidden
         );
         // ...and can't reshape the cluster.
@@ -812,6 +908,104 @@ mod tests {
             cfg.decide("/api/v1/apps/default/web/logs", "GET", Some("view-tok"), n),
             AuthOutcome::Allow
         );
+    }
+
+    /// The point of per-node certificates: a node that has proven who it is may act only
+    /// as itself. With a shared token alone, any agent could overwrite any other node's
+    /// status (mark it NotReady, strip its capacity, misreport its address) — indistinguish-
+    /// able from the real thing, because every agent presents the same secret.
+    #[test]
+    fn a_node_with_a_proven_identity_can_only_write_itself() {
+        let cfg = AuthConfig::new(["admin-tok".to_string()], []).with_node_token("node-tok");
+        let n: Option<&str> = None;
+        let as_bravo =
+            |path: &str, m: &str| cfg.decide_as(path, m, Some("node-tok"), n, Some("bravo.local"));
+
+        // Its own Node object: allowed.
+        assert_eq!(
+            as_bravo("/api/v1/nodes/default/bravo.local", "PUT"),
+            AuthOutcome::Allow,
+            "a node must be able to report its own status"
+        );
+        // Somebody else's: refused, even though the token is valid and Node-role.
+        assert_eq!(
+            as_bravo("/api/v1/nodes/default/charlie.local", "PUT"),
+            AuthOutcome::Forbidden,
+            "a node must not be able to write another node's status"
+        );
+        // Reads are still cluster-wide — an agent needs the whole picture to reconcile.
+        assert_eq!(
+            as_bravo("/api/v1/nodes/default/charlie.local", "GET"),
+            AuthOutcome::Allow
+        );
+        // The rest of the Node-role limits still hold with an identity present.
+        assert_eq!(
+            as_bravo("/api/v1/nodes/default/bravo.local", "DELETE"),
+            AuthOutcome::Forbidden,
+            "a node still may not delete itself"
+        );
+        assert_eq!(
+            as_bravo("/api/v1/apps/default/web/exec", "POST"),
+            AuthOutcome::Forbidden,
+            "a node still may not exec"
+        );
+        // App status: a node reports readiness for replicas it runs; not Node-scoped.
+        assert_eq!(
+            as_bravo("/api/v1/apps/default/web", "PUT"),
+            AuthOutcome::Allow
+        );
+        // Registration (POST to the collection) has no name in the path — the body carries
+        // it — so it stays allowed; the identity check applies to writes of a named Node.
+        assert_eq!(as_bravo("/api/v1/nodes", "POST"), AuthOutcome::Allow);
+
+        // An admin with a certificate is not restricted to a node name.
+        assert_eq!(
+            cfg.decide_as(
+                "/api/v1/nodes/default/charlie.local",
+                "PUT",
+                Some("admin-tok"),
+                n,
+                Some("some-cert")
+            ),
+            AuthOutcome::Allow
+        );
+    }
+
+    /// Certificates are being rolled out; agents that have not been issued one yet present
+    /// only a token. They must keep working — this cannot be a flag day — but they get the
+    /// old, unscoped behaviour, which is exactly why the certificate is the upgrade.
+    #[test]
+    fn a_node_without_a_certificate_keeps_the_old_unscoped_behaviour() {
+        let cfg = AuthConfig::new(["admin".to_string()], []).with_node_token("node-tok");
+        let n: Option<&str> = None;
+        assert_eq!(
+            cfg.decide_as(
+                "/api/v1/nodes/default/charlie",
+                "PUT",
+                Some("node-tok"),
+                n,
+                None
+            ),
+            AuthOutcome::Allow,
+            "no certificate -> unchanged behaviour (no flag day)"
+        );
+        // ...and `decide` (no peer at all) must behave identically to passing None.
+        assert_eq!(
+            cfg.decide("/api/v1/nodes/default/charlie", "PUT", Some("node-tok"), n),
+            AuthOutcome::Allow
+        );
+    }
+
+    #[test]
+    fn node_name_of_extracts_the_target() {
+        assert_eq!(
+            node_name_of("/api/v1/nodes/default/alpha.local"),
+            Some("alpha.local")
+        );
+        // A collection write carries the name in the body, not the path.
+        assert_eq!(node_name_of("/api/v1/nodes"), None);
+        assert_eq!(node_name_of("/api/v1/nodes/default"), None);
+        assert_eq!(node_name_of("/healthz"), None);
     }
 
     #[test]
@@ -915,7 +1109,7 @@ mod tests {
     #[tokio::test]
     async fn node_reads_carry_the_live_heartbeat_not_the_registration_time() {
         let live = liveness::Liveness::default();
-        let mut node = Object::new("Node", "node-a");
+        let mut node = Object::new("Node", "alpha");
         // Registered long ago; that must NOT be mistaken for the heartbeat.
         node.status = serde_json::json!({ "ready": true, "heartbeat": 1_000_000_u64 });
 
@@ -932,7 +1126,7 @@ mod tests {
         );
 
         // Once it beats, the age is fresh — despite the ancient registration time.
-        live.record("node-a", 0, Default::default(), Default::default());
+        live.record("alpha", 0, Default::default(), Default::default());
         let fresh = with_liveness(node.clone(), &live);
         let age = fresh
             .status

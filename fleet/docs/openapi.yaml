@@ -282,7 +282,7 @@ paths:
           description: Error
       summary: List objects of a kind, or watch changes
     parameters:
-    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions. Plus any registered via a ResourceDefinition.'
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
       in: path
       name: plural
       required: true
@@ -355,7 +355,7 @@ paths:
           description: Error
       summary: Get one object
     parameters:
-    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions. Plus any registered via a ResourceDefinition.'
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
       in: path
       name: plural
       required: true

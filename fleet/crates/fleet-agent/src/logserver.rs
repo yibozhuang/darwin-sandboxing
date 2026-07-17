@@ -4,24 +4,33 @@
 //! **Clients never call this directly.** They go through the apiserver, which
 //! authenticates the caller and proxies here; this port exists only so the control plane
 //! can reach a node's sandboxes. It cannot bind loopback (the CP is usually on another
-//! machine), so it is reachable on the network and therefore **requires a bearer token** —
-//! `/exec` runs arbitrary commands inside a sandbox, so an unauthenticated port here would
-//! be remote code execution for anyone on the LAN.
+//! machine), so it is reachable on the network and `/exec` runs arbitrary commands inside
+//! a sandbox — an unauthenticated port here would be remote code execution for anyone on
+//! the LAN.
 //!
-//! The shared secret is the cluster's **node token**: agents hold it to authenticate to
-//! the CP, and the CP holds it (`--node-token`) to authenticate here. `/healthz` and
-//! `/metrics` stay open (no payloads, and scrapers need them).
+//! A real (networked) node is served over TLS, verified against the cluster CA. Every
+//! request but `/healthz`+`/metrics` additionally requires the caller's Common Name to be
+//! exactly [`fleet_server::tls::CP_CLIENT_CN`] — the control plane's own identity, not
+//! merely "signed by our CA" (every node's own certificate is also CA-signed, so accepting
+//! any of those would let one node reach another's `/exec`). Client certs are optional at
+//! the TLS handshake itself (see [`fleet_server::tls::serve_tls_on`]) precisely so
+//! `/healthz`+`/metrics` stay reachable by a plain scraper with no certificate at all — the
+//! real gate is [`require_cp_identity`], which sees every connection's identity (or lack
+//! of one) and enforces it per-route. There is no shared-secret fallback: a node without a
+//! certificate cannot serve this endpoint at all, and its agent process refuses to start
+//! (see `fleet`'s `Cmd::Agent`) rather than opening an unauthenticated port on the network.
 //!
-//! Residual risk, deliberately accepted for now: every agent shares one node token, so a
-//! compromised node could call another node's `/exec`. That is far narrower than the LAN,
-//! and closing it fully needs per-node identities (mTLS client certs) — tracked in the
-//! roadmap.
+//! The one exception is `tls: None` for the **single-machine, in-process dev agent**
+//! (`fleet server --agent`) — the same OS process as the control plane it's "reporting
+//! to", reachable only on loopback, with no network hop and therefore no trust boundary
+//! for per-node identity to protect.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use fleet_server::peercert::PeerIdentity;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -33,22 +42,24 @@ struct LogState {
     sandbox_count: Arc<AtomicU64>,
 }
 
+/// This node's certificate material — required to serve `/logs`+`/exec` at all outside
+/// the loopback-only in-process dev agent (see the module docs).
+pub struct NodeTls {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub ca: PathBuf,
+}
+
 fn valid_name(name: &str) -> bool {
     !name.contains('/') && !name.contains("..") && !name.is_empty()
 }
 
-/// Compare two secrets without leaking their contents through timing.
-fn secret_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Require `Authorization: Bearer <token>` on everything except `/healthz` + `/metrics`.
-async fn require_token(
-    State(expected): State<Arc<String>>,
+/// Require the connection's verified client-certificate identity to be exactly the control
+/// plane's own (see the module docs). Client certificates are *optional at the TLS
+/// handshake* (`serve_tls_on` builds the listener that way, so `/healthz`+`/metrics` stay
+/// reachable by a plain scraper), so `PeerIdentity` may legitimately be absent — a missing
+/// or non-matching identity on a guarded route is a refusal, never an unwrap.
+async fn require_cp_identity(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -56,31 +67,22 @@ async fn require_token(
     if path == "/healthz" || path == "/metrics" {
         return next.run(req).await;
     }
-    let presented = req
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or_default();
-    if secret_eq(presented, &expected) {
-        next.run(req).await
-    } else {
-        (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+    match req.extensions().get::<PeerIdentity>() {
+        Some(PeerIdentity(cn)) if cn == fleet_server::tls::CP_CLIENT_CN => next.run(req).await,
+        _ => (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
     }
 }
 
 /// Start the agent's endpoint on an ephemeral port; returns the bound port.
 ///
-/// `token` is the cluster node token every request must present (see the module docs). It
-/// is `Option` only so single-machine dev without auth still works: `None` leaves the port
-/// open, which is safe only when nothing but localhost can reach it. A real (multi-node)
-/// cluster always passes `Some`.
+/// `tls: None` is only for the loopback-only in-process dev agent (see the module docs) —
+/// every other caller must pass `Some`, or this endpoint would be reachable on the network
+/// with no authentication at all.
 pub async fn serve_logs(
     dsbx_root: PathBuf,
     node: String,
     sandbox_count: Arc<AtomicU64>,
-    token: Option<String>,
+    tls: Option<NodeTls>,
 ) -> std::io::Result<u16> {
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -92,23 +94,37 @@ pub async fn serve_logs(
             node,
             sandbox_count,
         });
-    match token {
-        Some(t) => {
-            app = app.layer(axum::middleware::from_fn_with_state(
-                Arc::new(t),
-                require_token,
-            ));
-        }
-        None => tracing::warn!(
-            "node endpoint is UNAUTHENTICATED (no cluster token) — safe only if nothing \
-             but this machine can reach it"
-        ),
+
+    if tls.is_some() {
+        app = app.layer(axum::middleware::from_fn(require_cp_identity));
+    } else {
+        tracing::warn!(
+            "node endpoint is UNAUTHENTICATED (no certificate) — safe only for the \
+             loopback-only in-process dev agent"
+        );
     }
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await?;
+
+    let listener = std::net::TcpListener::bind("0.0.0.0:0")?;
     let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    match tls {
+        Some(t) => {
+            tracing::info!("node endpoint listening (mTLS, control-plane-only)");
+            tokio::spawn(async move {
+                if let Err(e) =
+                    fleet_server::tls::serve_tls_on(listener, app, &t.cert, &t.key, &t.ca).await
+                {
+                    tracing::error!("node TLS endpoint failed: {e:#}");
+                }
+            });
+        }
+        None => {
+            listener.set_nonblocking(true)?;
+            let listener = tokio::net::TcpListener::from_std(listener)?;
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+        }
+    }
     Ok(port)
 }
 

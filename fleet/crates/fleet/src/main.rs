@@ -80,7 +80,12 @@ enum Cmd {
         /// nodes and clients can fetch and pin it. Set by `fleet bootstrap server`.
         #[arg(long)]
         ca: Option<std::path::PathBuf>,
-        /// The address to advertise to nodes/clients (e.g. `https://node-a.local:7070`).
+        /// The CA's private key (PEM). Enables `POST /api/v1/csr`, so nodes can be issued
+        /// their own short-lived identity instead of sharing one cluster token. The most
+        /// sensitive file in the cluster — it never leaves the control plane.
+        #[arg(long)]
+        ca_key: Option<std::path::PathBuf>,
+        /// The address to advertise to nodes/clients (e.g. `https://alpha.local:7070`).
         /// Returned by `/bootstrap`; defaults to `--listen`.
         #[arg(long)]
         advertise: Option<String>,
@@ -93,6 +98,14 @@ enum Cmd {
         /// Require a client cert signed by this CA (mutual TLS).
         #[arg(long)]
         tls_client_ca: Option<std::path::PathBuf>,
+        /// This control plane's own client certificate (PEM), for dialing a node's
+        /// mTLS-only `/logs`+`/exec` endpoint when proxying `fleet logs`/`fleet exec`.
+        /// Pair with --tls-client-key; typically `client.pem` from the cluster PKI.
+        #[arg(long)]
+        tls_client_cert: Option<std::path::PathBuf>,
+        /// Private key (PEM) for --tls-client-cert.
+        #[arg(long)]
+        tls_client_key: Option<std::path::PathBuf>,
         /// Serve cluster DNS (*.fleet) on this UDP address (e.g. 127.0.0.1:15353).
         #[arg(long)]
         dns: Option<String>,
@@ -110,7 +123,8 @@ enum Cmd {
         /// This node's name (default: the machine hostname).
         #[arg(long)]
         node: Option<String>,
-        /// Address other components use to reach this node's log endpoint.
+        /// This node's reachable IP for overlay peering. The control plane reaches the
+        /// log endpoint by the node's *name* (its certificate's only valid host), not this.
         #[arg(long, default_value = "127.0.0.1")]
         advertise: String,
         /// Cluster DNS ("ip:port"); installs /etc/resolver/fleet so this node's
@@ -167,6 +181,16 @@ enum Cmd {
     Uncordon { node: String },
     /// Cordon a node and evict its replicas (reschedule them elsewhere).
     Drain { node: String },
+    /// Mint a one-time ticket authorizing a node to obtain its own certificate — run this
+    /// before `fleet bootstrap agent` on that node. Cluster-admin only.
+    JoinTicket {
+        /// The node this ticket is for; that node's `--node` must match exactly.
+        #[arg(long)]
+        node: String,
+        /// Seconds until the ticket expires unused (default: 3600).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
     /// Generate a TLS PKI (CA + server + client certs) into a directory.
     GenCerts {
         #[arg(long, default_value = "certs")]
@@ -202,7 +226,7 @@ enum BootstrapAction {
     /// Stand up a control plane here: mint a PKI + tokens, run it under launchd, and
     /// print the tokens (admin for you, node for joining agents). Idempotent.
     Server {
-        /// The hostname nodes and clients will dial, e.g. `node-a.local`. It goes in
+        /// The hostname nodes and clients will dial, e.g. `alpha.local`. It goes in
         /// the server certificate, so it must be the name they actually use.
         #[arg(long)]
         advertise: String,
@@ -213,13 +237,20 @@ enum BootstrapAction {
     /// Join this machine to a cluster as a node, under launchd. Run this on every node —
     /// including the machine running the control plane.
     Agent {
-        /// The control plane, e.g. `https://node-a.local:7070`.
+        /// The control plane, e.g. `https://alpha.local:7070`.
         #[arg(long)]
         server: String,
         /// The node token (`flt_node_…`) from `fleet bootstrap server`.
         #[arg(long, env = "FLEET_TOKEN")]
         token: String,
-        /// This node's name in the cluster (default: its hostname).
+        /// This node's one-time join ticket, from `fleet join-ticket --node <name>` — run
+        /// on the control plane (or any admin-authenticated client) right before joining.
+        /// Required: it's what proves the control plane should issue *this* node's
+        /// identity rather than any name the node token's holder asks for.
+        #[arg(long, env = "FLEET_JOIN_TICKET")]
+        join_ticket: String,
+        /// This node's name in the cluster (default: its hostname). Must match the name
+        /// the join ticket was minted for.
         #[arg(long)]
         node: Option<String>,
         /// The address other components use to reach this node (default: its hostname).
@@ -240,7 +271,7 @@ enum ConfigAction {
     /// again with a valid token. The token pins the cluster CA, so the control plane is
     /// verified before the token is ever sent.
     Fetch {
-        /// Control-plane address, e.g. `https://node-a.local:7070`.
+        /// Control-plane address, e.g. `https://alpha.local:7070`.
         #[arg(long)]
         server: String,
         /// A cluster token (`flt_admin_…`), from `fleet bootstrap server`.
@@ -342,10 +373,13 @@ async fn main() -> Result<()> {
             ns_tokens,
             node_tokens,
             ca,
+            ca_key,
             advertise,
             tls_cert,
             tls_key,
             tls_client_ca,
+            tls_client_cert,
+            tls_client_key,
             dns,
             agent,
             mock_runtime,
@@ -394,8 +428,19 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            // The same node token is what we present when proxying logs/exec to a node.
+            // The same node token is what we present when proxying logs/exec to the
+            // loopback-only in-process dev agent (see fleet_server::proxy's module docs).
             let node_token_for_proxy = node_tokens.first().cloned();
+            // This control plane's own identity, for a node's mTLS-only endpoint. Needs
+            // the CA (to trust the node's certificate) plus our own client cert/key.
+            let client_tls_for_proxy = match (&ca, &tls_client_cert, &tls_client_key) {
+                (Some(ca), Some(cert), Some(key)) => Some(fleet_server::proxy::ClientTls {
+                    ca: ca.clone(),
+                    cert: cert.clone(),
+                    key: key.clone(),
+                }),
+                _ => None,
+            };
             // --join implies raft (you can only join a consensus group).
             let raft = raft || join.is_some();
             let mut raft_router = None;
@@ -523,7 +568,8 @@ async fn main() -> Result<()> {
                     });
                 let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let log_port =
-                    // In-process dev agent: same machine, so no token needed (see serve_logs docs).
+                    // In-process dev agent: same machine, no network hop, no cert needed
+                    // (see serve_logs docs).
                     fleet_agent::serve_logs(dsbx_root, "local".to_string(), sandbox_count, None)
                         .await?;
                 let address = format!("http://127.0.0.1:{log_port}");
@@ -570,17 +616,20 @@ async fn main() -> Result<()> {
             }
             let scheme = if tls.is_some() { "https" } else { "http" };
             // logs/exec as apiserver subresources: clients only ever talk to the CP, which
-            // authenticates them and proxies to the node using the cluster node token.
+            // authenticates them and proxies to the node (mTLS for a real node; the node
+            // token for the loopback-only in-process dev agent — see proxy.rs).
             let mut extra = Some(match raft_router {
                 Some(r) => r.merge(fleet_server::proxy::router(
                     fleet_server::proxy::ProxyState {
                         store: store.clone(),
                         node_token: node_token_for_proxy.clone(),
+                        client_tls: client_tls_for_proxy.clone(),
                     },
                 )),
                 None => fleet_server::proxy::router(fleet_server::proxy::ProxyState {
                     store: store.clone(),
                     node_token: node_token_for_proxy.clone(),
+                    client_tls: client_tls_for_proxy.clone(),
                 }),
             });
             if let Some(ca_path) = &ca {
@@ -598,6 +647,24 @@ async fn main() -> Result<()> {
                     None => br,
                 });
                 tracing::info!("serving GET /bootstrap (CA pinning for joins)");
+                // With the CA key we can also issue per-node identities, and mint the join
+                // tickets that authorize obtaining one (see fleet_server::jointicket).
+                if let Some(key) = &ca_key {
+                    let cr = fleet_server::csr::router(fleet_server::csr::SignerState {
+                        ca_pem: ca_path.clone(),
+                        ca_key_pem: key.clone(),
+                        store: store.clone(),
+                    });
+                    let jt = fleet_server::jointicket::router(store.clone());
+                    extra = Some(match extra {
+                        Some(r) => r.merge(cr).merge(jt),
+                        None => cr.merge(jt),
+                    });
+                    tracing::info!(
+                        days = fleet_server::tls::NODE_CERT_DAYS,
+                        "serving POST /api/v1/csr + /api/v1/join-tickets (per-node identity)"
+                    );
+                }
             }
             print_join_hints(&format!("{scheme}://{listen}"), raft);
             fleet_server::serve_with(&listen, store, extra, auth_cfg, tls, liveness).await?;
@@ -626,15 +693,53 @@ async fn main() -> Result<()> {
                 });
             let sandbox_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             // This node's endpoint (logs/exec) is reachable on the network, and /exec runs
-            // commands inside sandboxes — so it requires our cluster token. The control
-            // plane holds the same token (--node-token) and presents it when it proxies a
-            // `fleet logs`/`fleet exec` on a client's behalf. Unauthenticated only when
-            // this agent itself has no token (single-machine dev on localhost).
-            let node_token = std::env::var("FLEET_TOKEN").ok().filter(|t| !t.is_empty());
-            let port =
-                fleet_agent::serve_logs(dsbx_root, name.clone(), sandbox_count.clone(), node_token)
-                    .await?;
-            fleet_agent::register_node(&cli.server, &name, &format!("http://{advertise}:{port}"))?;
+            // commands inside sandboxes — so it requires our own certificate (see
+            // fleet::nodecert) and is served over mandatory mTLS verified against the
+            // cluster CA. There is no shared-token fallback: a node without one refuses to
+            // start rather than opening an unauthenticated port on the network (see
+            // fleet-agent's logserver module docs). `fleet bootstrap agent` is what issues
+            // this certificate as part of joining.
+            let node_tls = match (
+                std::env::var_os("FLEET_CLIENT_CERT"),
+                std::env::var_os("FLEET_CLIENT_KEY"),
+                std::env::var_os("FLEET_CA"),
+            ) {
+                (Some(cert), Some(key), Some(ca)) => {
+                    let (cert, key, ca) = (
+                        std::path::PathBuf::from(cert),
+                        std::path::PathBuf::from(key),
+                        std::path::PathBuf::from(ca),
+                    );
+                    if !(cert.exists() && key.exists() && ca.exists()) {
+                        anyhow::bail!(
+                            "FLEET_CLIENT_CERT/FLEET_CLIENT_KEY/FLEET_CA are set but one of \
+                             those files is missing — this node needs its own certificate to \
+                             run; rejoin with `fleet bootstrap agent`"
+                        );
+                    }
+                    fleet_agent::NodeTls { cert, key, ca }
+                }
+                _ => anyhow::bail!(
+                    "this node has no certificate (FLEET_CLIENT_CERT/_KEY/FLEET_CA are not \
+                     set) — join with `fleet bootstrap agent`, which issues one as part of \
+                     joining. There is no unauthenticated fallback for a networked node."
+                ),
+            };
+            let port = fleet_agent::serve_logs(
+                dsbx_root,
+                name.clone(),
+                sandbox_count.clone(),
+                Some(node_tls),
+            )
+            .await?;
+            // Advertise the log endpoint by this node's *name*, not `--advertise`: the
+            // control plane reaches it over mTLS, and the only host the node's certificate
+            // is valid for is its own name (the SAN `sign_node_csr` assigns). Dialing any
+            // other host — including the `--advertise` overlay IP — would fail server-cert
+            // verification. So the node must be reachable from the control plane by its
+            // name; name it by an IP if its hostname doesn't resolve there. (`--advertise`
+            // stays the node's reachable IP for overlay peering, a separate concern.)
+            fleet_agent::register_node(&cli.server, &name, &format!("https://{name}:{port}"))?;
             let store: Arc<dyn fleet_api::Store> =
                 Arc::new(fleet_agent::RemoteStore::new(&cli.server));
             // Run ingress gateways (north-south TCP proxy per Ingress).
@@ -671,6 +776,21 @@ async fn main() -> Result<()> {
                 },
             );
             tracing::info!(node = %name, server = %cli.server, "node agent starting");
+            // Keep our identity fresh — a short-lived certificate is only better than a
+            // token if something renews it. Only for the certificate the bootstrap
+            // installed: one pointed elsewhere is externally managed, and renewing it
+            // would mean overwriting a file whose lifecycle isn't ours.
+            let ours = std::env::var_os("FLEET_CLIENT_CERT").is_some_and(|p| {
+                std::path::Path::new(&p) == fleet::nodecert::cert_path(fleet::bootstrap::ETC)
+            });
+            if ours {
+                tokio::spawn(fleet::nodecert::renew_forever(
+                    fleet::nodecert::env_agent(),
+                    cli.server.clone(),
+                    name.clone(),
+                    fleet::bootstrap::ETC.to_string(),
+                ));
+            }
             fleet_agent::run(store, rt, name, std::time::Duration::from_secs(resync), hb).await;
             if dns.is_some() {
                 fleet_agent::remove_resolver(); // run() returns on SIGTERM
@@ -724,9 +844,14 @@ async fn main() -> Result<()> {
                     "  tokens {}/tokens.toml   (0600, root-only)\n",
                     fleet::bootstrap::ETC
                 );
-                println!("Join every node (including this machine) with:");
+                println!("Join a node (including this machine) in two steps — the second");
+                println!("one's ticket is single-use and names one specific node:");
                 println!(
-                    "  sudo fleet bootstrap agent --server {url} --token {}\n",
+                    "  1. fleet --server {url} --token {} join-ticket --node <name>",
+                    t.admin
+                );
+                println!(
+                    "  2. sudo fleet bootstrap agent --server {url} --token {} \\\n         --node <name> --join-ticket <ticket-from-step-1>\n",
                     t.node
                 );
                 println!("Point your laptop at it with:");
@@ -735,12 +860,20 @@ async fn main() -> Result<()> {
             BootstrapAction::Agent {
                 server,
                 token,
+                join_ticket,
                 node,
                 advertise,
                 resync,
             } => {
                 let host = advertise.unwrap_or_else(default_node_name);
-                fleet::bootstrap::agent(&server, &token, node.as_deref(), &host, resync)?;
+                fleet::bootstrap::agent(
+                    &server,
+                    &token,
+                    &join_ticket,
+                    node.as_deref(),
+                    &host,
+                    resync,
+                )?;
                 println!("node agent running under launchd, joined to {server}");
                 println!(
                     "  ca   {}/ca.pem   (pinned via the token's fingerprint)",
@@ -825,6 +958,9 @@ async fn main() -> Result<()> {
         Cmd::Drain { node } => {
             Client::new(&cli.server).cordon(&node, true, true)?;
             println!("node/{node} draining (replicas rescheduling elsewhere)");
+        }
+        Cmd::JoinTicket { node, ttl_secs } => {
+            Client::new(&cli.server).mint_join_ticket(&node, ttl_secs)?
         }
         Cmd::GenCerts { dir, sans } => {
             fleet_server::tls::gen_certs(&dir, &sans)?;

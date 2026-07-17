@@ -24,7 +24,7 @@ pub struct BootstrapInfo {
     /// The cluster CA, PEM-encoded — verify it against your token's fingerprint.
     pub ca_pem: String,
     /// The address clients should use for this control plane (e.g.
-    /// `https://node-a.local:7070`).
+    /// `https://alpha.local:7070`).
     pub server: String,
 }
 
@@ -47,16 +47,16 @@ mod tests {
     #[tokio::test]
     async fn bootstrap_serves_ca_and_a_token_can_verify_it() {
         let dir = std::env::temp_dir().join(format!("fleet-bs-{}", uuid::Uuid::new_v4()));
-        crate::tls::gen_certs(&dir, &["node-a.local".into()]).unwrap();
+        crate::tls::gen_certs(&dir, &["alpha.local".into()]).unwrap();
         let ca_pem = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
 
         let info = BootstrapInfo {
             ca_pem: ca_pem.clone(),
-            server: "https://node-a.local:7070".into(),
+            server: "https://alpha.local:7070".into(),
         };
         // The handler returns exactly the public CA + address...
         let out = get_bootstrap(State(Arc::new(info))).await.0;
-        assert_eq!(out.server, "https://node-a.local:7070");
+        assert_eq!(out.server, "https://alpha.local:7070");
         assert!(out.ca_pem.contains("BEGIN CERTIFICATE"));
         // ...and a token minted from that CA accepts what the endpoint served, which is
         // the check that makes the unverified first fetch safe.

@@ -160,7 +160,13 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
     if !pki.join("ca.pem").exists() {
         fleet_server::tls::gen_certs(&pki, &[advertise.to_string()])
             .context("generating the cluster PKI")?;
-        for f in ["ca.pem", "server.pem", "server-key.pem"] {
+        for f in [
+            "ca.pem",
+            "ca-key.pem",
+            "server.pem",
+            "server-key.pem",
+            "client-key.pem",
+        ] {
             let p = pki.join(f);
             if let Ok(s) = std::fs::read_to_string(&p) {
                 // Keys must not be world-readable; the CA is public but harmless at 0600.
@@ -206,6 +212,20 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
         pki.join("server-key.pem").to_string_lossy().to_string(),
         "--ca".into(),
         pki.join("ca.pem").to_string_lossy().to_string(),
+        // Lets the control plane issue per-node certificates (POST /api/v1/csr). The key
+        // stays here; only signed certificates leave.
+        "--ca-key".into(),
+        pki.join("ca-key.pem").to_string_lossy().to_string(),
+        // Accept (but don't require) client certificates, so a node that has one is
+        // identified by it, while token-only clients like the CLI keep working.
+        "--tls-client-ca".into(),
+        pki.join("ca.pem").to_string_lossy().to_string(),
+        // This control plane's own identity, for dialing a node's mTLS-only /logs+/exec
+        // endpoint when proxying `fleet logs`/`fleet exec` (see fleet-server::proxy).
+        "--tls-client-cert".into(),
+        pki.join("client.pem").to_string_lossy().to_string(),
+        "--tls-client-key".into(),
+        pki.join("client-key.pem").to_string_lossy().to_string(),
         "--advertise".into(),
         advertised,
     ]
@@ -215,11 +235,13 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
     Ok(tokens)
 }
 
-/// `fleet bootstrap agent --server --token` — pin the cluster CA, then run a node agent
-/// under launchd. The same call on every machine, including the one hosting the CP.
+/// `fleet bootstrap agent --server --token --join-ticket` — pin the cluster CA, obtain this
+/// node's own certificate, then run a node agent under launchd. The same call on every
+/// machine, including the one hosting the CP.
 pub fn agent(
     server: &str,
     token_str: &str,
+    join_ticket: &str,
     node: Option<&str>,
     advertise: &str,
     resync: Option<u64>,
@@ -238,6 +260,29 @@ pub fn agent(
         .context("fetching the cluster CA (is the control plane up?)")?;
     let ca = PathBuf::from(ETC).join("ca.pem");
     write_0600(&ca, &ca_pem)?;
+
+    // Every node must have its own certificate — there is no shared-token fallback for
+    // the node's own /logs+/exec endpoint (see fleet-agent's logserver module docs), so a
+    // node that can't get one can't usefully join at all. `join_ticket` is what proves the
+    // control plane should sign for *this specific name*, not any name the join token's
+    // holder asks for (see fleet-server::jointicket) — bail loudly here, before installing
+    // a launchd service that would just crash-loop forever unable to serve its endpoint.
+    let node_name = node.unwrap_or(advertise);
+    let server_url = if advertised.is_empty() {
+        server
+    } else {
+        &advertised
+    };
+    let cert = {
+        std::env::set_var("FLEET_TOKEN", token_str.trim());
+        std::env::set_var("FLEET_CA", &ca);
+        let http = fleet_api::client::build_agent();
+        crate::nodecert::request_and_store(&http, server_url, node_name, ETC, Some(join_ticket))
+            .context(
+            "obtaining this node's certificate (join ticket invalid, expired, or already used?)",
+        )?
+    };
+    tracing::info!(node = node_name, "issued this node its own certificate");
 
     let exe = self_exe()?;
     let mut args = vec![
@@ -264,10 +309,22 @@ pub fn agent(
         args.push(r.to_string());
     }
     // The agent authenticates exactly like the CLI: bearer token + pinned CA, from env.
-    let env = daemon_env(&[
+    // The certificate rides along too — the agent presents it on every call, so the
+    // control plane knows *which* node is talking and can hold it to acting as itself, and
+    // its own /logs+/exec endpoint (mandatory mTLS, no fallback) needs it to serve at all.
+    let envs = vec![
         ("FLEET_TOKEN".to_string(), token_str.trim().to_string()),
         ("FLEET_CA".to_string(), ca.to_string_lossy().to_string()),
-    ]);
+        (
+            "FLEET_CLIENT_CERT".to_string(),
+            cert.to_string_lossy().to_string(),
+        ),
+        (
+            "FLEET_CLIENT_KEY".to_string(),
+            crate::nodecert::key_path(ETC).to_string_lossy().to_string(),
+        ),
+    ];
+    let env = daemon_env(&envs);
     install_service(AGENT_LABEL, &plist(AGENT_LABEL, &args, &env))
 }
 
@@ -305,9 +362,12 @@ mod tests {
         assert!(body.contains("<key>Label</key><string>dev.dsbx.test</string>"));
         assert!(body.contains("<string>/usr/local/bin/fleet</string>"));
         assert!(body.contains("<key>RunAtLoad</key><true/>"));
+        // Restart on crash — and, just as load-bearing, on the deliberate exit the agent
+        // makes after renewing its certificate (see nodecert::renew_forever). Without
+        // KeepAlive that renewal would stop the node instead of refreshing it.
         assert!(
             body.contains("<key>KeepAlive</key><true/>"),
-            "restart on crash"
+            "the agent must be restarted after it exits"
         );
         assert!(body.contains("/var/log/dev.dsbx.test.log"));
         assert!(body.contains("<key>FLEET_TOKEN</key><string>flt_node_x_y</string>"));
