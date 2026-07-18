@@ -275,7 +275,7 @@ ENV PATH=/usr/bin:/bin
 CMD ["/bin/echo", "hello from keg"]
 
 # Capabilities the workload needs (secure default is off; keg run can override):
-# GPU                            # Metal access (e.g. MLX)
+# GPU                            # Metal access (GPU-accelerated workloads)
 # NETWORK                        # allow outbound network
 # PORT 443                       # ...or only specific outbound ports
 # EXEC                           # allow spawning other binaries (e.g. a shell)

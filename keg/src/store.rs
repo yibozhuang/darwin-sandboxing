@@ -115,6 +115,13 @@ pub fn find(reference: &str) -> Option<String> {
         .and_then(|m| m["digest"].as_str().map(String::from))
 }
 
+/// True if the store holds the blob for `digest` ("sha256:<hex>") — i.e. that exact manifest
+/// is already materialized locally, so we can load it without pulling.
+pub fn has_manifest(digest: &str) -> bool {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    !hex.is_empty() && root().join("blobs").join("sha256").join(hex).exists()
+}
+
 /// Add a new tag pointing at the same manifest as `src` (no blob copy).
 pub fn tag(src: &str, newtag: &str) -> Result<bool> {
     let store = root();

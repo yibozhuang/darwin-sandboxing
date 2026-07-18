@@ -1,20 +1,36 @@
 //! Thin FFI layer for macOS interfaces not exposed by the `libc` crate.
 //!
-//! `sandbox_init` is an API-deprecated-but-still-shipping function in
-//! libSystem. We declare it ourselves and feed it inline SBPL.
+//! We apply an inline SBPL profile with libsandbox's **container-based** API
+//! (`sandbox_compile_string` + `sandbox_apply`) — the same path `/usr/bin/sandbox-exec`
+//! takes. We deliberately do NOT use the older `sandbox_init(SANDBOX_INLINE)`: it
+//! strictly confines *exec'd platform binaries* to our profile, which breaks the Metal
+//! shader compiler (`metalfe`, spawned by the Metal framework to JIT-compile a GPU kernel
+//! at runtime) — it fails with "Unable to build metal library from source …
+//! Operation not permitted". The container API lets such platform binaries transition,
+//! so GPU compute *and* runtime Metal compilation work under the sandbox (macOS 26).
 
 use std::ffi::c_char;
 use std::os::raw::{c_int, c_void};
 
 extern "C" {
-    /// int sandbox_init(const char *profile, uint64_t flags, char **errorbuf);
-    pub fn sandbox_init(profile: *const c_char, flags: u64, errorbuf: *mut *mut c_char) -> c_int;
+    /// void *sandbox_create_params(void);  — parameter bag for `sandbox_compile_string`.
+    pub fn sandbox_create_params() -> *mut c_void;
+    /// void sandbox_free_params(sandbox_params_t params);
+    pub fn sandbox_free_params(params: *mut c_void);
+    /// void *sandbox_compile_string(const char *data, sandbox_params_t params, char **error);
+    /// Returns a compiled profile handle (NULL on error, with `*error` set).
+    pub fn sandbox_compile_string(
+        data: *const c_char,
+        params: *mut c_void,
+        error: *mut *mut c_char,
+    ) -> *mut c_void;
+    /// int sandbox_apply(sandbox_profile_t profile);  — apply to the current process.
+    pub fn sandbox_apply(profile: *mut c_void) -> c_int;
+    /// void sandbox_free_profile(sandbox_profile_t profile);
+    pub fn sandbox_free_profile(profile: *mut c_void);
     /// void sandbox_free_error(char *errorbuf);
     pub fn sandbox_free_error(errorbuf: *mut c_char);
 }
-
-/// flags=0 means `profile` is an inline SBPL string (not a named profile).
-pub const SANDBOX_INLINE: u64 = 0;
 
 // setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG) moves a process into the
 // background QoS tier: throttled CPU scheduling and I/O. Public behavior, but the

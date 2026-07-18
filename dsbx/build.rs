@@ -12,6 +12,10 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=bindshim.rs");
+    // The container-based sandbox API (sandbox_compile_string / sandbox_apply, used in
+    // sys.rs) lives in libsandbox, which libSystem does NOT reexport (unlike the legacy
+    // sandbox_init). Link it explicitly.
+    println!("cargo:rustc-link-lib=sandbox");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
 

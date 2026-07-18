@@ -19,6 +19,15 @@ pub fn run_detached(pol: &Policy, id: &str, start_paused: bool) -> Result<()> {
     }
     let d = state::dir(id);
     std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+    // Pin the state root from the current (un-polluted) env before we spawn. `spawn()` layers
+    // the policy env onto the supervisor process so the exec'd child inherits it, and a policy
+    // may set `HOME`. Since `state::root()` derives from `$HOME` when `DSBX_ROOT` is unset, that
+    // would relocate this sandbox's own `state.json` out from under every lifecycle command
+    // (`state`/`kill`/`delete`) and any external liveness check — the sandbox then looks gone.
+    // Pinning `DSBX_ROOT` here makes the state dir immune to whatever `HOME` the policy sets.
+    if std::env::var_os("DSBX_ROOT").is_none() {
+        std::env::set_var("DSBX_ROOT", state::root());
+    }
     // Persist the policy so `exec` can run further commands under the same rules.
     state::save_policy(id, pol).context("saving policy")?;
 

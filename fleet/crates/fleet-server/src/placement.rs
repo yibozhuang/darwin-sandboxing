@@ -437,7 +437,7 @@ mod tests {
         ns[1].labels.insert("gpu".to_string(), "true".to_string());
         let i = cfg
             .profile(0.0)
-            .pick(&replica("mlx", 1.0, &sel), &ns)
+            .pick(&replica("gpu-app", 1.0, &sel), &ns)
             .unwrap();
         assert_eq!(ns[i].name, "b", "only the gpu node is feasible");
     }
