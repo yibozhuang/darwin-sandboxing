@@ -192,3 +192,35 @@ pub fn remove(name: &str, force: bool) -> Result<()> {
     let _ = std::fs::remove_file(record_path(name));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crash-restart may reuse the on-disk bundle only when it is whole. The completion
+    /// marker is written into staging *before* the atomic rename into place, so its presence
+    /// proves the tree finished unpacking — a half-unpacked bundle (marker absent) must not
+    /// be reused, or the exec could race a partial tree.
+    #[test]
+    fn bundle_complete_tracks_the_completion_marker() {
+        let dir = std::env::temp_dir().join(format!("keg-bundle-{}", std::process::id()));
+        let bundle = dir.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+
+        // Files present but no marker yet = a partial/mid-unpack bundle: not reusable.
+        std::fs::write(bundle.join("config.json"), "{}").unwrap();
+        assert!(
+            !bundle_complete(&bundle),
+            "a bundle without the marker must not be treated as complete"
+        );
+
+        // Marker written (as the last step) = whole tree, reusable.
+        std::fs::write(bundle.join(COMPLETE_MARKER), b"img:1").unwrap();
+        assert!(bundle_complete(&bundle));
+
+        // A path that doesn't exist at all is not complete.
+        assert!(!bundle_complete(&dir.join("nope")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

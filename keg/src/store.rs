@@ -118,8 +118,14 @@ pub fn find(reference: &str) -> Option<String> {
 /// True if the store holds the blob for `digest` ("sha256:<hex>") — i.e. that exact manifest
 /// is already materialized locally, so we can load it without pulling.
 pub fn has_manifest(digest: &str) -> bool {
+    has_manifest_in(&root(), digest)
+}
+
+/// True if `store` holds the blob for `digest`. Split from [`has_manifest`] so the
+/// reuse-vs-repull gate is testable without a process-global `$KEG_ROOT`.
+pub fn has_manifest_in(store: &Path, digest: &str) -> bool {
     let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
-    !hex.is_empty() && root().join("blobs").join("sha256").join(hex).exists()
+    !hex.is_empty() && store.join("blobs").join("sha256").join(hex).exists()
 }
 
 /// Add a new tag pointing at the same manifest as `src` (no blob copy).
@@ -223,6 +229,32 @@ fn gc(store: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reuse-vs-repull gate: a bundle may only be reused if the store already holds the
+    /// *exact* digest the ref now points at. This is what makes a re-pushed tag (same tag,
+    /// new content) re-pull instead of serving a stale image.
+    #[test]
+    fn has_manifest_in_matches_only_the_exact_blob() {
+        let store = std::env::temp_dir().join(format!("keg-hasman-{}", std::process::id()));
+        let hex = "a".repeat(64);
+        let blob = store.join("blobs").join("sha256").join(&hex);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"manifest bytes").unwrap();
+
+        // Present, with and without the algorithm prefix.
+        assert!(has_manifest_in(&store, &format!("sha256:{hex}")));
+        assert!(has_manifest_in(&store, &hex));
+        // A different digest -> not held -> caller must (re-)pull.
+        assert!(!has_manifest_in(
+            &store,
+            &format!("sha256:{}", "b".repeat(64))
+        ));
+        // Degenerate inputs never claim a hit.
+        assert!(!has_manifest_in(&store, ""));
+        assert!(!has_manifest_in(&store, "sha256:"));
+
+        let _ = std::fs::remove_dir_all(&store);
+    }
 
     #[test]
     fn add_list_find_remove() {
