@@ -349,7 +349,13 @@ pub async fn reconcile(
         .map(|(name, spec)| async move { (name.as_str(), rt.start(spec).await) });
     for (name, res) in futures::future::join_all(starts).await {
         match res {
-            Ok(()) => actions += 1,
+            Ok(()) => {
+                // Fresh sandbox -> forget any stale failure count so it gets the full startup grace
+                // (else a replica that crash-looped past the threshold can never recover; see
+                // Health::reset).
+                hp.reset(name);
+                actions += 1;
+            }
             Err(e) => tracing::warn!(replica = %name, "start failed (will retry): {e:#}"),
         }
     }
