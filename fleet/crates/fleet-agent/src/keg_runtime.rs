@@ -81,11 +81,20 @@ impl Runtime for KegRuntime {
                 .into_iter()
                 .filter(|i| is_alive(&i.name))
                 .filter_map(|i| {
+                    let app = app_of(&i.name)?;
+                    // The IP the sandbox is actually bound to, so the agent can re-adopt it
+                    // after a restart instead of renumbering (see SandboxIp::seed).
+                    let ip = i
+                        .opts
+                        .env
+                        .iter()
+                        .find_map(|e| e.strip_prefix("DSBX_BIND_IP=").map(String::from));
                     Some(Running {
-                        app: app_of(&i.name)?,
+                        app,
                         name: i.name,
                         image: i.image,
                         ready: true,
+                        ip,
                     })
                 })
                 .collect()
