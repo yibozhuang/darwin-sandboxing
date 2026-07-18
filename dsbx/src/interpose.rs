@@ -14,19 +14,58 @@ pub const BIND_IP_VAR: &str = "DSBX_BIND_IP";
 
 /// Materialize the embedded interposer to a stable path (idempotent, content-length
 /// suffixed so a rebuilt dylib gets a fresh file). Returns its path.
+///
+/// Staged under the **per-user** state dir (default `~/.dsbx`, `0700`), never a
+/// world-writable shared temp. A predictable `/tmp/dsbx-bind-interpose-*.dylib` reused on
+/// mere existence let another local user pre-plant a malicious dylib that we would then load
+/// via `DYLD_INSERT_LIBRARIES` into *this* user's sandbox — cross-user code injection. Here
+/// an existing file is trusted only if the current uid owns it; otherwise it is rewritten,
+/// and the write goes through an `O_EXCL` temp + rename so we never follow a planted symlink.
 fn dylib_path() -> std::io::Result<PathBuf> {
-    let path = std::env::temp_dir().join(format!(
+    stage_dylib(&crate::state::root().join("cache"))
+}
+
+/// Stage the embedded interposer into `dir` (created `0700`) and return its path. Split out
+/// from [`dylib_path`] so it can be tested against a scratch dir without touching the shared
+/// state root.
+fn stage_dylib(dir: &std::path::Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    std::fs::create_dir_all(dir)?;
+    // The dir must not be group/other-accessible — it holds a library we will inject.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.join(format!(
         "dsbx-bind-interpose-{}.dylib",
         INTERPOSE_DYLIB.len()
     ));
-    if !path.exists() {
-        // Write atomically so concurrent launches don't see a partial file.
-        let tmp = path.with_extension("tmp");
+
+    // Reuse only a regular file the current user owns (not a symlink, not another user's
+    // file). Anything else is discarded and rewritten.
+    let me = unsafe { libc::getuid() };
+    let trusted = std::fs::symlink_metadata(&path)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.uid() == me && m.len() == INTERPOSE_DYLIB.len() as u64);
+    if !trusted {
+        let _ = std::fs::remove_file(&path);
+        // A per-(pid, nonce) temp name so concurrent first-time launches don't collide on
+        // the same O_EXCL create (which would fail one of them and skip its injection).
+        static NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let tmp = dir.join(format!(
+            "dsbx-bind-interpose-{}-{}.tmp",
+            std::process::id(),
+            NONCE.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_file(&tmp);
         {
-            let mut f = std::fs::File::create(&tmp)?;
+            // create_new (O_EXCL | O_CREAT) fails rather than following/clobbering an
+            // existing path — the write can't be redirected through a planted symlink.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
             f.write_all(INTERPOSE_DYLIB)?;
         }
-        let _ = std::fs::rename(&tmp, &path);
+        std::fs::rename(&tmp, &path)?;
     }
     Ok(path)
 }
@@ -54,4 +93,60 @@ pub fn maybe_inject(env: &[String]) {
         _ => dylib,
     };
     std::env::set_var("DYLD_INSERT_LIBRARIES", val);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn scratch() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        std::env::temp_dir().join(format!(
+            "dsbx-interpose-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    #[test]
+    fn stages_an_owner_only_dylib_and_is_idempotent() {
+        let dir = scratch().join("cache");
+        let p1 = stage_dylib(&dir).unwrap();
+        assert!(p1.is_file());
+        // The staged file is owned by us and has the exact embedded contents.
+        let m = std::fs::metadata(&p1).unwrap();
+        assert_eq!(m.uid(), unsafe { libc::getuid() }, "must be owned by us");
+        assert_eq!(m.len(), INTERPOSE_DYLIB.len() as u64);
+        // The containing dir is owner-only (no group/other access to a library we inject).
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "cache dir must be 0700, got {dir_mode:o}");
+        // Idempotent: a second call trusts and reuses the same path, unchanged.
+        let p2 = stage_dylib(&dir).unwrap();
+        assert_eq!(p1, p2);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_planted_file_of_the_wrong_size_is_rewritten() {
+        // A file we own but with unexpected contents (a stand-in for tampering) is not
+        // trusted: it's discarded and the real dylib written. The length check is a proxy;
+        // the load-bearing guard is the ownership check, exercised above.
+        let dir = scratch().join("cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!(
+            "dsbx-bind-interpose-{}.dylib",
+            INTERPOSE_DYLIB.len()
+        ));
+        std::fs::write(&path, b"not the real dylib").unwrap();
+        let staged = stage_dylib(&dir).unwrap();
+        assert_eq!(staged, path);
+        assert_eq!(
+            std::fs::read(&staged).unwrap(),
+            INTERPOSE_DYLIB,
+            "a mismatched file must be replaced with the genuine dylib"
+        );
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
 }

@@ -144,6 +144,16 @@ impl Client {
                     .to_string();
                 let (realm, params) =
                     parse_bearer_challenge(&challenge).context("unparseable Bearer challenge")?;
+                // The realm is attacker-influenced — it comes straight from the registry's
+                // own challenge header — and we may attach Basic credentials to the token
+                // request below. Require a TLS realm (or an explicit localhost dev registry)
+                // so a hostile/MITM'd registry can't set `realm` to an http:// URL of its
+                // choosing and harvest the credentials in cleartext.
+                if self.creds.is_some() && !realm_is_safe(&realm) {
+                    bail!(
+                        "refusing to send registry credentials to a non-HTTPS auth realm {realm:?}"
+                    );
+                }
                 let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
                 let mut req = self.agent.get(&realm);
                 if let Some(svc) = get("service") {
@@ -177,6 +187,11 @@ impl Client {
     }
 
     /// GET a manifest (by tag or digest); returns (bytes, content-type).
+    ///
+    /// When `reference` is a digest (`sha256:…`), the returned bytes are verified to hash to
+    /// it — a digest-pinned pull is a content-integrity promise, so a registry/MITM serving a
+    /// *different* manifest for that digest is rejected rather than trusted. Tag pulls have no
+    /// such promise (the tag is whatever the registry says today) and are not checked here.
     pub fn get_manifest(&self, reference: &str) -> Result<(Vec<u8>, String)> {
         let url = format!("{}/v2/{}/manifests/{}", self.base, self.repo, reference);
         let resp = self
@@ -185,16 +200,23 @@ impl Client {
             .call()
             .with_context(|| format!("GET manifest {reference}"))?;
         let ct = resp.header("Content-Type").unwrap_or("").to_string();
-        Ok((read_body(resp)?, ct))
+        let body = read_body(resp, MAX_MANIFEST_BYTES)?;
+        verify_digest(reference, &body).context("manifest digest verification")?;
+        Ok((body, ct))
     }
 
+    /// GET a blob by its content digest, verifying the bytes hash to that digest — a
+    /// tampered blob from a hostile/MITM'd registry is rejected at fetch, not merely caught
+    /// later at unpack.
     pub fn get_blob(&self, digest: &str) -> Result<Vec<u8>> {
         let url = format!("{}/v2/{}/blobs/{}", self.base, self.repo, digest);
         let resp = self
             .auth_header(self.agent.get(&url))
             .call()
             .with_context(|| format!("GET blob {digest}"))?;
-        read_body(resp)
+        let body = read_body(resp, MAX_BLOB_BYTES)?;
+        verify_digest(digest, &body).context("blob digest verification")?;
+        Ok(body)
     }
 
     pub fn blob_exists(&self, digest: &str) -> bool {
@@ -265,10 +287,44 @@ impl Client {
     }
 }
 
-fn read_body(resp: ureq::Response) -> Result<Vec<u8>> {
+/// Blobs are read fully into memory, so a registry that streams without end (hostile, MITM,
+/// or just broken) could drive us to OOM. Cap the read: layers legitimately reach hundreds of
+/// MB, so the ceiling is generous — it bounds the pathological case, it doesn't police image
+/// size.
+const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+/// Manifests and configs are small JSON documents; a tight cap catches a flood on the
+/// manifest endpoint with no risk to real images.
+const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+
+/// Read a response body into memory, refusing to buffer more than `max` bytes.
+fn read_body(resp: ureq::Response, max: u64) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    resp.into_reader().read_to_end(&mut buf)?;
+    // Read one past the cap so "exactly at the cap" is distinguishable from "over".
+    resp.into_reader().take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        bail!("response body exceeds the {max}-byte cap; refusing to buffer further");
+    }
     Ok(buf)
+}
+
+/// Whether an auth realm is safe to send Basic credentials to: a TLS URL, or an explicit
+/// loopback dev registry (which legitimately runs plain HTTP on this machine).
+fn realm_is_safe(realm: &str) -> bool {
+    realm.starts_with("https://")
+        || realm.starts_with("http://localhost")
+        || realm.starts_with("http://127.0.0.1")
+}
+
+/// If `reference` is a `sha256:` digest, verify `data` hashes to it. A tag reference (no
+/// `sha256:` prefix) carries no integrity promise and passes through unchecked.
+fn verify_digest(reference: &str, data: &[u8]) -> Result<()> {
+    if let Some(hex) = reference.strip_prefix("sha256:") {
+        let actual = crate::image::sha256_hex(data);
+        if !actual.eq_ignore_ascii_case(hex) {
+            bail!("digest mismatch: expected {reference}, got sha256:{actual}");
+        }
+    }
+    Ok(())
 }
 
 /// Registry upload Locations may be absolute URLs or registry-relative paths.
@@ -345,5 +401,35 @@ mod tests {
         let n = read_full(&mut &b"abcdefg"[..], &mut buf).unwrap();
         assert_eq!(n, 4);
         assert_eq!(&buf, b"abcd");
+    }
+
+    #[test]
+    fn verify_digest_matches_rejects_and_passes_tags() {
+        let data = b"hello world";
+        let good = format!("sha256:{}", crate::image::sha256_hex(data));
+        assert!(
+            verify_digest(&good, data).is_ok(),
+            "matching digest verifies"
+        );
+        // Case-insensitive hex.
+        assert!(verify_digest(&good.to_uppercase(), data).is_ok());
+        // A digest that does not match the bytes is refused — the integrity guarantee.
+        assert!(
+            verify_digest("sha256:deadbeef", data).is_err(),
+            "a wrong digest must be rejected"
+        );
+        // A tag reference (no sha256: prefix) carries no promise and passes through.
+        assert!(verify_digest("latest", data).is_ok());
+        assert!(verify_digest("v1.2.3", data).is_ok());
+    }
+
+    #[test]
+    fn realm_is_safe_requires_tls_or_loopback() {
+        assert!(realm_is_safe("https://auth.example.io/token"));
+        assert!(realm_is_safe("http://localhost:5000/token"));
+        assert!(realm_is_safe("http://127.0.0.1/token"));
+        // The attack this blocks: a challenge steering Basic creds to a plaintext host.
+        assert!(!realm_is_safe("http://evil.example.io/token"));
+        assert!(!realm_is_safe("http://10.0.0.5/token"));
     }
 }

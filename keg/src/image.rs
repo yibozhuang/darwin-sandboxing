@@ -220,8 +220,13 @@ pub fn load_manifest(layout: &Path, manifest_digest: &str, out: &Path) -> Result
             bail!("layer digest mismatch for {digest}");
         }
         let dec = flate2::read::GzDecoder::new(&gz[..]);
-        tar::Archive::new(dec)
-            .unpack(out)
+        let mut ar = tar::Archive::new(dec);
+        // Image layers are untrusted. Do NOT preserve permissions from the archive: a
+        // malicious layer could otherwise carry a setuid-root binary that becomes exploitable
+        // the moment this unpacks while running as root. This is the tar crate's default, but
+        // stating it makes the safety an explicit invariant rather than an inherited default.
+        ar.set_preserve_permissions(false);
+        ar.unpack(out)
             .with_context(|| format!("unpacking layer {digest}"))?;
     }
     Ok(())
@@ -325,6 +330,44 @@ mod tests {
         load_manifest(&layout, &cdigest, &out).unwrap();
         assert_eq!(std::fs::read_to_string(out.join("env.txt")).unwrap(), "ENV");
         assert_eq!(std::fs::read_to_string(out.join("top.txt")).unwrap(), "TOP");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn setuid_bit_in_a_layer_is_not_applied_on_unpack() {
+        // Image layers are untrusted. A malicious layer carrying a setuid-root binary must
+        // not extract as setuid — or unpacking as root would plant an exploitable file. This
+        // pins the invariant regardless of the tar crate's default (a future
+        // `set_preserve_permissions(true)` on this path would fail here).
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("keg-suid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bundle = tmp.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("config.json"), "{}").unwrap();
+        let evil = bundle.join("rootshell");
+        std::fs::write(&evil, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o4755)).unwrap();
+        assert_ne!(
+            std::fs::metadata(&evil).unwrap().permissions().mode() & 0o4000,
+            0,
+            "precondition: the source file really is setuid"
+        );
+
+        let layout = tmp.join("layout");
+        let digest = build(&bundle, &layout, "evil:1").unwrap();
+        let out = tmp.join("out");
+        load_manifest(&layout, &digest, &out).unwrap();
+
+        let mode = std::fs::metadata(out.join("rootshell"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o6000,
+            0,
+            "setuid/setgid must not survive unpack, got mode {mode:o}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

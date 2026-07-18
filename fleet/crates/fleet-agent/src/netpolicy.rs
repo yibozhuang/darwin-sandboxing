@@ -10,20 +10,38 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::net::IpAddr;
 use std::process::Command;
 
+/// An address is only allowed into the ruleset if it is a bare IP. These values reach a
+/// root-loaded pf config via `format!`; anything else (a hostname, an empty string, or —
+/// the real hazard — a value carrying a newline, which would inject arbitrary pf rules) is
+/// dropped rather than interpolated. App→IP mappings come from Service endpoints, so a
+/// malformed or hostile endpoint address can't turn into a firewall rule.
+fn is_ip(s: &str) -> bool {
+    s.parse::<IpAddr>().is_ok()
+}
+
 /// Compile policies into a pf ruleset. `policies` is (target-app, allowed-source-apps);
-/// `app_ips` maps an App to its sandboxes' overlay IPs. Pure.
+/// `app_ips` maps an App to its sandboxes' overlay IPs. Pure. Non-IP addresses are skipped
+/// (see [`is_ip`]) so nothing but a validated IP is ever interpolated into a pf rule.
 pub fn compile(
     policies: &[(String, Vec<String>)],
     app_ips: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let mut s = String::new();
     for (target, allow) in policies {
-        let targets = app_ips.get(target).cloned().unwrap_or_default();
+        let targets: Vec<String> = app_ips
+            .get(target)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| is_ip(a))
+            .collect();
         let allowed: Vec<String> = allow
             .iter()
             .flat_map(|a| app_ips.get(a).cloned().unwrap_or_default())
+            .filter(|a| is_ip(a))
             .collect();
         for t in &targets {
             for src in &allowed {
@@ -77,13 +95,12 @@ impl NetPolicy {
         }
         let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
         let combined = format!("{base}\n# fleet network policy\n{rules}");
-        let f = std::env::temp_dir().join("fleet-netpolicy.pf");
-        if std::fs::File::create(&f)
-            .and_then(|mut fh| fh.write_all(combined.as_bytes()))
-            .is_ok()
-        {
-            let _ = run(&["pfctl", "-f", &f.to_string_lossy()]);
-        }
+        // Feed the ruleset to `pfctl -f -` on stdin rather than staging it in a shared temp
+        // file: a fixed, predictable path under a world-writable dir (`/tmp/...`) that root
+        // then loads is a symlink/TOCTOU foothold — a local user could pre-plant the path or
+        // swap its contents between the write and pfctl reading it, loading arbitrary rules
+        // as root. Nothing touches the filesystem this way.
+        let _ = load_ruleset(&combined);
         self.last = rules;
     }
 
@@ -112,6 +129,23 @@ fn run(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
+}
+
+/// Load a pf ruleset by piping it to `pfctl -f -` on stdin — no temp file on disk, so there
+/// is no shared-path symlink/TOCTOU window for the root-loaded config.
+fn load_ruleset(ruleset: &str) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+    let mut child = Command::new("pfctl")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(ruleset.as_bytes())?;
+        // Drop stdin to send EOF so pfctl stops reading and proceeds.
+    }
+    child.wait()
 }
 
 #[cfg(test)]
@@ -143,5 +177,45 @@ mod tests {
         // db has no policy targeting web/api, so they aren't blocked
         assert!(!rules.contains("to 100.64.1.3"));
         assert!(!rules.contains("to 100.64.2.1"));
+    }
+
+    #[test]
+    fn non_ip_addresses_never_reach_the_ruleset() {
+        // A hostile/malformed Service endpoint address must not be interpolated into a rule.
+        // The dangerous case is a newline that would inject arbitrary pf statements into the
+        // root-loaded config; a plain hostname or empty string is dropped for the same reason.
+        let app_ips: BTreeMap<String, Vec<String>> = [
+            (
+                "db".to_string(),
+                vec![
+                    "100.64.0.5".to_string(),
+                    "any\nblock drop in all".to_string(), // injection attempt
+                    "evil.example.com".to_string(),       // not an IP
+                    String::new(),                        // empty
+                ],
+            ),
+            ("api".to_string(), vec!["10.0.0.9\npass in all".to_string()]),
+        ]
+        .into();
+        let policies = vec![("db".to_string(), vec!["api".to_string()])];
+        let rules = compile(&policies, &app_ips);
+
+        // Only the one valid IP target produces rules.
+        assert!(
+            rules.contains("block drop in quick inet proto tcp from any to 100.64.0.5 flags S/SA")
+        );
+        // No injected statement survived, and no non-IP token appears anywhere.
+        assert!(!rules.contains("block drop in all"));
+        assert!(!rules.contains("pass in all"));
+        assert!(!rules.contains("evil.example.com"));
+        // The malicious source IP-with-newline was dropped, so `db` has no pass rule at all.
+        assert!(!rules.contains("pass in quick"));
+        // Every emitted line is a well-formed single pf statement (no smuggled newlines).
+        for line in rules.lines() {
+            assert!(
+                line.starts_with("pass in quick") || line.starts_with("block drop in quick"),
+                "unexpected line in ruleset: {line:?}"
+            );
+        }
     }
 }

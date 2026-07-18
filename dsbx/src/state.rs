@@ -133,6 +133,13 @@ pub fn list() -> Vec<State> {
 }
 
 pub fn remove(id: &str) -> Result<()> {
+    // `dir(id)` is `root().join(id)`, so an id with `/` or `..` would make this
+    // `remove_dir_all` a directory *outside* the sandbox root. Enforce the same single-token
+    // rule ids are created under, at the one place that deletes — defense in depth beneath
+    // fleet's apiserver name check and keg's instance-name check.
+    if !valid_id(id) {
+        bail!("invalid sandbox id: {id:?}");
+    }
     let d = dir(id);
     if !d.exists() {
         bail!("no such sandbox: {id}");
@@ -175,6 +182,17 @@ mod tests {
         let id = gen_id();
         assert_eq!(id.len(), 12);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn remove_refuses_a_traversal_id() {
+        // `remove` must reject an id that would escape the sandbox root, before it ever
+        // reaches `remove_dir_all` — even though the traversed dir likely doesn't exist,
+        // the id check must fail closed regardless.
+        for bad in ["../../etc", "a/b", "..", "."] {
+            let e = remove(bad).unwrap_err().to_string();
+            assert!(e.contains("invalid sandbox id"), "got: {e}");
+        }
     }
 
     #[test]

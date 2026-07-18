@@ -105,11 +105,17 @@ gateways. North-south needs no overlay — a gateway only ever talks to local sa
 
 ## Encryption
 
-The overlay is a **plain UDP tunnel by default** — the target is a trusted data-center
-network, and userspace crypto is the main throughput cost on macOS (no kernel WireGuard).
-Turn on WireGuard encryption (ChaCha20-Poly1305) with `fleet server --overlay-encryption`
-for untrusted or cross-DC links. It's the same utun data path with an encrypt step — a
-config flag, not a redesign.
+The overlay is a **plain UDP tunnel with no encryption** — the target is a trusted
+data-center network, and userspace crypto is the main throughput cost on macOS (no kernel
+WireGuard).
+
+> **Not yet implemented — run the overlay only on a trusted network.** There is currently no
+> overlay encryption (no `--overlay-encryption` flag), so overlay traffic is sent in the
+> clear. Because `NetworkPolicy` is enforced by `pf` matching the source IP, an attacker who
+> can reach the overlay UDP path could also forge an allowed source and bypass policy. Do not
+> run the overlay across an untrusted or cross-DC link until transport encryption lands; until
+> then the trusted-network posture is the only supported one. (A future design would wrap the
+> same utun data path with an encrypt step — a config flag, not a redesign.)
 
 ## When things fail
 

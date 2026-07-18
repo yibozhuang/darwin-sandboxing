@@ -18,15 +18,52 @@ use std::sync::atomic::{AtomicU32, Ordering};
 fn with_private_tmp(iso: &Isolation) -> Isolation {
     let mut iso = iso.clone();
     if iso.private_tmp {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let n = N.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dsbx-tmp-{}-{}", std::process::id(), n));
-        if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(dir) = make_private_tmp_dir() {
             std::env::set_var("TMPDIR", &dir);
             iso.allow_write.push(dir);
         }
     }
     iso
+}
+
+/// Create a fresh private temp dir with exclusive, non-following semantics (mkdtemp-style).
+///
+/// The old form did `create_dir_all` on the guessable `dsbx-tmp-<pid>-<n>`, which *follows*
+/// a symlink pre-planted at that path — the sandbox's writes (this dir is added to
+/// `allow_write`) would then land wherever the symlink pointed. `DirBuilder::create` (not
+/// `create_dir_all`) fails with `AlreadyExists` if the final component exists at all —
+/// symlink included — so a squatted path is rejected rather than followed; we retry with a
+/// fresh, less predictable name. Mode `0700` keeps it owner-only.
+fn make_private_tmp_dir() -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    static N: AtomicU32 = AtomicU32::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..64 {
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let dir = base.join(format!("dsbx-tmp-{}-{n}-{nanos}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique private tmp dir",
+    ))
+}
+
+/// The gid to drop to. A uid given without an explicit gid defaults the gid to the uid's
+/// value: dropping the user but keeping gid 0 (root's group) is a *partial* drop — the
+/// process runs as "nobody" yet still holds group-wheel, i.e. group-write to root/wheel-owned
+/// files. So the group must come off with the user. An explicit gid always wins; a bare gid
+/// (no uid) is honored as given; neither set means no group change at all.
+fn effective_gid(uid: Option<libc::gid_t>, gid: Option<libc::gid_t>) -> Option<libc::gid_t> {
+    gid.or(uid)
 }
 
 pub fn spawn(policy: &Policy) -> Result<i32> {
@@ -206,19 +243,24 @@ unsafe fn child_setup(
     //         (admin/staff/wheel) into the dropped process.
     //      b) setgid — primary group.
     //      c) setuid — last.
-    if policy.isolation.uid.is_some() || policy.isolation.gid.is_some() {
+    //
+    // A uid given without an explicit gid defaults the gid to the uid's value rather than
+    // leaving egid at root's group (0) — see [`effective_gid`].
+    let target_uid = policy.isolation.uid;
+    let target_gid = effective_gid(target_uid, policy.isolation.gid);
+    if target_uid.is_some() || target_gid.is_some() {
         // Restrict supplementary groups to just the target gid (or none).
-        let groups: Vec<libc::gid_t> = policy.isolation.gid.map(|g| vec![g]).unwrap_or_default();
+        let groups: Vec<libc::gid_t> = target_gid.map(|g| vec![g]).unwrap_or_default();
         if libc::setgroups(groups.len() as libc::c_int, groups.as_ptr()) != 0 {
             die!("setgroups: {}\n", std::io::Error::last_os_error());
         }
     }
-    if let Some(gid) = policy.isolation.gid {
+    if let Some(gid) = target_gid {
         if libc::setgid(gid) != 0 {
             die!("setgid: {}\n", std::io::Error::last_os_error());
         }
     }
-    if let Some(uid) = policy.isolation.uid {
+    if let Some(uid) = target_uid {
         if libc::setuid(uid) != 0 {
             die!("setuid: {}\n", std::io::Error::last_os_error());
         }
@@ -300,5 +342,34 @@ mod tests {
         assert_eq!(r, PathBuf::from("/usr/bin/foo"));
         // Relative path with chroot is rejected.
         assert!(resolve_command("rel/bin", Some(Path::new("/root"))).is_err());
+    }
+
+    #[test]
+    fn effective_gid_defaults_to_uid_so_the_group_is_never_left_at_root() {
+        // uid without gid -> drop the group to match the uid, never leave egid at 0 (wheel).
+        assert_eq!(effective_gid(Some(501), None), Some(501));
+        // An explicit gid always wins.
+        assert_eq!(effective_gid(Some(501), Some(20)), Some(20));
+        // A bare gid (no uid) is honored as given.
+        assert_eq!(effective_gid(None, Some(20)), Some(20));
+        // Neither set -> no group change at all.
+        assert_eq!(effective_gid(None, None), None);
+        // The dangerous case the fix exists for: uid set, gid unset must NOT yield None
+        // (which would skip setgid and leave the process group-wheel).
+        assert_ne!(effective_gid(Some(65534), None), None);
+    }
+
+    #[test]
+    fn private_tmp_dir_is_unique_exclusive_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = make_private_tmp_dir().unwrap();
+        let b = make_private_tmp_dir().unwrap();
+        assert_ne!(a, b, "each call must produce a distinct dir");
+        assert!(a.is_dir() && b.is_dir());
+        // 0700: not group/other-accessible.
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "private tmp must be owner-only, got {mode:o}");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 }

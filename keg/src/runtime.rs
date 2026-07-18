@@ -390,7 +390,10 @@ pub fn load_image(src: &Path) -> Result<String> {
     let _ = std::fs::remove_dir_all(&tmp);
     let f = std::fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
     let dec = flate2::read::GzDecoder::new(f);
-    tar::Archive::new(dec).unpack(&tmp)?;
+    let mut ar = tar::Archive::new(dec);
+    // Untrusted archive: don't carry permission bits (notably setuid/setgid) out of it.
+    ar.set_preserve_permissions(false);
+    ar.unpack(&tmp)?;
     let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.join("index.json"))?)?;
     let reference = idx["manifests"][0]["annotations"]["org.opencontainers.image.ref.name"]
         .as_str()

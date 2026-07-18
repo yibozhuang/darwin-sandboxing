@@ -105,6 +105,13 @@ fn spawn_server(
 ) -> Result<Child> {
     std::fs::create_dir_all(dir)?;
     let mut cmd = Command::new(bin);
+    // Isolate from the developer's ambient `~/.fleet/config.toml`. `fleet server` loads that
+    // config into its env at startup (server/token/CA), so a machine pointed at a real TLS
+    // cluster would inject `FLEET_CA` (making these plain-HTTP raft peers dial each other over
+    // https — replication fails, no quorum) and `FLEET_TOKEN` (turning on auth the mock agents
+    // don't present — 401s). Pointing `FLEET_HOME` at an empty scratch dir means no config is
+    // found, so the test cluster is always clean regardless of the host's fleet config.
+    cmd.env("FLEET_HOME", dir);
     cmd.arg("server")
         .arg("--raft")
         .arg("--listen")
