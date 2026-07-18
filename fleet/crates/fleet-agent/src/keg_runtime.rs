@@ -80,13 +80,32 @@ impl Runtime for KegRuntime {
                 uid: s.uid,
                 ..Default::default()
             };
-            // Clear any stale record for this name first: start() is only called for a
-            // replica the runtime doesn't report as alive, so an existing record here is
-            // dead — remove it so create() doesn't fail with "already exists".
-            if keg::instance::get(&s.name).is_some() {
-                let _ = keg::instance::remove(&s.name, true);
+            // start() only runs for a replica that isn't already alive. Restart in place from
+            // the persistent bundle — no re-unpack — when it was materialized from the digest the
+            // image ref resolves to *now*. That avoids re-doing a large image's multi-second
+            // unpack on every crash-restart (and the risk of racing the exec against a
+            // still-unpacking tree), while staying correct: `resolve_digest` re-checks the
+            // registry (falling back to the last-pulled digest when offline), so a re-pushed tag
+            // is re-pulled and an unchanged one reused. Anything else — no record, changed
+            // image/digest, or an incomplete/pre-digest bundle — falls through to remove + create.
+            match keg::instance::get(&s.name) {
+                Some(inst)
+                    if inst.image == s.image
+                        && !inst.digest.is_empty()
+                        && keg::instance::bundle_complete(&inst.bundle)
+                        && keg::runtime::resolve_digest(&s.image).as_deref()
+                            == Some(inst.digest.as_str()) =>
+                {
+                    keg::instance::restart_with(&s.name, &opts)
+                }
+                // Missing/incomplete bundle, changed digest, changed image, or a pre-digest
+                // record -> clean (re-)create, which pulls the current digest.
+                Some(_) => {
+                    let _ = keg::instance::remove(&s.name, true);
+                    keg::instance::create(&s.name, &s.image, &opts).map(|_| ())
+                }
+                None => keg::instance::create(&s.name, &s.image, &opts).map(|_| ()),
             }
-            keg::instance::create(&s.name, &s.image, &opts).map(|_| ())
         })
         .await?;
         match &r {

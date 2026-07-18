@@ -161,7 +161,7 @@ Enforced (public macOS APIs):
               (no reads under $HOME), private_tmp, strict (+ no mach-lookup),
               per-port network (network_ports), deny_host_reads + allow_read,
               uid/gid drop, process-group teardown
-  hardware:   allow_gpu (Metal/GPU via narrow IOKit classes) — for MLX etc.
+  hardware:   allow_gpu (Metal/GPU via narrow IOKit classes)
   resources:  rlimits (cpu_seconds, nofile, stack) [hard],
               memory + cpu% caps across the process tree [soft, live-updatable],
               background QoS tier
@@ -226,7 +226,7 @@ allow_exec = false               # exec OTHER binaries (default: denied).
 # network_ports = [443]          # allow only these outbound TCP ports (+ DNS)
 # allow_read = ["/path"]         # re-share specific paths when deny_host_reads=true
 # deny_host_reads = false        # deny reads of /Users,/Volumes (share via allow_read)
-allow_gpu = false                # GPU/Metal access (IOKit). Required for MLX and any
+allow_gpu = false                # GPU/Metal access (IOKit). Required for any
                                  # GPU-accelerated workload; else "No Metal device".
 hide_processes = false           # hide other processes (ps/top see nothing) — macOS's
                                  # closest thing to a PID namespace; the binary still runs.

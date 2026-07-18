@@ -104,7 +104,7 @@ pub struct Isolation {
     #[serde(default)]
     pub allow_exec: bool,
     /// Allow GPU access (Metal): opens the GPU/IOSurface IOKit user clients that
-    /// Metal needs. Required for MLX / any GPU-accelerated workload — without it a
+    /// Metal needs. Required for any GPU-accelerated workload — without it a
     /// sandboxed process gets "No Metal device available". Default: denied.
     #[serde(default)]
     pub allow_gpu: bool,

@@ -111,7 +111,7 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     // --- GPU (Metal) ---
     // Metal opens the GPU via IOKit; our deny-default blocks it ("No Metal device
     // available"). Allow just the GPU + IOSurface user-client classes — not all of
-    // IOKit — so MLX/Metal works while other hardware stays off-limits.
+    // IOKit — so Metal/GPU compute works while other hardware stays off-limits.
     if iso.allow_gpu {
         p.push_str("(allow iokit-get-properties)\n");
         p.push_str("(allow iokit-open\n");
@@ -136,11 +136,17 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
 /// child after fork and before exec. Returns the libsandbox error on failure.
 pub fn apply(profile: &str) -> Result<()> {
     let c_profile = CString::new(profile)?;
+    // Compile + apply via the container-based API (what `sandbox-exec` uses), NOT the
+    // legacy `sandbox_init(SANDBOX_INLINE)`. The legacy path strictly confines exec'd
+    // platform binaries to this profile and breaks the runtime Metal shader compiler
+    // (see the sys.rs note). The container path lets those transition. Same in-process
+    // semantics: apply to ourselves in the child, then exec.
+    let params = unsafe { sys::sandbox_create_params() };
     let mut errbuf: *mut std::ffi::c_char = std::ptr::null_mut();
-    let rc = unsafe { sys::sandbox_init(c_profile.as_ptr(), sys::SANDBOX_INLINE, &mut errbuf) };
-    if rc != 0 {
+    let handle = unsafe { sys::sandbox_compile_string(c_profile.as_ptr(), params, &mut errbuf) };
+    if handle.is_null() {
         let msg = if errbuf.is_null() {
-            "sandbox_init failed (no detail)".to_string()
+            "sandbox_compile_string failed (no detail)".to_string()
         } else {
             let s = unsafe { CStr::from_ptr(errbuf) }
                 .to_string_lossy()
@@ -148,7 +154,21 @@ pub fn apply(profile: &str) -> Result<()> {
             unsafe { sys::sandbox_free_error(errbuf) };
             s
         };
-        bail!("sandbox_init: {msg}");
+        if !params.is_null() {
+            unsafe { sys::sandbox_free_params(params) };
+        }
+        bail!("sandbox_compile_string: {msg}");
+    }
+    let rc = unsafe { sys::sandbox_apply(handle) };
+    unsafe { sys::sandbox_free_profile(handle) };
+    if !params.is_null() {
+        unsafe { sys::sandbox_free_params(params) };
+    }
+    if rc != 0 {
+        bail!(
+            "sandbox_apply failed (rc={rc}): {}",
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }

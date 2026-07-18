@@ -130,7 +130,21 @@ impl Utun {
 
     /// Route a peer node's subnet through this interface (so egress to it is captured).
     pub fn add_route(&self, cidr: &str) -> io::Result<()> {
-        run(&["route", "-q", "add", "-net", cidr, "-interface", &self.name])
+        // Replace any existing route for this block so it always targets THIS interface. After an
+        // agent restart the kernel hands out a fresh utun number, but the old `/10` route lingers
+        // pointing at the previous (now-dead) utun — a plain `route add` fails ("already in
+        // table") and leaves overlay egress black-holed. `route change` alone won't create a
+        // missing route, so delete-then-add is the reliable idiom.
+        let _ = run(&["route", "-qn", "delete", "-net", cidr]);
+        run(&[
+            "route",
+            "-qn",
+            "add",
+            "-net",
+            cidr,
+            "-interface",
+            &self.name,
+        ])
     }
 
     /// Alias an additional address on the interface (a local sandbox IP).

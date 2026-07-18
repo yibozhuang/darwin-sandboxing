@@ -216,21 +216,54 @@ pub fn run_detached(bundle: &Path, name: &str, opts: &RunOpts) -> Result<String>
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Unpack an image (stored tag, local oci-layout, or registry ref) into `bundle`.
-pub fn unpack_image(image: &str, bundle: &Path) -> Result<()> {
+/// The manifest digest `image` currently resolves to ("sha256:<hex>"), or `None` if it can't be
+/// determined. A **registry ref is re-checked against the registry**, so a re-pushed tag is
+/// detected as a new digest; a local oci-layout uses its recorded digest. Falls back to the
+/// store's cached tag→digest when the registry is unreachable, so an offline restart can still
+/// reuse a previously-pulled image. This is the cache key for "reuse vs. re-pull" decisions.
+pub fn resolve_digest(image: &str) -> Option<String> {
+    let local = Path::new(image);
+    if local.join("oci-layout").exists() {
+        let idx: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(local.join("index.json")).ok()?).ok()?;
+        return idx["manifests"][0]["digest"].as_str().map(String::from);
+    }
+    let r = registry::parse_reference(image);
+    let mut c = registry::Client::new(&r, creds_from_env());
+    if c.authenticate(&format!("repository:{}:pull", r.repository))
+        .is_ok()
+    {
+        if let Ok((bytes, _)) = c.get_manifest(&r.tag) {
+            return Some(format!("sha256:{}", image::sha256_hex(&bytes)));
+        }
+    }
+    // Registry unreachable / unauthorized -> fall back to what we last pulled for this tag.
+    store::find(image)
+}
+
+/// Unpack an image (stored tag, local oci-layout, or registry ref) into `bundle`; returns the
+/// manifest digest that was materialized. The store is reused **only if it already holds the
+/// digest the ref points at now** — so a re-pushed tag (same tag, new digest) is re-pulled
+/// rather than served stale.
+pub fn unpack_image(image: &str, bundle: &Path) -> Result<String> {
     let local = Path::new(image);
     if local.join("oci-layout").exists() {
         image::load(local, bundle)?;
-    } else if let Some(digest) = store::find(image) {
-        image::load_manifest(&store::root(), &digest, bundle)?;
-    } else {
-        let layout = bundle.with_extension("layout");
-        pull(image, &layout)?;
-        let _ = store::add(image, &layout);
-        image::load(&layout, bundle)?;
-        let _ = std::fs::remove_dir_all(&layout);
+        return Ok(resolve_digest(image).unwrap_or_default());
     }
-    Ok(())
+    if let Some(digest) = resolve_digest(image) {
+        if store::has_manifest(&digest) {
+            image::load_manifest(&store::root(), &digest, bundle)?;
+            return Ok(digest);
+        }
+    }
+    // Not cached, or the tag now points at a digest we don't have -> (re-)pull it.
+    let layout = bundle.with_extension("layout");
+    pull(image, &layout)?;
+    let _ = store::add(image, &layout);
+    image::load(&layout, bundle)?;
+    let _ = std::fs::remove_dir_all(&layout);
+    Ok(store::find(image).unwrap_or_default())
 }
 
 /// One-shot foreground run: resolve + unpack to a temp bundle and run.

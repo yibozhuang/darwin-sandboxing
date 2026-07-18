@@ -8,12 +8,37 @@
 use crate::runtime::{self, RunOpts};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// Serializes bundle materialization so two concurrent create/restart cycles for the same
+/// instance can't `remove_dir_all` + re-unpack each other's tree, which would expose a
+/// partially-unpacked bundle to the exec. A large image takes several seconds to unpack, so the
+/// window is wide; one lock per process suffices, since a node materializes replicas serially.
+fn materialize_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+/// Written into a bundle once it is fully unpacked (after an atomic rename), so its presence
+/// proves the tree is whole. Used to decide whether a restart can reuse the bundle.
+const COMPLETE_MARKER: &str = ".keg-complete";
+
+/// True if `bundle` holds a fully-unpacked image (the completion marker only exists on a
+/// complete tree — it is written into staging *before* the atomic rename into place).
+pub fn bundle_complete(bundle: &Path) -> bool {
+    bundle.join(COMPLETE_MARKER).exists()
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Instance {
     pub name: String,
     pub image: String,
+    /// The manifest digest the bundle was unpacked from ("sha256:<hex>"). Used to decide whether
+    /// a restart can reuse the bundle or must re-pull (the image ref alone is ambiguous — a tag
+    /// can be re-pushed to new content). Empty on records written before this field existed.
+    #[serde(default)]
+    pub digest: String,
     pub bundle: PathBuf,
     pub created: u64,
     #[serde(default)]
@@ -65,6 +90,7 @@ pub fn list() -> Vec<Instance> {
 
 /// Create + start a detached instance named `name` from `image`.
 pub fn create(name: &str, image: &str, opts: &RunOpts) -> Result<Instance> {
+    let _lk = materialize_lock().lock().unwrap();
     if get(name).is_some() {
         bail!("a container named '{name}' already exists (keg rm {name} first)");
     }
@@ -72,11 +98,19 @@ pub fn create(name: &str, image: &str, opts: &RunOpts) -> Result<Instance> {
     let bundle = dir.join("bundle");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
-    runtime::unpack_image(image, &bundle)?;
+    // Unpack into a staging dir, mark it complete, then atomically rename into place, so a
+    // reader (or a racing restart) never observes a half-populated `bundle/`. Without this,
+    // a large image's multi-second unpack could be exec'd before every file existed.
+    let staging = dir.join("staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    let digest = runtime::unpack_image(image, &staging)?;
+    std::fs::write(staging.join(COMPLETE_MARKER), image.as_bytes())?;
+    std::fs::rename(&staging, &bundle)?;
     runtime::run_detached(&bundle, name, opts)?;
     let inst = Instance {
         name: name.to_string(),
         image: image.to_string(),
+        digest,
         bundle,
         created: now(),
         opts: opts.clone(),
@@ -124,12 +158,24 @@ pub fn forward(name: &str, sub: &str, rest: &[String]) -> Result<()> {
 /// Stop (delete) the dsbx sandbox and restart it from the persistent bundle.
 pub fn restart(name: &str) -> Result<()> {
     let inst = get(name).with_context(|| format!("no such container: {name}"))?;
+    restart_with(name, &inst.opts)
+}
+
+/// Restart from the persistent (already-unpacked) bundle with `opts` — no re-unpack. This is
+/// the crash-restart path: reusing the bundle avoids re-materializing a large image on every
+/// restart (wasteful) and, crucially, avoids racing the exec against a partial re-unpack.
+/// `opts` is persisted so an updated spec (e.g. new env) takes effect on the restart.
+pub fn restart_with(name: &str, opts: &RunOpts) -> Result<()> {
+    let _lk = materialize_lock().lock().unwrap();
+    let mut inst = get(name).with_context(|| format!("no such container: {name}"))?;
     let _ = std::process::Command::new(runtime::locate_dsbx())
         .arg("delete")
         .arg(name)
         .arg("--force")
         .status();
-    runtime::run_detached(&inst.bundle, name, &inst.opts)?;
+    runtime::run_detached(&inst.bundle, name, opts)?;
+    inst.opts = opts.clone();
+    let _ = std::fs::write(record_path(name), serde_json::to_vec_pretty(&inst)?);
     Ok(())
 }
 
