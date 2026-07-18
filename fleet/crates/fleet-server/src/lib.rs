@@ -113,18 +113,25 @@ pub struct TlsOpts {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Role {
     Admin,
-    /// A node agent. It reads cluster state and writes back what it observes (registers
-    /// its Node + heartbeats, reports App replica status, emits Events) — but may not
-    /// **delete** anything, nor touch cluster-shaping kinds (Namespace,
-    /// ResourceDefinition). So a compromised node can't drop workloads or reshape the
-    /// cluster, which handing every node the admin token would allow.
+    /// A node agent. It reads cluster state and writes back only what it *owns*: its own
+    /// Node object (registration + heartbeat) and Events. It may not **delete** anything,
+    /// nor touch cluster-shaping kinds (Namespace, ResourceDefinition) — and, crucially, it
+    /// may not write **Apps**. App specs are the control plane's; readiness/placement flow
+    /// back out-of-band via the heartbeat, not an App PUT. A node has no legitimate reason
+    /// to `PUT /api/v1/apps/...`, and allowing it let a single compromised node overwrite
+    /// any App's spec (image/command) and so run its payload fleet-wide. So a compromised
+    /// node can't drop workloads, reshape the cluster, or poison an App — which handing
+    /// every node the admin token would allow.
     Node,
     Viewer,
 }
 
-/// The kinds (by plural) a `Role::Node` agent may write: its own registration/heartbeat,
-/// the App status it observes, and Events. Everything else is read-only for a node.
-const NODE_WRITABLE: &[&str] = &["nodes", "apps", "events"];
+/// The kinds (by plural) a `Role::Node` agent may write: its own registration/heartbeat and
+/// Events. Everything else — Apps included — is read-only for a node (see [`Role::Node`] for
+/// why Apps are deliberately *not* here). A full-object `PUT` carries a `spec`, and the
+/// store's update replaces the whole object, so any write-access to Apps is spec-write
+/// access; nodes get none.
+const NODE_WRITABLE: &[&str] = &["nodes", "events"];
 
 /// What a token maps to: a role, optionally **scoped to one namespace** (multi-tenancy).
 /// `namespace: None` is cluster-wide; `Some(ns)` may only touch resources in `ns`.
@@ -629,6 +636,35 @@ fn kind_of(plural: &str) -> Result<String, ApiError> {
     })
 }
 
+/// A resource name (or namespace) is not just a store key — it becomes a **path component**
+/// on nodes. An App name flows into each replica id (`<app>-<n>`), which the agent turns into
+/// a volume dir and keg turns into `~/.keg/containers/<id>` via `join()` — and keg
+/// `remove_dir_all`s that dir before unpacking. So a name containing a path separator or `..`
+/// is a path-traversal primitive: creating an App named `../../tmp/x` would make an agent
+/// (often root) delete and overwrite an arbitrary directory on every node it schedules to.
+/// Reject anything that isn't a plain single-segment token — deliberately conservative, but
+/// wide enough for every real name (letters, digits, `-`, `.`, `_`).
+fn valid_resource_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && !s.contains("..")
+        && !s.starts_with('.')
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
+/// Reject a bad resource name/namespace with a 400 (see [`valid_resource_name`]).
+fn check_name(field: &str, val: &str) -> Result<(), ApiError> {
+    if !valid_resource_name(val) {
+        return Err(err(StoreError::Invalid(format!(
+            "invalid {field} {val:?}: must be a single path-safe token (letters, digits, \
+             '-', '.', '_'; no '/', no '..')"
+        ))));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     namespace: Option<String>,
@@ -673,8 +709,9 @@ async fn create(
     // The URL is authoritative for the kind; clients can't mismatch it.
     obj.kind = kind;
     obj.api_version = "core/v1".into();
-    if obj.metadata.name.is_empty() {
-        return Err(err(StoreError::Invalid("metadata.name is required".into())));
+    check_name("metadata.name", &obj.metadata.name)?;
+    if !obj.metadata.namespace.is_empty() {
+        check_name("metadata.namespace", &obj.metadata.namespace)?;
     }
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -705,10 +742,9 @@ async fn create_ns(
     let kind = kind_of(&plural)?;
     obj.kind = kind;
     obj.api_version = "core/v1".into();
+    check_name("namespace", &namespace)?;
     obj.metadata.namespace = namespace;
-    if obj.metadata.name.is_empty() {
-        return Err(err(StoreError::Invalid("metadata.name is required".into())));
-    }
+    check_name("metadata.name", &obj.metadata.name)?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -732,6 +768,10 @@ async fn update(
     let kind = kind_of(&plural)?;
     obj.kind = kind;
     obj.api_version = "core/v1".into();
+    // Name + namespace arrive as URL path segments; percent-decoding can still smuggle a
+    // `..`, so validate them here too (see `valid_resource_name`).
+    check_name("namespace", &namespace)?;
+    check_name("name", &name)?;
     obj.metadata.namespace = namespace;
     obj.metadata.name = name;
     let updated = st.store.update(obj).await.map_err(err)?;
@@ -839,10 +879,14 @@ mod tests {
             AuthOutcome::Unauthorized,
             "/heartbeat must not be open"
         );
-        // Writes: only the kinds it reports on (register/heartbeat, App status, Events).
+        // Writes: only the kinds it owns (register/heartbeat, Events) — never Apps.
         assert_eq!(d("/api/v1/nodes", "POST"), AuthOutcome::Allow);
         assert_eq!(d("/api/v1/nodes/default/alpha", "PUT"), AuthOutcome::Allow);
-        assert_eq!(d("/api/v1/apps/default/web", "PUT"), AuthOutcome::Allow);
+        assert_eq!(
+            d("/api/v1/apps/default/web", "PUT"),
+            AuthOutcome::Forbidden,
+            "a node must not write Apps (spec-overwrite escalation)"
+        );
         assert_eq!(d("/api/v1/events", "POST"), AuthOutcome::Allow);
         // ...but never deletes — a compromised node can't drop workloads.
         assert_eq!(
@@ -873,12 +917,13 @@ mod tests {
             .with_ns_token("team-a", "a-tok");
         let n: Option<&str> = None;
         let exec = "/api/v1/apps/default/web/exec";
-        // A node token may PUT apps (status) — but exec runs arbitrary commands in a
-        // sandbox, so it must NOT ride in on that permission.
+        // A node token may NOT write Apps at all: a full-object PUT carries a spec, and
+        // letting a node overwrite an App's image/command would turn one compromised node
+        // into fleet-wide code execution. Readiness flows via the heartbeat, not an App PUT.
         assert_eq!(
             cfg.decide("/api/v1/apps/default/web", "PUT", Some("node-tok"), n),
-            AuthOutcome::Allow,
-            "precondition: a node may write App status"
+            AuthOutcome::Forbidden,
+            "a node must not write Apps (spec-overwrite escalation)"
         );
         assert_eq!(
             cfg.decide(exec, "POST", Some("node-tok"), n),
@@ -956,10 +1001,11 @@ mod tests {
             AuthOutcome::Forbidden,
             "a node still may not exec"
         );
-        // App status: a node reports readiness for replicas it runs; not Node-scoped.
+        // Apps: even with a proven identity, a node may not write an App — the spec is the
+        // control plane's, and readiness flows via the heartbeat, not an App PUT.
         assert_eq!(
             as_bravo("/api/v1/apps/default/web", "PUT"),
-            AuthOutcome::Allow
+            AuthOutcome::Forbidden
         );
         // Registration (POST to the collection) has no name in the path — the body carries
         // it — so it stays allowed; the identity check applies to writes of a named Node.
@@ -1173,6 +1219,58 @@ mod tests {
         assert_eq!(kind_of("apps").unwrap(), "App");
         assert_eq!(kind_of("networkpolicies").unwrap(), "NetworkPolicy");
         assert!(kind_of("bogus").is_err());
+    }
+
+    #[test]
+    fn resource_names_reject_path_traversal() {
+        // Real names still pass.
+        for ok in [
+            "web",
+            "db-0",
+            "team-a",
+            "alpha.local",
+            "my_app",
+            "widgets.example.com",
+        ] {
+            assert!(valid_resource_name(ok), "{ok} should be accepted");
+        }
+        // The dangerous shapes: a name here becomes `<app>-<n>` and then a path component on
+        // a node, where keg `remove_dir_all`s it — so `/` and `..` must never get through.
+        for bad in [
+            "",
+            "../../tmp/x",
+            "a/b",
+            "..",
+            ".",
+            "foo/..",
+            "x/../../etc",
+            ".hidden",
+            "-leading",
+            "a\nb",
+            "a b",
+        ] {
+            assert!(!valid_resource_name(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_a_traversal_name() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let app = router(store);
+        // POST an App whose name is a path-traversal payload -> 400, not stored.
+        let body = serde_json::json!({ "metadata": { "name": "../../../tmp/pwn" } });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/apps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     async fn json(resp: axum::response::Response) -> serde_json::Value {

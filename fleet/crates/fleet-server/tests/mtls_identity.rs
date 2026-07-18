@@ -142,6 +142,100 @@ async fn a_client_certs_identity_reaches_the_handler() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The `/raft/*` gate, end to end over real TLS: when the control plane runs mTLS, those
+/// endpoints (`/raft/write` applies arbitrary state, `/raft/join` admits a voter) must be
+/// reachable *only* by the control plane's own client identity — a Raft peer. This exercises
+/// the real router (`raft::api::router(_, true)`), the real TLS acceptor + `PeerIdentity`
+/// plumbing, and real client certificates; nothing is mocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn raft_endpoints_require_the_control_plane_identity() {
+    let dir = tmp();
+    fleet_server::tls::gen_certs(&dir, &["localhost".into()]).unwrap();
+    let ca = std::fs::read_to_string(dir.join("ca.pem")).unwrap();
+    let ca_key = std::fs::read_to_string(dir.join("ca-key.pem")).unwrap();
+    // The control plane's own client identity (CN = CP_CLIENT_CN), minted by gen_certs —
+    // the credential a Raft peer presents.
+    let cp_cert = std::fs::read_to_string(dir.join("client.pem")).unwrap();
+    let cp_key = std::fs::read_to_string(dir.join("client-key.pem")).unwrap();
+
+    // The real Raft router, built with enforcement on (as `fleet server` does under mTLS).
+    let rs = fleet_server::raft::RaftStore::new(1, None).await.unwrap();
+    rs.init_single("127.0.0.1:0".into()).await.unwrap();
+    let app = fleet_server::raft::api::router(rs.clone(), true);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let addr = format!("127.0.0.1:{port}");
+    let (cert, key, ca_path) = (
+        dir.join("server.pem"),
+        dir.join("server-key.pem"),
+        dir.join("ca.pem"),
+    );
+    tokio::spawn(async move {
+        let _ = fleet_server::tls::serve_tls(&addr, app, &cert, &key, Some(&ca_path)).await;
+    });
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Run a GET and return its HTTP status (a gate refusal is 401; reaching the handler is 200).
+    async fn get_status(agent: ureq::Agent, url: String) -> u16 {
+        tokio::task::spawn_blocking(move || match agent.get(&url).call() {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(e) => panic!("transport error (not an HTTP status): {e}"),
+        })
+        .await
+        .unwrap()
+    }
+
+    let status_url = format!("https://localhost:{port}/raft/status");
+
+    // 1. The control-plane client identity reaches the handler.
+    let code = get_status(client(&ca, Some((&cp_cert, &cp_key))), status_url.clone()).await;
+    assert_eq!(
+        code, 200,
+        "the control-plane client cert must reach /raft/*"
+    );
+
+    // 2. No client certificate — the unauthenticated-attacker case — is refused by the gate.
+    let code = get_status(client(&ca, None), status_url.clone()).await;
+    assert_eq!(code, 401, "an uncertified caller must be refused");
+
+    // 3. A *valid node* certificate (CA-signed, but CN = its own name, not the CP identity)
+    //    is refused: "signed by our CA" is not the bar — every node cert is CA-signed, so
+    //    accepting one here would let any node drive consensus.
+    let (node_cert, node_key) = issue(&ca, &ca_key, "bravo.local");
+    let code = get_status(
+        client(&ca, Some((&node_cert, &node_key))),
+        status_url.clone(),
+    )
+    .await;
+    assert_eq!(code, 401, "a plain node cert must not reach /raft/*");
+
+    // 4. The dangerous mutating endpoint specifically: POST /raft/write with no cert -> 401,
+    //    refused by the gate before the body is ever parsed.
+    let write_url = format!("https://localhost:{port}/raft/write");
+    let agent = client(&ca, None);
+    let code = tokio::task::spawn_blocking(move || {
+        match agent.post(&write_url).send_json(serde_json::json!({})) {
+            Ok(r) => r.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(e) => panic!("transport error: {e}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, 401, "unauthenticated /raft/write must be refused");
+
+    rs.raft.shutdown().await.ok();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A certificate from a *different* CA must not produce an identity — it must not connect
 /// at all. Otherwise anyone could mint `CN=bravo` with their own CA and be believed.
 #[tokio::test(flavor = "multi_thread")]

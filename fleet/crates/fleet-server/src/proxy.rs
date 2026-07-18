@@ -80,14 +80,36 @@ async fn placement(st: &ProxyState, ns: &str, name: &str) -> Result<BTreeMap<Str
         .unwrap_or_default())
 }
 
-/// A node's advertised endpoint address.
+/// A node writes its own `status.address`, so it is attacker-controlled input (a compromised
+/// node, or — before the `/raft/*` gate — an unauthenticated writer, can set it to anything).
+/// The only addresses the control plane will dial are a CA-verified `https://` node endpoint,
+/// or a **loopback** `http://` one (the in-process dev agent on this same machine). Any other
+/// `http://` — pointing at an arbitrary internal host — is refused: dialing it would both
+/// turn the proxy into an SSRF primitive and, via [`agent`], leak the cluster `node_token` in
+/// cleartext to a host a node merely *claimed* to be.
+fn is_loopback_http(addr: &str) -> bool {
+    match addr.strip_prefix("http://") {
+        Some(rest) => {
+            rest == "127.0.0.1"
+                || rest == "localhost"
+                || rest.starts_with("127.0.0.1:")
+                || rest.starts_with("127.0.0.1/")
+                || rest.starts_with("localhost:")
+                || rest.starts_with("localhost/")
+        }
+        None => false,
+    }
+}
+
+/// A node's advertised endpoint address, validated to a scheme the control plane will dial.
 async fn node_address(st: &ProxyState, node: &str) -> Result<String, Err> {
     let n: Object = st
         .store
         .get("Node", "default", node)
         .await
         .map_err(|e| (StatusCode::NOT_FOUND, format!("no Node {node}: {e}")))?;
-    n.status
+    let addr = n
+        .status
         .get("address")
         .and_then(|v| v.as_str())
         .map(String::from)
@@ -96,7 +118,17 @@ async fn node_address(st: &ProxyState, node: &str) -> Result<String, Err> {
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("node {node} has not advertised an address yet"),
             )
-        })
+        })?;
+    if !(addr.starts_with("https://") || is_loopback_http(&addr)) {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "node {node} advertised an unsupported address {addr:?}; the control plane \
+                 only proxies to https:// or loopback http:// endpoints"
+            ),
+        ));
+    }
+    Ok(addr)
 }
 
 /// A client TLS config that trusts the cluster CA and presents this control plane's own
@@ -118,17 +150,22 @@ fn client_tls_config(tls: &ClientTls) -> Option<rustls::ClientConfig> {
         .ok()
 }
 
-/// A ureq agent for calling `addr`. Always presents `node_token` if set (harmless noise to
-/// an mTLS listener, which ignores headers it doesn't check); when `addr` is `https://` and
-/// this control plane holds its own client identity, also configures mTLS — trusting the
-/// node's certificate via the cluster CA and presenting `client_tls` in return.
+/// A ureq agent for calling `addr`. `node_token` is presented **only** to a loopback
+/// `http://` peer (the in-process dev agent's token-only auth) — never to a networked node,
+/// where it is not needed (mTLS is the auth) and sending it would risk leaking the cluster
+/// credential off-box. When `addr` is `https://` and this control plane holds its own client
+/// identity, mTLS is configured instead — trusting the node's certificate via the cluster CA
+/// and presenting `client_tls` in return. `node_address` has already restricted `addr` to
+/// exactly these two shapes.
 fn agent(st: &ProxyState, addr: &str) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new();
-    if let Some(t) = &st.node_token {
-        let t = t.clone();
-        b = b.middleware(move |req: ureq::Request, next: ureq::MiddlewareNext| {
-            next.handle(req.set("Authorization", &format!("Bearer {t}")))
-        });
+    if is_loopback_http(addr) {
+        if let Some(t) = &st.node_token {
+            let t = t.clone();
+            b = b.middleware(move |req: ureq::Request, next: ureq::MiddlewareNext| {
+                next.handle(req.set("Authorization", &format!("Bearer {t}")))
+            });
+        }
     }
     if addr.starts_with("https://") {
         if let Some(cfg) = st.client_tls.as_ref().and_then(client_tls_config) {
@@ -280,6 +317,46 @@ mod tests {
             node_address(&st, "ghost").await.unwrap_err().0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn node_address_refuses_a_non_loopback_plaintext_address() {
+        // A node that advertises a plaintext address pointing at an arbitrary host must not
+        // be dialed: it would be an SSRF primitive and leak the node_token in cleartext.
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_with_address(&store, "evil", Some("http://169.254.169.254:80")).await;
+        node_with_address(&store, "dev", Some("http://127.0.0.1:8080")).await;
+        node_with_address(&store, "real", Some("https://real:9000")).await;
+        let st = state(store);
+
+        assert_eq!(
+            node_address(&st, "evil").await.unwrap_err().0,
+            StatusCode::BAD_GATEWAY,
+            "a non-loopback http:// address must be refused"
+        );
+        // The two legitimate shapes still resolve.
+        assert_eq!(
+            node_address(&st, "dev").await.unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            node_address(&st, "real").await.unwrap(),
+            "https://real:9000"
+        );
+    }
+
+    #[test]
+    fn loopback_http_is_recognized_narrowly() {
+        assert!(is_loopback_http("http://127.0.0.1:7070"));
+        assert!(is_loopback_http("http://127.0.0.1/logs/x"));
+        assert!(is_loopback_http("http://localhost:9"));
+        assert!(is_loopback_http("http://127.0.0.1"));
+        // Not loopback, or not http -> rejected.
+        assert!(!is_loopback_http("http://10.0.0.5:80"));
+        assert!(!is_loopback_http("http://169.254.169.254")); // link-local metadata
+        assert!(!is_loopback_http("http://127.0.0.1.evil.com")); // prefix trick
+        assert!(!is_loopback_http("http://localhostx")); // prefix trick
+        assert!(!is_loopback_http("https://127.0.0.1")); // https handled separately
     }
 
     #[test]

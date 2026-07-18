@@ -79,7 +79,14 @@ async fn handle(q: &[u8], store: &Arc<dyn Store>) -> Option<Vec<u8>> {
         return None;
     }
     let (name, end) = read_name(q, 12)?;
-    let qtype = u16::from_be_bytes([*q.get(end)?, *q.get(end + 1)?]);
+    // The question is NAME + QTYPE(2) + QCLASS(2). Require all four trailing bytes before
+    // reading qtype or echoing the question back: a packet truncated mid-QTYPE/QCLASS would
+    // otherwise panic the `q[12..end + 4]` slice below — a remote DoS on this unauthenticated
+    // UDP listener from a single crafted datagram.
+    if end + 4 > q.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([q[end], q[end + 1]]);
     let ips = if qtype == 1 {
         resolve(&name, store).await
     } else {
@@ -150,5 +157,33 @@ mod tests {
         assert_eq!(&r[0..2], &[0x12, 0x34]); // echoed ID
         assert_eq!(u16::from_be_bytes([r[6], r[7]]), 1); // ANCOUNT
         assert_eq!(&r[r.len() - 4..], &[10, 0, 0, 5]); // A record RDATA
+    }
+
+    #[tokio::test]
+    async fn truncated_questions_return_none_not_panic() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        // A well-formed name terminator but the 4-byte QTYPE/QCLASS cut short at every
+        // boundary. Each must be handled gracefully (None), never panic the slice.
+        let base = {
+            let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in ["web", "fleet"] {
+                q.push(label.len() as u8);
+                q.extend_from_slice(label.as_bytes());
+            }
+            q.push(0); // name terminator; `end` points just past this
+            q
+        };
+        // 0..=3 trailing bytes present: all short of the required 4, so all -> None.
+        for extra in 0..4 {
+            let mut q = base.clone();
+            q.extend_from_slice(&[1u8; 4][..extra]);
+            assert!(
+                handle(&q, &store).await.is_none(),
+                "a question with {extra} trailing bytes must be rejected, not panic"
+            );
+        }
+        // A header-only / empty datagram must also be safe.
+        assert!(handle(&[], &store).await.is_none());
+        assert!(handle(&base[..12], &store).await.is_none());
     }
 }

@@ -113,6 +113,20 @@ pub fn parse(text: &str, build_args: &BTreeMap<String, String>) -> Result<Spec> 
                 if p.len() != 2 {
                     bail!("line {n}: COPY needs <src> <dest>");
                 }
+                // COPY reads `src` from the build context and writes `dest` into the staging
+                // bundle, both via `join()` in the keg process — outside any sandbox (unlike
+                // RUN). An absolute path or a `..` component escapes those roots: `src` would
+                // read an arbitrary host file into the image, `dest` would write outside the
+                // bundle onto the host. Reject both at parse time so an untrusted Dsbxfile
+                // can't turn COPY into an arbitrary host read/write primitive.
+                for (label, path) in [("src", p[0]), ("dest", p[1])] {
+                    if !is_contained_relative(path) {
+                        bail!(
+                            "line {n}: COPY {label} {path:?} must be a relative path inside the \
+                             build context — no absolute paths, no `..`"
+                        );
+                    }
+                }
                 s.copies.push((p[0].into(), p[1].into()));
             }
             "RUN" => s.runs.push(rest),
@@ -452,6 +466,19 @@ fn collect_matches(dir: &Path, pat: &str, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// True if `p` is a relative path that stays within its root: not absolute, and free of any
+/// `..` (parent) component. Keeps COPY `src` inside the build context and `dest` inside the
+/// staging bundle, so neither can escape onto the host.
+fn is_contained_relative(p: &str) -> bool {
+    use std::path::Component;
+    let path = Path::new(p);
+    !p.is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 fn copy_path(from: &Path, to: &Path) -> Result<()> {
     if from.is_dir() {
         std::fs::create_dir_all(to)?;
@@ -482,6 +509,38 @@ mod tests {
 
     fn p(t: &str) -> Result<Spec> {
         parse(t, &BTreeMap::new())
+    }
+
+    #[test]
+    fn copy_rejects_context_escapes() {
+        let ok = "TAG x:1\nCMD [\"/bin/echo\",\"a\"]\nCOPY app/run.sh app/run.sh\n";
+        assert!(p(ok).is_ok(), "a plain relative COPY must parse");
+        // ./foo is fine too.
+        assert!(p("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\nCOPY ./a ./b\n").is_ok());
+
+        // src or dest escaping the context/bundle must be refused — COPY is an unsandboxed
+        // host read/write, so `..` or an absolute path is an arbitrary-file primitive.
+        for bad in [
+            "COPY ../../../../etc/passwd x", // read arbitrary host file
+            "COPY app ../../../tmp/escape",  // write outside the bundle
+            "COPY /etc/passwd x",            // absolute src
+            "COPY app /tmp/abs",             // absolute dest
+            "COPY a/../../b c",              // `..` mid-path
+        ] {
+            let src = format!("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n{bad}\n");
+            assert!(p(&src).is_err(), "`{bad}` must be rejected");
+        }
+    }
+
+    #[test]
+    fn is_contained_relative_guards() {
+        assert!(is_contained_relative("app/run.sh"));
+        assert!(is_contained_relative("./a/b"));
+        assert!(is_contained_relative("a"));
+        assert!(!is_contained_relative(""));
+        assert!(!is_contained_relative("/etc/passwd"));
+        assert!(!is_contained_relative("../x"));
+        assert!(!is_contained_relative("a/../../b"));
     }
 
     #[test]

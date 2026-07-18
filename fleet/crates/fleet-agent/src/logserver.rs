@@ -54,6 +54,19 @@ fn valid_name(name: &str) -> bool {
     !name.contains('/') && !name.contains("..") && !name.is_empty()
 }
 
+/// The address the node endpoint binds to. Bind scope is a security boundary, not a mere
+/// default: without TLS there is no `require_cp_identity` gate, so `/exec` runs arbitrary
+/// commands unauthenticated and must never be reachable off-box — hence loopback. The mTLS
+/// path may bind all interfaces because the control plane reaches it from another host and
+/// every route is gated by the client-certificate identity.
+fn bind_addr(authenticated: bool) -> &'static str {
+    if authenticated {
+        "0.0.0.0:0"
+    } else {
+        "127.0.0.1:0"
+    }
+}
+
 /// Require the connection's verified client-certificate identity to be exactly the control
 /// plane's own (see the module docs). Client certificates are *optional at the TLS
 /// handshake* (`serve_tls_on` builds the listener that way, so `/healthz`+`/metrics` stay
@@ -99,12 +112,12 @@ pub async fn serve_logs(
         app = app.layer(axum::middleware::from_fn(require_cp_identity));
     } else {
         tracing::warn!(
-            "node endpoint is UNAUTHENTICATED (no certificate) — safe only for the \
-             loopback-only in-process dev agent"
+            "node endpoint is UNAUTHENTICATED (no certificate), bound to loopback only — \
+             safe only for the in-process dev agent"
         );
     }
 
-    let listener = std::net::TcpListener::bind("0.0.0.0:0")?;
+    let listener = std::net::TcpListener::bind(bind_addr(tls.is_some()))?;
     let port = listener.local_addr()?.port();
     match tls {
         Some(t) => {
@@ -171,4 +184,29 @@ async fn exec(
     })
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unauthenticated_endpoint_binds_loopback_only() {
+        // The security-critical property: with no TLS (so no require_cp_identity gate), the
+        // unauthenticated /exec must never listen on a routable interface.
+        assert_eq!(bind_addr(false), "127.0.0.1:0");
+        assert!(bind_addr(false).starts_with("127.0.0.1"));
+        // With mTLS the control plane dials from another host, so all-interfaces is fine.
+        assert_eq!(bind_addr(true), "0.0.0.0:0");
+    }
+
+    #[test]
+    fn valid_name_rejects_traversal_and_separators() {
+        for ok in ["web-0", "app.replica-3", "x"] {
+            assert!(valid_name(ok), "{ok} should be valid");
+        }
+        for bad in ["", "..", "../etc/passwd", "a/b", "foo/..", "x/../y"] {
+            assert!(!valid_name(bad), "{bad:?} must be rejected");
+        }
+    }
 }

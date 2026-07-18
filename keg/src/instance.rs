@@ -60,6 +60,19 @@ fn record_path(name: &str) -> PathBuf {
     containers_dir().join(format!("{name}.json"))
 }
 
+/// A container name becomes a path component: `~/.keg/containers/<name>`, its bundle dir, and
+/// the dsbx sandbox id. A `/` or `..` in it would make `create`/`remove` operate (including
+/// `remove_dir_all`) on a directory *outside* the container store — arbitrary deletion/write.
+/// So reject anything that isn't a single, safe path segment. Defense in depth: fleet already
+/// validates resource names at the apiserver, but keg is also a standalone CLI.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.contains('/')
+        && !name.contains("..")
+        && !name.starts_with('.')
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -90,6 +103,9 @@ pub fn list() -> Vec<Instance> {
 
 /// Create + start a detached instance named `name` from `image`.
 pub fn create(name: &str, image: &str, opts: &RunOpts) -> Result<Instance> {
+    if !valid_name(name) {
+        bail!("invalid container name {name:?}: must be a single path-safe segment");
+    }
     let _lk = materialize_lock().lock().unwrap();
     if get(name).is_some() {
         bail!("a container named '{name}' already exists (keg rm {name} first)");
@@ -181,6 +197,9 @@ pub fn restart_with(name: &str, opts: &RunOpts) -> Result<()> {
 
 /// Remove an instance: delete its dsbx sandbox + bundle + record.
 pub fn remove(name: &str, force: bool) -> Result<()> {
+    if !valid_name(name) {
+        bail!("invalid container name {name:?}: must be a single path-safe segment");
+    }
     get(name).with_context(|| format!("no such container: {name}"))?;
     let mut c = std::process::Command::new(runtime::locate_dsbx());
     c.arg("delete").arg(name);
@@ -222,5 +241,42 @@ mod tests {
         assert!(!bundle_complete(&dir.join("nope")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_name_blocks_path_traversal() {
+        for ok in ["web-0", "db", "app.replica-3", "x"] {
+            assert!(valid_name(ok), "{ok} should be valid");
+        }
+        // These would escape ~/.keg/containers via join() -> arbitrary remove_dir_all/unpack.
+        for bad in [
+            "",
+            "../../tmp/x",
+            "a/b",
+            "..",
+            "foo/..",
+            ".hidden",
+            "x/../../etc",
+        ] {
+            assert!(!valid_name(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn create_and_remove_reject_a_traversal_name() {
+        let opts = RunOpts::default();
+        // (Instance isn't Debug, so match rather than unwrap_err.)
+        match create("../../../tmp/keg-pwn-0", "img:1", &opts) {
+            Err(e) => assert!(
+                e.to_string().contains("invalid container name"),
+                "create error should name the cause, got: {e}"
+            ),
+            Ok(_) => panic!("create must refuse a traversal name"),
+        }
+        let e = remove("../../../tmp/keg-pwn-0", true).unwrap_err();
+        assert!(
+            e.to_string().contains("invalid container name"),
+            "remove must refuse a traversal name, got: {e}"
+        );
     }
 }

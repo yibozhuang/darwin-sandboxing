@@ -24,6 +24,13 @@ use std::sync::Arc;
 /// this binary (for the helper re-exec).
 pub fn serve(sock_path: PathBuf, leader: Arc<AtomicI32>, policy_json: PathBuf, dsbx_exe: PathBuf) {
     let _ = std::fs::remove_file(&sock_path);
+    // Keep the enclosing state dir owner-only: this socket exec's argv joined to the sandbox
+    // group with caller-supplied fds, so reaching it is code execution. Directory mode is
+    // defense-in-depth; the real gate is the per-connection peer-uid check below.
+    if let Some(dir) = sock_path.parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let listener = match UnixListener::bind(&sock_path) {
         Ok(l) => l,
         Err(_) => return,
@@ -33,6 +40,11 @@ pub fn serve(sock_path: PathBuf, leader: Arc<AtomicI32>, policy_json: PathBuf, d
             Ok(s) => s,
             Err(_) => continue,
         };
+        // Only honor requests from our own uid. Without this, any local user who can reach
+        // the socket could hand us argv + stdio fds to exec inside the sandbox.
+        if !peer_is_self(&stream) {
+            continue;
+        }
         if let Ok((argv, fds)) = recv_request(&mut stream) {
             let code = spawn_joined(
                 leader.load(Ordering::SeqCst),
@@ -47,6 +59,15 @@ pub fn serve(sock_path: PathBuf, leader: Arc<AtomicI32>, policy_json: PathBuf, d
             let _ = stream.write_all(&code.to_le_bytes());
         }
     }
+}
+
+/// True if the connected peer runs as the same uid as this supervisor. Uses `getpeereid`
+/// (the credentials the kernel recorded at connect time — unforgeable by the peer). A
+/// different uid is refused: the control socket is an exec primitive.
+fn peer_is_self(stream: &UnixStream) -> bool {
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    rc == 0 && uid == unsafe { libc::getuid() }
 }
 
 /// Fork an exec process that joins `leader_pgid`, wires the passed stdio, and
@@ -203,4 +224,21 @@ fn recv_with_fds(sock: RawFd, max_fds: usize) -> Result<(Vec<u8>, Vec<RawFd>)> {
     };
     buf.truncate(n as usize);
     Ok((buf, fds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_is_self_accepts_our_own_uid() {
+        // A socketpair's peer is this same process, so it runs as our uid — the request must
+        // be honored. (The reject path needs a peer of a different uid, which can't be set up
+        // without privileges; getpeereid reading our own uid here is what the gate relies on.)
+        let (a, _b) = UnixStream::pair().expect("socketpair");
+        assert!(
+            peer_is_self(&a),
+            "a same-uid peer (our own socketpair end) must be accepted"
+        );
+    }
 }

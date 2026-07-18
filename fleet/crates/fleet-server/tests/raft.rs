@@ -93,7 +93,7 @@ async fn raft_status_endpoint_reports_the_node() {
         .local_addr()
         .unwrap()
         .port();
-    let router = api::router(rs.clone());
+    let router = api::router(rs.clone(), false);
     tokio::spawn(async move {
         let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
@@ -139,7 +139,7 @@ async fn serve_raft(rs: Arc<RaftStore>, port: u16) {
         .await
         .unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(l, api::router(rs)).await;
+        let _ = axum::serve(l, api::router(rs, false)).await;
     });
 }
 

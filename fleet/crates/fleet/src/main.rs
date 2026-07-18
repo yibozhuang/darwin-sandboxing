@@ -416,7 +416,11 @@ async fn main() -> Result<()> {
                             cfg = cfg.with_ns_token(ns, tok);
                         }
                         _ => {
-                            tracing::warn!(%spec, "ignoring --ns-token (expected namespace:token)")
+                            // Never log the raw value: a malformed `--ns-token` may be a
+                            // bare token (no colon), and logging it would leak the credential.
+                            tracing::warn!(
+                                "ignoring a malformed --ns-token (expected namespace:token)"
+                            )
                         }
                     }
                 }
@@ -455,7 +459,15 @@ async fn main() -> Result<()> {
                 let rs = fleet_server::raft::RaftStore::new(id, data_dir.clone()).await?;
                 let leader_probe = rs.clone();
                 is_leader = Arc::new(move || leader_probe.is_leader());
-                raft_router = Some(fleet_server::raft::api::router(rs.clone()));
+                // Enforce the control-plane client identity on /raft/* whenever mTLS is
+                // configured (a client CA is set): those endpoints apply arbitrary state
+                // and admit voters, so they must not be reachable unauthenticated. Without
+                // mTLS there is no verified identity to check (trusted-network dev mode).
+                let enforce_raft_mtls = tls.as_ref().is_some_and(|t| t.client_ca.is_some());
+                raft_router = Some(fleet_server::raft::api::router(
+                    rs.clone(),
+                    enforce_raft_mtls,
+                ));
                 // Skip bootstrap/join on a restart that already has persisted state.
                 if rs.raft.is_initialized().await.unwrap_or(false) {
                     tracing::info!(id, "resuming from persisted raft state");

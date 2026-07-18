@@ -103,9 +103,18 @@ write App status but must never exec.
   a first-time joiner presents to `POST /api/v1/csr` in place of a bearer token or client
   cert — see that endpoint's row above.
 
-`/healthz`, `/metrics`, `/raft/*`, and `/api/v1/csr` are always open — `/api/v1/csr` does
-its own authorization inline (mTLS self-identity to renew, a join ticket to join for the
-first time), because neither caller fits the bearer-token model everything else uses.
+`/healthz`, `/metrics`, and `/api/v1/csr` are always open to the bearer-token middleware —
+`/api/v1/csr` does its own authorization inline (mTLS self-identity to renew, a join ticket
+to join for the first time), because neither caller fits the bearer-token model everything
+else uses.
+
+`/raft/*` is not bearer-authenticated either, but when the control plane runs with mutual
+TLS (a `--tls-client-ca` is configured) those endpoints require the caller's verified client
+certificate to be the control plane's own identity (`fleet-client`) — a Raft peer presents
+it, anything else (including a plain node certificate) is refused. `/raft/write` applies
+arbitrary state and `/raft/join` admits a voter, so without this gate an unauthenticated
+caller who could reach the port would control cluster state. Without mTLS there is no
+verified identity to check, so `/raft/*` is open (the trusted-network / dev posture).
 
 **`GET /bootstrap`** is also open, by design: it serves the cluster's CA certificate and
 advertised address — public material the server already presents in every TLS handshake. A
