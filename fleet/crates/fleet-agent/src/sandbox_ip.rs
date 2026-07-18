@@ -55,6 +55,28 @@ impl SandboxIp {
         }
     }
 
+    /// Adopt an already-running sandbox's existing IP so a restart doesn't renumber it. The
+    /// allocator is in-memory, so after an agent restart it starts empty; seeding it from what
+    /// the surviving (detached) sandboxes are actually bound to keeps their IP — and thus their
+    /// host alias and reported Service endpoint — stable. No-op if the name or octet is already
+    /// taken. Call before `reconcile`.
+    pub fn seed(&mut self, sandbox: &str, ip: &str) {
+        if self.assigned.contains_key(sandbox) {
+            return;
+        }
+        // Only adopt IPs from this node's subnet; ignore anything else (stale/foreign).
+        if let Some(base) = &self.base {
+            if !ip.starts_with(&format!("{base}.")) {
+                return;
+            }
+        }
+        if let Some(h) = host_octet(ip) {
+            if self.used.insert(h) {
+                self.assigned.insert(sandbox.to_string(), ip.to_string());
+            }
+        }
+    }
+
     pub fn ip(&self, sandbox: &str) -> Option<&String> {
         self.assigned.get(sandbox)
     }
@@ -142,5 +164,34 @@ mod tests {
         let mut a = SandboxIp::new();
         a.reconcile(&set(&["web-0"]));
         assert!(a.ip("web-0").is_none());
+    }
+
+    #[test]
+    fn seed_preserves_running_ip_across_restart() {
+        // A fresh (post-restart) allocator would renumber survivors from the first free octet:
+        // reconciling {ledger-0, open-webui-0, registry-0} alone would give registry-0 `.4`. But
+        // registry-0 is actually bound to `.5` (something that took `.4` is now gone). Seeding
+        // from the survivors' real IPs must keep them put.
+        let mut a = SandboxIp::new();
+        a.set_subnet("100.64.0.0/24");
+        a.seed("ledger-0", "100.64.0.2");
+        a.seed("open-webui-0", "100.64.0.3");
+        a.seed("registry-0", "100.64.0.5");
+        a.reconcile(&set(&["ledger-0", "open-webui-0", "registry-0"]));
+        assert_eq!(a.ip("registry-0"), Some(&"100.64.0.5".to_string()));
+        // A genuinely new sandbox still gets the lowest free octet (`.4`).
+        a.reconcile(&set(&["ledger-0", "open-webui-0", "registry-0", "new-0"]));
+        assert_eq!(a.ip("new-0"), Some(&"100.64.0.4".to_string()));
+    }
+
+    #[test]
+    fn seed_ignores_foreign_subnet_and_duplicates() {
+        let mut a = SandboxIp::new();
+        a.set_subnet("100.64.0.0/24");
+        a.seed("x-0", "100.64.9.9"); // different subnet -> ignored
+        assert!(a.ip("x-0").is_none());
+        a.seed("y-0", "100.64.0.7");
+        a.seed("y-0", "100.64.0.8"); // already assigned -> unchanged
+        assert_eq!(a.ip("y-0"), Some(&"100.64.0.7".to_string()));
     }
 }

@@ -52,6 +52,10 @@ pub struct Running {
     pub app: String,
     pub image: String,
     pub ready: bool,
+    /// The per-sandbox overlay IP this sandbox is actually bound to (its `DSBX_BIND_IP`), if
+    /// any. Lets the agent recover IP assignments after a restart instead of renumbering
+    /// already-running sandboxes.
+    pub ip: Option<String>,
 }
 
 /// What a node runtime must do. `KegRuntime` implements this over keg::instance;
@@ -200,6 +204,15 @@ pub async fn reconcile(
     });
     if let Some(cidr) = &subnet {
         ip.set_subnet(cidr);
+    }
+    // Re-adopt the IPs of sandboxes that are already running (e.g. survived an agent restart:
+    // dsbx double-forks, so they outlive us). The allocator is in-memory and starts empty on
+    // restart; without this it would renumber them to fresh octets, diverging from the IP they
+    // are actually bound to — breaking their host alias and the Service endpoint we report.
+    for r in &running {
+        if let Some(addr) = &r.ip {
+            ip.seed(&r.name, addr);
+        }
     }
     ip.reconcile(&desired.keys().cloned().collect());
     ip.apply();
@@ -481,11 +494,16 @@ impl Runtime for MockRuntime {
     }
     async fn start(&self, spec: &SandboxSpec) -> anyhow::Result<()> {
         self.started.lock().unwrap().push(spec.clone());
+        let ip = spec
+            .env
+            .iter()
+            .find_map(|e| e.strip_prefix("DSBX_BIND_IP=").map(String::from));
         self.running.lock().unwrap().push(Running {
             name: spec.name.clone(),
             app: spec.app.clone(),
             image: spec.image.clone(),
             ready: true,
+            ip,
         });
         Ok(())
     }
