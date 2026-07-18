@@ -32,6 +32,16 @@ impl Health {
         }
     }
 
+    /// Forget a replica's probe state — call when the agent (re)creates its sandbox, so a fresh
+    /// instance starts with a zero failure count and gets the full `failure_threshold` of startup
+    /// grace. Without this, a replica that crash-looped past the threshold (e.g. a since-fixed bad
+    /// config) stays "failing" and is killed on every restart before it can serve one good probe,
+    /// so it never recovers without an agent bounce.
+    pub fn reset(&mut self, replica: &str) {
+        self.fails.remove(replica);
+        self.ready.remove(replica);
+    }
+
     pub fn is_ready(&self, replica: &str) -> bool {
         self.ready.contains(replica)
     }
@@ -101,6 +111,23 @@ mod tests {
 
         h.retain(&BTreeSet::new()); // gone → forgotten
         assert!(!h.is_ready("web-0"));
+    }
+
+    /// A replica that crash-looped past the threshold must get a clean slate when its sandbox is
+    /// recreated — otherwise it's killed on every restart before it can serve a good probe.
+    #[test]
+    fn reset_gives_a_recreated_replica_full_startup_grace() {
+        let mut h = Health::default();
+        h.record("web-0", true); // was ready...
+        h.record("web-0", false);
+        h.record("web-0", false);
+        h.record("web-0", false);
+        assert!(h.failing("web-0", 3), "poisoned: 3 fails hits threshold");
+
+        h.reset("web-0"); // agent recreates the sandbox
+        assert_eq!(h.failures("web-0"), 0, "fresh instance starts at zero");
+        assert!(!h.failing("web-0", 3), "no longer immediately failing");
+        assert!(!h.is_ready("web-0"), "not ready until re-probed");
     }
 
     #[tokio::test]
