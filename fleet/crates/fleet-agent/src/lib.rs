@@ -43,6 +43,61 @@ pub struct SandboxSpec {
     pub mounts: Vec<String>,
     /// Dedicated uid for network isolation (assigned when the App is on a Network).
     pub uid: Option<u32>,
+    /// Allow GPU (Metal) access — from `AppSpec.resources.gpu`.
+    pub gpu: bool,
+    /// Hard memory cap in bytes (`setrlimit`), from `AppSpec.resources.memory`.
+    pub memory: Option<u64>,
+    /// CPU cap as a percent of one core (e.g. 0.5 cores -> 50), from `AppSpec.resources.cpu`.
+    pub cpus: Option<u32>,
+}
+
+impl SandboxSpec {
+    /// A stable fingerprint of the user-controlled spec (image, env, mounts, uid, resources),
+    /// used to detect a spec change and roll the replica — not just an image change.
+    ///
+    /// Call it BEFORE the volatile runtime env (Service endpoints, `DSBX_BIND_IP`) is added:
+    /// those change with cluster state and must never churn a sandbox (the scale model — observed
+    /// state never restarts workloads). It is injected as `FLEET_SPEC_HASH` and echoed back by the
+    /// runtime, so the next reconcile compares it without recomputing from the (now volatile) env.
+    ///
+    /// The hash uses a **fixed** algorithm (FNV-1a over a canonical encoding), NOT
+    /// `DefaultHasher`: `DefaultHasher`'s algorithm is unspecified across Rust releases, so a
+    /// rebuilt agent could compute a different digest for the same spec and mass-restart every
+    /// running replica (each stored hash would suddenly mismatch). This digest must be identical
+    /// for the same spec across every build and machine, forever.
+    fn config_hash(&self) -> String {
+        use std::fmt::Write as _;
+        let mut env: Vec<&String> = self.env.iter().collect();
+        env.sort(); // a mere reordering in the manifest must not force a needless restart
+        let mut mounts: Vec<&String> = self.mounts.iter().collect();
+        mounts.sort();
+        // Field-tagged + newline-delimited so two different specs can't collide by
+        // concatenating to the same bytes (e.g. an env value that looks like a mount path).
+        let mut canon = String::new();
+        let _ = writeln!(canon, "image\t{}", self.image);
+        for e in env {
+            let _ = writeln!(canon, "env\t{e}");
+        }
+        for m in mounts {
+            let _ = writeln!(canon, "mount\t{m}");
+        }
+        let _ = writeln!(canon, "uid\t{:?}", self.uid);
+        let _ = writeln!(canon, "gpu\t{}", self.gpu);
+        let _ = writeln!(canon, "memory\t{:?}", self.memory);
+        let _ = writeln!(canon, "cpus\t{:?}", self.cpus);
+        format!("{:016x}", fnv1a64(canon.as_bytes()))
+    }
+}
+
+/// FNV-1a (64-bit): a small, fixed, well-known hash. Used instead of `DefaultHasher` because
+/// its result must be byte-for-byte stable across agent builds (see [`SandboxSpec::config_hash`]).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 /// A sandbox the runtime currently has on this node.
@@ -56,6 +111,11 @@ pub struct Running {
     /// any. Lets the agent recover IP assignments after a restart instead of renumbering
     /// already-running sandboxes.
     pub ip: Option<String>,
+    /// The `FLEET_SPEC_HASH` the sandbox was created with (see [`SandboxSpec::config_hash`]),
+    /// echoed back by the runtime so reconcile can roll the replica on ANY spec change, not
+    /// just an image change. `None` for sandboxes created before hashing (they fall back to
+    /// the image comparison, so an upgrade doesn't mass-restart them).
+    pub spec_hash: Option<String>,
 }
 
 /// What a node runtime must do. `KegRuntime` implements this over keg::instance;
@@ -121,6 +181,7 @@ pub async fn reconcile(
 
     // Replicas the scheduler assigned to this node -> how to run them.
     let mut desired: BTreeMap<String, SandboxSpec> = BTreeMap::new();
+    let mut desired_hash: BTreeMap<String, String> = BTreeMap::new();
     let mut app_probes: BTreeMap<String, fleet_api::kinds::Probe> = BTreeMap::new();
     let mut app_max_unavail: BTreeMap<String, u32> = BTreeMap::new();
     for app in &apps.items {
@@ -143,6 +204,10 @@ pub async fn reconcile(
                 env: spec.env.clone(),
                 mounts: Vec::new(),
                 uid: None,
+                gpu: spec.resources.gpu,
+                memory: spec.resources.memory,
+                // AppSpec.resources.cpu is in cores; RunOpts.cpus is percent of one core.
+                cpus: spec.resources.cpu.map(|c| (c * 100.0).round() as u32),
             };
             // Give each replica its identity: FLEET_REPLICA=<app>-<i>, FLEET_APP=<app>.
             sb.env.push(format!("FLEET_REPLICA={replica}"));
@@ -161,6 +226,12 @@ pub async fn reconcile(
                     }
                 }
             }
+            // Fingerprint the user-facing spec now, before the volatile runtime env (Service
+            // endpoints, DSBX_BIND_IP) is added below, and carry it as FLEET_SPEC_HASH so
+            // reconcile rolls the replica on ANY spec change, not just an image change.
+            let hash = sb.config_hash();
+            sb.env.push(format!("FLEET_SPEC_HASH={hash}"));
+            desired_hash.insert(replica.clone(), hash);
             desired.insert(replica.clone(), sb);
         }
     }
@@ -297,9 +368,22 @@ pub async fn reconcile(
     // replicas down at once. Health-gated — a replica counts as available only when
     // running AND ready, so a bad image can't take every replica down.
     let running_names: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
+    // A replica is outdated when its image OR any other spec field changed. The image is
+    // compared directly; everything else via the config-hash the runtime echoes back. A
+    // sandbox created before hashing reports no hash — it falls back to the image check, so
+    // upgrading the agent doesn't mass-restart already-running replicas.
+    let needs_recreate = |r: &Running| match desired.get(&r.name) {
+        None => false,
+        Some(d) => {
+            d.image != r.image
+                || r.spec_hash
+                    .as_ref()
+                    .is_some_and(|h| desired_hash.get(&r.name) != Some(h))
+        }
+    };
     let outdated_apps: BTreeSet<String> = running
         .iter()
-        .filter(|r| desired.get(&r.name).is_some_and(|d| d.image != r.image))
+        .filter(|r| needs_recreate(r))
         .map(|r| r.app.clone())
         .collect();
     for app in &outdated_apps {
@@ -317,7 +401,7 @@ pub async fn reconcile(
             if &r.app != app || unavailable >= budget {
                 continue;
             }
-            if desired.get(&r.name).is_some_and(|d| d.image != r.image) {
+            if needs_recreate(r) {
                 rt.stop(&r.name).await?;
                 unavailable += 1;
                 actions += 1;
@@ -498,12 +582,17 @@ impl Runtime for MockRuntime {
             .env
             .iter()
             .find_map(|e| e.strip_prefix("DSBX_BIND_IP=").map(String::from));
+        let spec_hash = spec
+            .env
+            .iter()
+            .find_map(|e| e.strip_prefix("FLEET_SPEC_HASH=").map(String::from));
         self.running.lock().unwrap().push(Running {
             name: spec.name.clone(),
             app: spec.app.clone(),
             image: spec.image.clone(),
             ready: true,
             ip,
+            spec_hash,
         });
         Ok(())
     }
@@ -792,6 +881,218 @@ mod tests {
             imgs.iter().all(|i| i == "web:2"),
             "all replicas updated to web:2"
         );
+    }
+
+    /// Place a single-replica App on `node` with an explicit image + env (for spec-change tests).
+    async fn place_app_env(
+        store: &Arc<dyn Store>,
+        name: &str,
+        node: &str,
+        image: &str,
+        env: Vec<String>,
+    ) {
+        let placement: BTreeMap<String, String> = [(format!("{name}-0"), node.to_string())]
+            .into_iter()
+            .collect();
+        let mut obj = Object::new("App", name).with_spec(&AppSpec {
+            image: image.into(),
+            replicas: 1,
+            env,
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": placement });
+        if let Ok(mut cur) = store.get("App", "default", name).await {
+            cur.spec = obj.spec;
+            cur.status = obj.status;
+            store.update(cur).await.unwrap();
+        } else {
+            store.create(obj).await.unwrap();
+        }
+    }
+
+    /// A non-image spec change (here: env) must ALSO roll the replica — reconcile compares a
+    /// config-hash, not just the image. Regression test for env changes being silently ignored
+    /// on already-running replicas.
+    #[tokio::test]
+    async fn env_change_rolls_the_replica() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let rt = MockRuntime::default();
+        ensure_node(&store, "node-a").await;
+        place_app_env(&store, "web", "node-a", "web:1", vec!["FOO=1".into()]).await;
+
+        let mut ip = SandboxIp::new();
+        let mut hp = health::Health::default();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.list().await.len(), 1);
+        let starts_before = rt.started.lock().unwrap().len();
+
+        // Change ONLY the env, keeping the same image.
+        place_app_env(&store, "web", "node-a", "web:1", vec!["FOO=2".into()]).await;
+        // Converges over a couple of reconciles: stop the outdated replica one tick, recreate
+        // it (with the new env) the next.
+        for _ in 0..4 {
+            reconcile(
+                &store,
+                &rt,
+                "node-a",
+                &mut ip,
+                &mut NetPolicy::new(),
+                &mut hp,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rt.list().await.len(), 1, "replica back up after the roll");
+        let started = rt.started.lock().unwrap();
+        assert!(
+            started.len() > starts_before,
+            "replica was recreated for the new spec"
+        );
+        assert!(
+            started.last().unwrap().env.iter().any(|e| e == "FOO=2"),
+            "recreated with the new env: {:?}",
+            started.last().unwrap().env
+        );
+    }
+
+    /// A resources change (here: GPU + memory) must both **roll** the replica and actually
+    /// **reach** the sandbox — resources are part of the spec fingerprint, and they now flow
+    /// into the runtime (previously `RunOpts` ignored them, so a resources change did nothing).
+    /// Set a single-replica App on `node` with the given image + resources.
+    async fn place_app_res(
+        store: &Arc<dyn Store>,
+        name: &str,
+        node: &str,
+        image: &str,
+        resources: fleet_api::kinds::Resources,
+    ) {
+        let placement: BTreeMap<String, String> = [(format!("{name}-0"), node.to_string())]
+            .into_iter()
+            .collect();
+        let mut obj = Object::new("App", name).with_spec(&AppSpec {
+            image: image.into(),
+            replicas: 1,
+            resources,
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": placement });
+        if let Ok(mut cur) = store.get("App", "default", name).await {
+            cur.spec = obj.spec;
+            cur.status = obj.status;
+            store.update(cur).await.unwrap();
+        } else {
+            store.create(obj).await.unwrap();
+        }
+    }
+
+    /// The config-hash MUST be byte-for-byte identical across agent builds — otherwise an
+    /// upgrade recomputes every replica's fingerprint, mismatches the stored `FLEET_SPEC_HASH`,
+    /// and rolls the entire fleet for no reason. This pins the digest of a fixed spec: a change
+    /// here means the encoding or algorithm moved, which would restart every running workload on
+    /// rollout. Update the golden value ONLY as a deliberate, documented migration.
+    #[test]
+    fn config_hash_is_pinned_and_stable_across_builds() {
+        let sb = SandboxSpec {
+            name: "web-0".into(),
+            app: "web".into(),
+            namespace: "default".into(),
+            image: "web:1".into(),
+            env: vec!["B=2".into(), "A=1".into()],
+            mounts: vec!["/data".into()],
+            uid: Some(501),
+            gpu: true,
+            memory: Some(1073741824),
+            cpus: Some(150),
+        };
+        assert_eq!(
+            sb.config_hash(),
+            "23ea2075f93ce34b",
+            "the spec fingerprint changed — on upgrade this would mass-restart every running \
+             replica; only change this golden value as a deliberate migration"
+        );
+        // Identity fields (name/app/namespace) are not part of the fingerprint, so two
+        // replicas of the same spec fingerprint identically.
+        let mut other = sb.clone();
+        other.name = "web-9".into();
+        other.namespace = "prod".into();
+        assert_eq!(other.config_hash(), sb.config_hash());
+    }
+
+    /// A resources change (here: GPU + memory + cpu) must both **roll** the replica and
+    /// actually **reach** the sandbox — resources are part of the spec fingerprint, and they
+    /// now flow into the runtime (previously `RunOpts` ignored them, so a resources change
+    /// silently did nothing).
+    #[tokio::test]
+    async fn resources_change_rolls_the_replica_and_reaches_the_runtime() {
+        use fleet_api::kinds::Resources;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let rt = MockRuntime::default();
+        ensure_node(&store, "node-a").await;
+        let mut ip = SandboxIp::new();
+        let mut hp = health::Health::default();
+
+        place_app_res(&store, "web", "node-a", "web:1", Resources::default()).await;
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.list().await.len(), 1);
+        let before = rt.started.lock().unwrap().len();
+        assert!(
+            !rt.started.lock().unwrap().last().unwrap().gpu,
+            "first sandbox ran with no GPU"
+        );
+
+        // Ask for a GPU + memory cap + CPU, same image.
+        place_app_res(
+            &store,
+            "web",
+            "node-a",
+            "web:1",
+            Resources {
+                gpu: true,
+                memory: Some(2 << 30),
+                cpu: Some(1.5),
+            },
+        )
+        .await;
+        for _ in 0..4 {
+            reconcile(
+                &store,
+                &rt,
+                "node-a",
+                &mut ip,
+                &mut NetPolicy::new(),
+                &mut hp,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rt.list().await.len(), 1, "replica back up after the roll");
+        let started = rt.started.lock().unwrap();
+        assert!(
+            started.len() > before,
+            "the resources change rolled the replica"
+        );
+        let last = started.last().unwrap();
+        assert!(last.gpu, "the recreated sandbox got the GPU");
+        assert_eq!(last.memory, Some(2 << 30), "and the memory cap");
+        assert_eq!(last.cpus, Some(150), "cores -> percent-of-one-core");
     }
 
     #[tokio::test]

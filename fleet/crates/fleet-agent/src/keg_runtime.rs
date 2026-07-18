@@ -89,12 +89,20 @@ impl Runtime for KegRuntime {
                         .env
                         .iter()
                         .find_map(|e| e.strip_prefix("DSBX_BIND_IP=").map(String::from));
+                    // The spec fingerprint it was created with, so reconcile can tell when the
+                    // App's spec changed and roll this replica (see SandboxSpec::config_hash).
+                    let spec_hash = i
+                        .opts
+                        .env
+                        .iter()
+                        .find_map(|e| e.strip_prefix("FLEET_SPEC_HASH=").map(String::from));
                     Some(Running {
                         app,
                         name: i.name,
                         image: i.image,
                         ready: true,
                         ip,
+                        spec_hash,
                     })
                 })
                 .collect()
@@ -111,6 +119,9 @@ impl Runtime for KegRuntime {
                 env: s.env.clone(),
                 mounts: s.mounts.clone(),
                 uid: s.uid,
+                gpu: s.gpu,
+                memory: s.memory,
+                cpus: s.cpus,
                 ..Default::default()
             };
             // start() only runs for a replica that isn't already alive. Restart in place from
