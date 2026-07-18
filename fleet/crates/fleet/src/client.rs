@@ -68,6 +68,31 @@ impl Client {
 
     /// `get <kind> [name]` — one object or a list, as a table.
     pub fn get(&self, kind: &str, name: Option<&str>, ns: &str) -> Result<()> {
+        // `replicas` is a client-side view, not a stored kind: it flattens each App's
+        // status.placement (replica -> node) into one row per replica, so you can see
+        // where each replica landed. `fleet get replicas [app]` narrows to one App. This
+        // is the same placement map the apiserver uses to proxy `logs`/`exec`, so it
+        // always reflects where a replica actually runs.
+        if matches!(kind.to_ascii_lowercase().as_str(), "replica" | "replicas") {
+            let apps = match name {
+                Some(app) => vec![self
+                    .agent
+                    .get(&self.item_url("apps", ns, app))
+                    .call()
+                    .map_err(nice)?
+                    .into_json::<Object>()?],
+                None => {
+                    self.agent
+                        .get(&format!("{}/api/v1/apps?namespace={ns}", self.base))
+                        .call()
+                        .map_err(nice)?
+                        .into_json::<List>()?
+                        .items
+                }
+            };
+            print!("{}", render_replicas(&apps));
+            return Ok(());
+        }
         let plural = Self::plural(kind)?;
         let canon = resolve(kind).unwrap().kind;
         let items = match name {
@@ -414,6 +439,47 @@ fn nice(e: ureq::Error) -> anyhow::Error {
 
 fn print_table(kind: &str, items: &[Object]) {
     print!("{}", render_table(kind, items));
+}
+
+/// Render `get replicas` — one row per placed replica (pure, testable).
+///
+/// Flattens each App's `status.placement` (replica -> node). That map is the source of
+/// truth the scheduler writes and the apiserver reads to proxy `logs`/`exec`, so a row
+/// here is exactly where that replica runs. Rows are sorted by (app, replica) so an App's
+/// replicas stay together and the order is stable.
+pub fn render_replicas(apps: &[Object]) -> String {
+    use std::fmt::Write as _;
+    // (app, replica, node, image) — app first so sorting groups an App's replicas together.
+    let mut rows: Vec<(String, String, String, String)> = Vec::new();
+    for a in apps {
+        let image = a
+            .spec
+            .get("image")
+            .and_then(|v| v.as_str())
+            .unwrap_or("-")
+            .to_string();
+        if let Some(placement) = a.status.get("placement").and_then(|v| v.as_object()) {
+            for (replica, node) in placement {
+                rows.push((
+                    a.metadata.name.clone(),
+                    replica.clone(),
+                    node.as_str().unwrap_or("-").to_string(),
+                    image.clone(),
+                ));
+            }
+        }
+    }
+    let mut out = String::new();
+    if rows.is_empty() {
+        let _ = writeln!(out, "No replicas found.");
+        return out;
+    }
+    rows.sort();
+    let _ = writeln!(out, "{:<24} {:<16} {:<20} IMAGE", "REPLICA", "APP", "NODE");
+    for (app, replica, node, image) in rows {
+        let _ = writeln!(out, "{replica:<24} {app:<16} {node:<20} {image}");
+    }
+    out
 }
 
 /// Render the `get` table for a kind (pure — testable).
@@ -840,6 +906,38 @@ mod tests {
         o.spec = spec;
         o.status = status;
         o
+    }
+
+    #[test]
+    fn renders_replicas_across_apps_grouped_and_sorted() {
+        let mut web = Object::new("App", "web");
+        web.spec = serde_json::json!({ "image": "web:2" });
+        web.status = serde_json::json!({
+            "placement": { "web-1": "node-b", "web-0": "node-a" }
+        });
+        let mut api = Object::new("App", "api");
+        api.spec = serde_json::json!({ "image": "api:1" });
+        api.status = serde_json::json!({ "placement": { "api-0": "node-a" } });
+
+        let out = render_replicas(&[web, api]);
+        // Header + one row per replica.
+        assert!(out.contains("REPLICA") && out.contains("NODE"));
+        assert!(out.contains("web-0") && out.contains("node-a"));
+        assert!(out.contains("web-1") && out.contains("node-b"));
+        assert!(out.contains("api-0"));
+        // Sorted by (app, replica): api before web, and web-0 before web-1.
+        let pos = |s: &str| out.find(s).unwrap();
+        assert!(pos("api-0") < pos("web-0"), "apps grouped/sorted");
+        assert!(
+            pos("web-0") < pos("web-1"),
+            "replicas ordered within an app"
+        );
+        // The image rides along as context.
+        assert!(out.contains("web:2") && out.contains("api:1"));
+
+        // An App with no placement yet contributes no rows.
+        let pending = Object::new("App", "pending");
+        assert!(render_replicas(&[pending]).contains("No replicas found"));
     }
 
     #[test]

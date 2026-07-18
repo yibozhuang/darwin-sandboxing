@@ -523,6 +523,35 @@ pub fn human(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    /// A local oci-layout carries its own manifest digest in `index.json`; `resolve_digest`
+    /// must report *that* digest (not consult the registry), so unpacking a local layout is
+    /// deterministic and offline. This is the branch that runs before any network call.
+    #[test]
+    fn resolve_digest_reads_a_local_oci_layouts_recorded_digest() {
+        let layout = std::env::temp_dir().join(format!("keg-layout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&layout);
+        std::fs::create_dir_all(&layout).unwrap();
+        let want = format!("sha256:{}", "c".repeat(64));
+        std::fs::write(
+            layout.join("oci-layout"),
+            r#"{"imageLayoutVersion":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            layout.join("index.json"),
+            serde_json::json!({ "manifests": [ { "digest": want } ] }).to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_digest(layout.to_str().unwrap()).as_deref(),
+            Some(want.as_str()),
+            "a local layout must resolve to its recorded digest, no registry involved"
+        );
+
+        let _ = std::fs::remove_dir_all(&layout);
+    }
+
     #[test]
     fn expand_and_override_policy() {
         let bundle = std::env::temp_dir().join(format!("keg-rt-{}", std::process::id()));

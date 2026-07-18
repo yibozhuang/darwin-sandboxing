@@ -201,3 +201,179 @@ async fn exec(
     .await
     .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::{Json, Path, State};
+    use fleet_api::MemoryStore;
+
+    fn state(store: Arc<dyn Store>) -> ProxyState {
+        ProxyState {
+            store,
+            node_token: None,
+            client_tls: None,
+        }
+    }
+
+    async fn app_with_placement(store: &Arc<dyn Store>, name: &str, placement: &[(&str, &str)]) {
+        let mut a = Object::new("App", name);
+        let map: BTreeMap<String, String> = placement
+            .iter()
+            .map(|(r, n)| (r.to_string(), n.to_string()))
+            .collect();
+        a.status = serde_json::json!({ "placement": map });
+        store.create(a).await.unwrap();
+    }
+
+    async fn node_with_address(store: &Arc<dyn Store>, name: &str, address: Option<&str>) {
+        let mut n = Object::new("Node", name);
+        n.status = match address {
+            Some(a) => serde_json::json!({ "address": a }),
+            None => serde_json::json!({ "ready": true }),
+        };
+        store.create(n).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn placement_resolves_reads_and_missing_apps() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        app_with_placement(&store, "web", &[("web-0", "node-a"), ("web-1", "node-b")]).await;
+        let st = state(store.clone());
+
+        let pl = placement(&st, "default", "web").await.unwrap();
+        assert_eq!(pl.get("web-0").map(String::as_str), Some("node-a"));
+        assert_eq!(pl.get("web-1").map(String::as_str), Some("node-b"));
+
+        // A missing App is a 404, not a panic.
+        let err = placement(&st, "default", "ghost").await.unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // An App with no placement yet resolves to an empty map (nothing scheduled).
+        let mut bare = Object::new("App", "pending");
+        bare.status = serde_json::json!({ "replicas": 1 });
+        store.create(bare).await.unwrap();
+        assert!(placement(&st, "default", "pending")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_address_reports_missing_node_and_missing_address() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_with_address(&store, "node-a", Some("https://node-a:9000")).await;
+        node_with_address(&store, "node-b", None).await;
+        let st = state(store);
+
+        assert_eq!(
+            node_address(&st, "node-a").await.unwrap(),
+            "https://node-a:9000"
+        );
+        // Registered but hasn't advertised an address yet -> 503, a distinct, retryable state.
+        assert_eq!(
+            node_address(&st, "node-b").await.unwrap_err().0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // Not a node at all -> 404.
+        assert_eq!(
+            node_address(&st, "ghost").await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn client_tls_config_loads_a_real_pki_and_rejects_junk() {
+        let dir = std::env::temp_dir().join(format!("proxy-tls-{}", uuid::Uuid::new_v4()));
+        crate::tls::gen_certs(&dir, &["localhost".into()]).unwrap();
+        let good = ClientTls {
+            ca: dir.join("ca.pem"),
+            cert: dir.join("client.pem"),
+            key: dir.join("client-key.pem"),
+        };
+        assert!(
+            client_tls_config(&good).is_some(),
+            "a real cluster PKI must load"
+        );
+
+        // Missing files -> None (the caller then simply fails the handshake, loudly).
+        let bad = ClientTls {
+            ca: dir.join("nope.pem"),
+            cert: dir.join("nope.pem"),
+            key: dir.join("nope.pem"),
+        };
+        assert!(client_tls_config(&bad).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_builds_for_both_schemes_and_credentials() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        // No token, plain http: a bare agent.
+        let _ = agent(&state(store.clone()), "http://node-a:1");
+        // With a node token (the dev-agent path) it still builds.
+        let mut st = state(store);
+        st.node_token = Some("flt_node_x".into());
+        let _ = agent(&st, "http://node-a:1");
+        // https with no client_tls configured still builds (it will just fail the mTLS
+        // handshake at call time, which is the intended clear failure, not a panic here).
+        let _ = agent(&st, "https://node-a:1");
+    }
+
+    #[tokio::test]
+    async fn logs_handle_no_replicas_and_unreachable_nodes_gracefully() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        // No placement -> a friendly message, not an error.
+        let mut idle = Object::new("App", "idle");
+        idle.status = serde_json::json!({ "replicas": 0 });
+        store.create(idle).await.unwrap();
+        let st = state(store.clone());
+        let out = logs(State(st.clone()), Path(("default".into(), "idle".into())))
+            .await
+            .unwrap();
+        assert!(out.contains("no running replicas"));
+
+        // Placed on a node with an unreachable address: the replica is labelled and the
+        // failure is reported inline rather than failing the whole request.
+        app_with_placement(&store, "web", &[("web-0", "node-a")]).await;
+        // 127.0.0.1:1 refuses instantly — no network wait.
+        node_with_address(&store, "node-a", Some("http://127.0.0.1:1")).await;
+        let out = logs(State(st), Path(("default".into(), "web".into())))
+            .await
+            .unwrap();
+        assert!(out.contains("web-0"), "each replica is labelled: {out}");
+    }
+
+    #[tokio::test]
+    async fn exec_rejects_empty_command_and_no_replicas() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        app_with_placement(&store, "web", &[]).await; // scheduled nowhere
+        let st = state(store);
+
+        // Empty command is a client error before any node is contacted.
+        let err = exec(
+            State(st.clone()),
+            Path(("default".into(), "web".into())),
+            Json(vec![]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // A real command but nowhere to run it -> 503.
+        let err = exec(
+            State(st),
+            Path(("default".into(), "web".into())),
+            Json(vec!["echo".into()]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn router_builds() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let _ = router(state(store));
+    }
+}

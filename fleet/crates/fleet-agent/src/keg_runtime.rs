@@ -31,17 +31,41 @@ fn dsbx_state_root() -> std::path::PathBuf {
         })
 }
 
-/// Is the sandbox's process actually alive? Reads dsbx's own state file (no subprocess);
-/// a missing file or an `exited`/`stopped` status counts as not alive.
+/// Is the sandbox actually alive? Reads dsbx's own state file (no subprocess).
 fn is_alive(name: &str) -> bool {
-    let path = dsbx_state_root().join(name).join("state.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
+    is_alive_at(&dsbx_state_root(), name)
+}
+
+/// Liveness for the sandbox `name` whose state lives under `root` — split out so it's
+/// testable without touching the process-wide `DSBX_ROOT`.
+///
+/// The `status` string alone cannot be trusted: on a hard crash or node reboot the
+/// supervisor dies before it can rewrite `"running"` -> `"exited"`, so a dead sandbox's
+/// file still says `"running"`. If we believed it, reconcile would count that replica as
+/// live and never recreate it — the workload would stay down after a reboot.
+///
+/// So we also confirm the **supervisor** is really there. The supervisor is the process
+/// that keeps a sandbox alive (it restarts a crashed child) and is reparented to launchd,
+/// so it survives a `fleet-agent` restart but *not* a reboot — exactly the signal that
+/// distinguishes "agent bounced, sandbox fine" from "node rebooted, sandbox gone". We
+/// check its pid directly (`kill(pid, 0)`), the same reconciliation `dsbx state` does via
+/// `State::effective_status`, without spawning a `dsbx state` per sandbox.
+fn is_alive_at(root: &std::path::Path, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(root.join(name).join("state.json")) else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string))
-        .is_some_and(|s| matches!(s.as_str(), "running" | "created" | "paused"))
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+    if !matches!(status, "running" | "created" | "paused") {
+        return false;
+    }
+    let supervisor_pid = v
+        .get("supervisor_pid")
+        .and_then(|p| p.as_i64())
+        .unwrap_or(0);
+    supervisor_pid > 0 && unsafe { libc::kill(supervisor_pid as libc::pid_t, 0) == 0 }
 }
 
 #[async_trait]
@@ -139,7 +163,7 @@ impl Runtime for KegRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::app_of;
+    use super::{app_of, is_alive_at};
 
     #[test]
     fn parses_app_from_replica_name() {
@@ -147,5 +171,65 @@ mod tests {
         assert_eq!(app_of("my-api-12").as_deref(), Some("my-api"));
         assert_eq!(app_of("noindex"), None);
         assert_eq!(app_of("trailing-"), None);
+    }
+
+    /// Write a `state.json` for `name` under `root`, mimicking dsbx.
+    fn write_state(root: &std::path::Path, name: &str, status: &str, supervisor_pid: i64) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::json!({
+                "id": name,
+                "status": status,
+                "pid": supervisor_pid + 1,
+                "supervisor_pid": supervisor_pid,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// Liveness must come from the supervisor actually running, not the stored status
+    /// string — otherwise a sandbox left "running" by a hard reboot reads as alive forever
+    /// and reconcile never recreates it.
+    #[test]
+    fn liveness_requires_the_supervisor_to_actually_be_running() {
+        let root = std::env::temp_dir().join(format!("kegrt-{}", uuid::Uuid::new_v4()));
+        // Our own pid is definitely alive; a huge pid definitely isn't.
+        let alive_pid = std::process::id() as i64;
+        let dead_pid = i32::MAX as i64;
+
+        // A live supervisor + a live-ish status: alive. (The agent-restart / running case.)
+        write_state(&root, "chat-0", "running", alive_pid);
+        assert!(
+            is_alive_at(&root, "chat-0"),
+            "running + live supervisor is alive"
+        );
+
+        // THE REBOOT CASE: the file still says "running" but the supervisor is gone. This is
+        // exactly the stale record a crash/reboot leaves behind — it must read as dead so
+        // reconcile recreates the replica.
+        write_state(&root, "chat-1", "running", dead_pid);
+        assert!(
+            !is_alive_at(&root, "chat-1"),
+            "a 'running' record whose supervisor is gone must read as dead"
+        );
+
+        // created / paused with a live supervisor are alive; an exited one never is.
+        write_state(&root, "chat-2", "created", alive_pid);
+        assert!(is_alive_at(&root, "chat-2"));
+        write_state(&root, "chat-3", "paused", alive_pid);
+        assert!(is_alive_at(&root, "chat-3"));
+        write_state(&root, "chat-4", "exited", alive_pid);
+        assert!(
+            !is_alive_at(&root, "chat-4"),
+            "an exited sandbox is not alive"
+        );
+
+        // No state file at all (never created / pruned) is not alive.
+        assert!(!is_alive_at(&root, "nonexistent"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

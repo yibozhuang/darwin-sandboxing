@@ -480,6 +480,13 @@ fn with_liveness(mut o: Object, live: &liveness::Liveness) -> Object {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             o.status["heartbeat_age_secs"] = serde_json::json!(now.saturating_sub(b.last_seen));
+            // The live sandbox count also comes from the heartbeat, not the store: per the
+            // scale model the agent never writes it durably (that would be a write per
+            // sandbox churn across every node). The stored `sandbox_count` is only the 0
+            // stamped at registration, so overlay the live value here at read time, exactly
+            // like the age above — otherwise `fleet get nodes` reports 0 sandboxes on a node
+            // that is actually running some.
+            o.status["sandbox_count"] = serde_json::json!(b.sandbox_count);
         }
     }
     o
@@ -1125,8 +1132,21 @@ mod tests {
             Some(1_000_000)
         );
 
-        // Once it beats, the age is fresh — despite the ancient registration time.
-        live.record("alpha", 0, Default::default(), Default::default());
+        // A stored Node's sandbox_count is only the 0 stamped at registration; the live
+        // value never reaches the store, so before any heartbeat it stays 0.
+        node.status = serde_json::json!({ "ready": true, "sandbox_count": 0 });
+        assert_eq!(
+            with_liveness(node.clone(), &live)
+                .status
+                .get("sandbox_count")
+                .and_then(|v| v.as_u64()),
+            Some(0),
+            "no heartbeat yet: the registration count stands"
+        );
+
+        // Once it beats, the age is fresh — despite the ancient registration time — and the
+        // live sandbox count is overlaid over the stale registration 0.
+        live.record("alpha", 3, Default::default(), Default::default());
         let fresh = with_liveness(node.clone(), &live);
         let age = fresh
             .status
@@ -1134,6 +1154,11 @@ mod tests {
             .and_then(|v| v.as_u64())
             .expect("a node that just beat must report an age");
         assert!(age < 5, "just-beat node should be ~0s old, got {age}s");
+        assert_eq!(
+            fresh.status.get("sandbox_count").and_then(|v| v.as_u64()),
+            Some(3),
+            "the live sandbox count from the heartbeat must be surfaced, not the stored 0"
+        );
 
         // Only Nodes get enriched — this is Node liveness, not a general field.
         let app = Object::new("App", "web");
