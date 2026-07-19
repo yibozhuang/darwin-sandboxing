@@ -301,7 +301,7 @@ fn inspect(name: &str) -> Result<()> {
     let (layout, digest) = runtime::resolve_image(name)?;
     println!("image {name}");
     println!("  manifest {digest}");
-    if let Some(c) = image::extract_file(&layout, &digest, "config.json")? {
+    if let Some(c) = image::read_effective_file(&layout, &digest, "config.json")? {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&c) {
             if let Some(ann) = v["annotations"].as_object() {
                 for (k, val) in ann.iter().filter(|(k, _)| !k.starts_with("org.dsbx")) {
@@ -310,7 +310,7 @@ fn inspect(name: &str) -> Result<()> {
             }
         }
     }
-    if let Some(p) = image::extract_file(&layout, &digest, "policy.toml")? {
+    if let Some(p) = image::read_effective_file(&layout, &digest, "policy.toml")? {
         println!("  policy:");
         for line in String::from_utf8_lossy(&p).lines() {
             println!("    {line}");

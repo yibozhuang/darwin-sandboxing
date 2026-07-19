@@ -114,11 +114,50 @@ pub struct Client {
     plaintext: bool,
 }
 
+/// The bare host of a `host[:port]` authority or a full URL — no scheme, port, or path.
+/// Used for EXACT host comparison so a look-alike name (`localhost.attacker.com`) can't
+/// pass a loopback/same-host check by prefix. Handles bracketed (`[::1]:5000`) and bare
+/// (`::1`) IPv6 as well as `host:port`.
+fn host_of(s: &str) -> &str {
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    let s = s.split('/').next().unwrap_or(s); // drop any path
+                                              // Bracketed IPv6: `[host]` or `[host]:port` ONLY. Reject trailing junk after `]`
+                                              // (e.g. `[::1]evil.com`), else a look-alike would resolve to the inner host and
+                                              // masquerade as loopback. On anything malformed return `s` (won't match loopback).
+    if let Some(rest) = s.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, after))
+                if after.is_empty()
+                    || (after.starts_with(':')
+                        && after[1..].bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                host
+            }
+            _ => s,
+        };
+    }
+    match s.rsplit_once(':') {
+        // Strip a trailing `:port` (all-digits) — but only when the remaining host has no
+        // other colon, so a bare IPv6 like `::1` (multiple colons, no port) stays intact.
+        Some((h, p))
+            if !h.is_empty() && !h.contains(':') && p.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
+        _ => s,
+    }
+}
+
+fn is_loopback_host(h: &str) -> bool {
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 /// Plain HTTP for loopback, or a registry marked `insecure` in the config; HTTPS otherwise.
 fn is_plaintext_registry(registry: &str) -> bool {
-    registry.starts_with("localhost")
-        || registry.starts_with("127.0.0.1")
-        || crate::config::is_insecure(registry)
+    is_loopback_host(host_of(registry)) || crate::config::is_insecure(registry)
 }
 
 impl Client {
@@ -127,8 +166,12 @@ impl Client {
         let plaintext = is_plaintext_registry(&reference.registry);
         let scheme = if plaintext { "http" } else { "https" };
         Client {
+            // Per-phase, not a whole-call deadline: a multi-GB layer streams for minutes and
+            // an overall timeout kills it mid-download however healthy the transfer is.
             agent: ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(60))
+                .timeout_connect(std::time::Duration::from_secs(10))
+                .timeout_read(std::time::Duration::from_secs(60))
+                .timeout_write(std::time::Duration::from_secs(60))
                 .build(),
             base: format!("{scheme}://{}", reference.registry),
             registry: reference.registry.clone(),
@@ -318,10 +361,16 @@ fn read_body(resp: ureq::Response, max: u64) -> Result<Vec<u8>> {
 /// on this same registry when it's marked insecure. Blocks a hostile registry from steering
 /// credentials to a plaintext host of its choosing.
 fn realm_is_safe(realm: &str, registry: &str, plaintext: bool) -> bool {
-    realm.starts_with("https://")
-        || realm.starts_with("http://localhost")
-        || realm.starts_with("http://127.0.0.1")
-        || (plaintext && realm.starts_with(&format!("http://{registry}")))
+    if realm.starts_with("https://") {
+        return true;
+    }
+    if !realm.starts_with("http://") {
+        return false; // unknown scheme — refuse to send credentials
+    }
+    // Exact host match, never a prefix: `http://localhost.attacker.com/...` is NOT
+    // loopback, and a hostile registry can't steer creds to a look-alike of itself.
+    let rh = host_of(realm);
+    is_loopback_host(rh) || (plaintext && rh == host_of(registry))
 }
 
 /// If `reference` is a `sha256:` digest, verify `data` hashes to it. A tag reference (no
@@ -441,6 +490,23 @@ mod tests {
         // The attack this blocks: a challenge steering Basic creds to a plaintext host.
         assert!(!realm_is_safe("http://evil.example.io/token", reg, false));
         assert!(!realm_is_safe("http://10.0.0.5/token", reg, false));
+        // Look-alike hosts must NOT pass as loopback by prefix match.
+        assert!(!realm_is_safe(
+            "http://localhost.attacker.com/token",
+            reg,
+            false
+        ));
+        assert!(!realm_is_safe(
+            "http://127.0.0.1.attacker.com/token",
+            reg,
+            false
+        ));
+        // Same-host allowance is exact, not a prefix of the registry authority.
+        assert!(!realm_is_safe(
+            "http://registry.internal:5000.evil.com/token",
+            "registry.internal:5000",
+            true
+        ));
     }
 
     #[test]
@@ -469,5 +535,23 @@ mod tests {
     fn loopback_is_plaintext_without_any_config() {
         assert!(is_plaintext_registry("127.0.0.1:15001"));
         assert!(is_plaintext_registry("localhost:5000"));
+        // A look-alike host is NOT loopback (prefix match would wrongly downgrade to HTTP).
+        assert!(!is_plaintext_registry("localhost.attacker.com:5000"));
+        assert!(!is_plaintext_registry("127.0.0.1.attacker.com"));
+        // IPv6 loopback, bare and bracketed, with and without a port.
+        assert!(is_plaintext_registry("::1"));
+        assert!(is_plaintext_registry("[::1]:5000"));
+        assert_eq!(host_of("[::1]:5000"), "::1");
+        assert_eq!(host_of("::1"), "::1");
+        assert_eq!(host_of("http://[::1]:5000/token"), "::1");
+        assert_eq!(host_of("registry.internal:5000"), "registry.internal");
+        // Trailing junk after `]` must NOT resolve to the inner host (loopback spoof).
+        assert!(!is_plaintext_registry("[::1]evil.attacker.com"));
+        assert_ne!(host_of("http://[::1]evil.attacker.com/token"), "::1");
+        assert!(!realm_is_safe(
+            "http://[::1]evil.attacker.com/token",
+            "reg.example.io",
+            false
+        ));
     }
 }

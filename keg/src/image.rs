@@ -232,32 +232,6 @@ pub fn load_manifest(layout: &Path, manifest_digest: &str, out: &Path) -> Result
     Ok(())
 }
 
-/// Extract a single file (by bundle-relative path, e.g. "policy.toml") from an
-/// image's layers without unpacking the whole thing — for cheap `inspect`.
-pub fn extract_file(layout: &Path, manifest_digest: &str, wanted: &str) -> Result<Option<Vec<u8>>> {
-    let manifest: serde_json::Value = serde_json::from_slice(&read_blob(layout, manifest_digest)?)?;
-    for layer in manifest["layers"].as_array().into_iter().flatten() {
-        let d = layer["digest"].as_str().context("layer digest")?;
-        let gz = read_blob(layout, d)?;
-        let dec = flate2::read::GzDecoder::new(&gz[..]);
-        let mut ar = tar::Archive::new(dec);
-        for entry in ar.entries()? {
-            let mut e = entry?;
-            let path = e
-                .path()?
-                .to_string_lossy()
-                .trim_start_matches("./")
-                .to_string();
-            if path == wanted {
-                let mut buf = Vec::new();
-                e.read_to_end(&mut buf)?;
-                return Ok(Some(buf));
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// Read a bundle file's **effective** contents across all layers — the topmost layer
 /// wins, matching how the image unpacks at run time. Used to inherit a `FROM` base's
 /// real runtime config (its `policy.toml`), even when the base is itself layered.
@@ -372,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_file_reads_one_entry() {
+    fn read_effective_file_reads_one_entry() {
         let tmp = std::env::temp_dir().join(format!("keg-extract-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let bundle = tmp.join("bundle");
@@ -381,11 +355,11 @@ mod tests {
         std::fs::write(bundle.join("policy.toml"), "command = \"/bin/echo\"\n").unwrap();
         let layout = tmp.join("layout");
         let digest = build(&bundle, &layout, "x:1").unwrap();
-        let got = extract_file(&layout, &digest, "policy.toml")
+        let got = read_effective_file(&layout, &digest, "policy.toml")
             .unwrap()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&got), "command = \"/bin/echo\"\n");
-        assert!(extract_file(&layout, &digest, "nope.txt")
+        assert!(read_effective_file(&layout, &digest, "nope.txt")
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(&tmp);

@@ -260,7 +260,11 @@ spec:
   placement: { gpu: "true" }  # node-label selector
   max_unavailable: 1          # rolling-update budget
   health: { port: 8080, path: /healthz, failure_threshold: 3 }
-  volumes: [{ name: data, env: DATA_DIR }]      # persistent per-replica dir
+  volumes: [{ name: data, env: DATA_DIR }]      # persistent per-replica dir; add
+                                                # `reclaim: retain` to keep the data
+                                                # after the App is deleted (default:
+                                                # delete). `fleet get volumes` lists the
+                                                # derived Volume objects + their phase.
 ```
 
 Then, to expose it and lock it down:

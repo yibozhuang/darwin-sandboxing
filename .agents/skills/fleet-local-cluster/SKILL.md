@@ -24,7 +24,13 @@ The e2e loop is: `keg build` → `keg push 127.0.0.1:5001/<img>` → `fleet appl
 fleet get apps|services|nodes|events|cronjobs        # -n <ns> to scope
 fleet describe app <name>       fleet logs <app>      fleet exec <app> -- <cmd>
 fleet scale <app> N             fleet drain <node>    fleet get apps  # READY = replicas
+fleet get volumes    # stateful data lifecycle: Bound / Released (retained) / Available
 ```
+
+Volume data lives at `~/.fleet/volumes/<ns>~<app>-<replica>/<name>`. Deleting an App
+reclaims it (default `reclaim: delete`); `reclaim: retain` on the mount keeps it as a
+`Released` Volume until `fleet delete volume <app>.<vol> -n <ns>`. `fleet get volumes`
+shows NAME / NAMESPACE / PHASE / APP. See `docs/design.md` → "Volumes (stateful Apps)".
 
 ## No-sudo vs sudo
 

@@ -221,8 +221,33 @@ components:
         name:
           description: Volume name (stable identity within the replica).
           type: string
+        reclaim:
+          description: 'Reclaim policy — what happens to the data when the **App is deleted**: `"delete"` (default) reclaims the host directory; `"retain"` keeps it as a `Released` Volume until an explicit `fleet delete volume`. Scale-down and reschedule never delete data — only App deletion does.'
+          nullable: true
+          type: string
       required:
       - name
+      type: object
+    VolumeSpec:
+      description: 'A Volume: the lifecycle record for persistent data. **One per (App, volume name)** — not per replica, so object count scales with apps, never sandboxes (the scale model); the per-replica detail is one compact `status.attachments` map (`{replica → node}`), like App placement. The volume controller materializes these from `AppSpec.volumes`, keeps status in sync, and on App deletion either deletes the object (reclaim `delete`) or keeps it `Released` (reclaim `retain`) until an explicit `fleet delete volume`. Node-side cleanup is level-triggered: an agent reclaims a fleet-provisioned dir backed by neither a live App nor a Volume object.'
+      properties:
+        app:
+          description: The owning App. Set on App-derived volumes (the controller manages their lifecycle). A Volume created directly (standalone, no `app`) is accepted and shown `Available`, but can't be consumed by an App yet — see the roadmap.
+          nullable: true
+          type: string
+        reclaim:
+          description: 'Reclaim policy (mirrored from the mount): `"delete"` (default) | `"retain"`.'
+          nullable: true
+          type: string
+        type:
+          description: Volume type — the extension seam for future backends. `"local"` (a node-local directory, the default) is the only implemented type; unknown values are surfaced as a Warning event and never provisioned.
+          nullable: true
+          type: string
+        volume:
+          description: The volume name within the App (`AppSpec.volumes[].name`).
+          type: string
+      required:
+      - volume
       type: object
   securitySchemes:
     bearerAuth:
@@ -282,7 +307,7 @@ paths:
           description: Error
       summary: List objects of a kind, or watch changes
     parameters:
-    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, volumes, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
       in: path
       name: plural
       required: true
@@ -355,7 +380,7 @@ paths:
           description: Error
       summary: Get one object
     parameters:
-    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, volumes, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
       in: path
       name: plural
       required: true

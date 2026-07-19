@@ -15,6 +15,14 @@ Open follow-ups. Architecture is in [design.md](design.md); the networking model
 - **Overlay hardening.** Opt-in WireGuard encryption + tunnel demand-peering; a cross-node
   throughput benchmark (needs two hosts); `NetworkPolicy` for UDP/egress; IPv6 in the bind
   interposer.
+- **Volumes v2 — standalone consumption + more types.** v1 (shipped) covers App-derived
+  `Volume` objects (namespaced on-disk layout, `<app>.<volume>` object names),
+  `reclaim: delete|retain` with node-authoritative retain, `Released` + rebind, and the
+  agents' level-triggered GC; standalone Volumes are accepted but inert (`Available`).
+  Next: Apps referencing a pre-created Volume (`volumes: [{ name: data, volume: my-vol }]`),
+  binding rules (`shared`/`readOnly`, exclusivity), a `hostpath` type (bind an
+  operator-managed path, e.g. a shared read-only model cache; fleet never deletes its
+  data), and scheduler **volume affinity** (replicas follow a pinned local volume's node).
 - **Autoscaling.** Scale an App's replicas on a metric (e.g. CPU) — not started.
 - **Web UI.** A dashboard on the stable REST API (the API is designed for it: watch on every
   kind + summary/aggregate endpoints so a browser never lists 5000 nodes to draw a page).

@@ -42,6 +42,7 @@ fn builtins() -> Vec<KindInfo> {
         k("Network", "networks", true),
         k("NetworkPolicy", "networkpolicies", true),
         k("Ingress", "ingresses", true),
+        k("Volume", "volumes", true),
         k("Event", "events", true),
         k("ResourceDefinition", "resourcedefinitions", false),
         // Per-node, single-use join tickets (see fleet_server::jointicket). Registered so
@@ -170,10 +171,64 @@ pub struct VolumeMount {
     /// `FLEET_VOLUME_<NAME>` is always injected regardless.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
+    /// Reclaim policy — what happens to the data when the **App is deleted**:
+    /// `"delete"` (default) reclaims the host directory; `"retain"` keeps it as a
+    /// `Released` Volume until an explicit `fleet delete volume`. Scale-down and
+    /// reschedule never delete data — only App deletion does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim: Option<String>,
 }
 
 fn one() -> u32 {
     1
+}
+
+/// A Volume: the lifecycle record for persistent data. **One per (App, volume name)**
+/// — not per replica, so object count scales with apps, never sandboxes (the scale
+/// model); the per-replica detail is one compact `status.attachments` map
+/// (`{replica → node}`), like App placement. The volume controller materializes these
+/// from `AppSpec.volumes`, keeps status in sync, and on App deletion either deletes
+/// the object (reclaim `delete`) or keeps it `Released` (reclaim `retain`) until an
+/// explicit `fleet delete volume`. Node-side cleanup is level-triggered: an agent
+/// reclaims a fleet-provisioned dir backed by neither a live App nor a Volume object.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct VolumeSpec {
+    /// The owning App. Set on App-derived volumes (the controller manages their
+    /// lifecycle). A Volume created directly (standalone, no `app`) is accepted and
+    /// shown `Available`, but can't be consumed by an App yet — see the roadmap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// The volume name within the App (`AppSpec.volumes[].name`).
+    pub volume: String,
+    /// Reclaim policy (mirrored from the mount): `"delete"` (default) | `"retain"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaim: Option<String>,
+    /// Volume type — the extension seam for future backends. `"local"` (a node-local
+    /// directory, the default) is the only implemented type; unknown values are
+    /// surfaced as a Warning event and never provisioned.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub volume_type: Option<String>,
+}
+
+/// Whether a volume name is safe to use as a host path component AND unambiguous in
+/// the `<app>.<volume>` Volume object name: letters, digits, `-`, `_` only — no `/`,
+/// no `.`, no `..`. Rejecting `/`/`..` closes the path-traversal hole (a volume name
+/// becomes a directory the agent creates and mounts); excluding `.` keeps the object
+/// name injective, since the app part may itself contain `.`.
+pub fn valid_volume_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// The Volume object's name for an (app, volume) pair. **Injective**: because a volume
+/// name never contains `.` (see [`valid_volume_name`]), the final `.` unambiguously
+/// splits app from volume, so two distinct pairs can never collapse onto one object
+/// (which would corrupt the lifecycle record and defeat `reclaim: retain`).
+pub fn volume_object_name(app: &str, volume: &str) -> String {
+    format!("{app}.{volume}")
 }
 
 /// A Service: a stable name for an App's replicas. The service controller keeps
