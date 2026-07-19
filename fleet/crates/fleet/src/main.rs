@@ -76,6 +76,10 @@ enum Cmd {
         /// never deletes — so no node needs the admin token. Repeatable.
         #[arg(long = "node-token")]
         node_tokens: Vec<String>,
+        /// Read node-agent token(s) from this file (one per line) instead of passing them
+        /// on the command line — keeps them out of `ps`/argv. Merged with any `--node-token`.
+        #[arg(long)]
+        node_token_file: Option<std::path::PathBuf>,
         /// The CA (PEM) this cluster is rooted in — served at `GET /bootstrap` so new
         /// nodes and clients can fetch and pin it. Set by `fleet bootstrap server`.
         #[arg(long)]
@@ -372,6 +376,7 @@ async fn main() -> Result<()> {
             viewer_tokens,
             ns_tokens,
             node_tokens,
+            node_token_file,
             ca,
             ca_key,
             advertise,
@@ -393,6 +398,19 @@ async fn main() -> Result<()> {
                 (None, None) => None,
                 _ => anyhow::bail!("--tls-cert and --tls-key must be given together"),
             };
+            // Node tokens can come from a file (one per line) so they stay out of argv/`ps`;
+            // merge those with any passed via --node-token.
+            let mut node_tokens = node_tokens;
+            if let Some(path) = node_token_file {
+                let contents = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading --node-token-file {}", path.display()))?;
+                for line in contents.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        node_tokens.push(t.to_string());
+                    }
+                }
+            }
             // API access control: admin token (--token / $FLEET_TOKEN / --token-file)
             // + read-only viewer tokens. No tokens => open API.
             let admin = token.or_else(|| {

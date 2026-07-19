@@ -66,10 +66,66 @@ fn effective_gid(uid: Option<libc::gid_t>, gid: Option<libc::gid_t>) -> Option<l
     gid.or(uid)
 }
 
+/// The current uid's `DARWIN_USER_CACHE_DIR` (`/var/folders/<hash>/C/`) via `confstr`,
+/// which holds the Metal shader caches. Fixed per-uid and NOT overridable by the
+/// environment (verified: setting `$DARWIN_USER_CACHE_DIR` doesn't change the result).
+/// `None` if the platform doesn't provide it.
+fn darwin_user_cache_dir() -> Option<PathBuf> {
+    // _CS_DARWIN_USER_CACHE_DIR — not always surfaced by the `libc` crate; stable ABI value.
+    const CS_DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
+    let need = unsafe { libc::confstr(CS_DARWIN_USER_CACHE_DIR, std::ptr::null_mut(), 0) };
+    if need == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; need];
+    let got = unsafe {
+        libc::confstr(
+            CS_DARWIN_USER_CACHE_DIR,
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+        )
+    };
+    if got == 0 || got > buf.len() {
+        return None;
+    }
+    let s = std::ffi::CStr::from_bytes_with_nul(&buf[..got])
+        .ok()?
+        .to_str()
+        .ok()?;
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
+/// Remove the shared Metal shader caches so the next GPU compile starts clean. Called
+/// only for GPU workloads (see the call site in [`spawn`] for the full rationale).
+/// Best-effort: a missing dir or a permission error must never block the launch.
+fn reset_metal_cache() {
+    if let Some(cache) = darwin_user_cache_dir() {
+        // `com.apple.metal` = compiled-shader cache; `com.apple.metalfe` = compiler
+        // frontend cache. A stale entry in EITHER can wedge the compiler, so clear both.
+        for sub in ["com.apple.metal", "com.apple.metalfe"] {
+            let _ = std::fs::remove_dir_all(cache.join(sub));
+        }
+    }
+}
+
 pub fn spawn(policy: &Policy) -> Result<i32> {
     let exec_path = resolve_command(&policy.command, policy.isolation.chroot.as_deref())?;
     let iso = with_private_tmp(&policy.isolation);
     let profile = sandbox::build_profile(&iso, &exec_path);
+
+    // GPU workloads: reset the Metal shader-compiler cache before launch. Metal
+    // delegates compilation to the per-uid `MTLCompilerService`, which runs UNSANDBOXED
+    // and owns the cache under DARWIN_USER_CACHE_DIR — so no sandbox rule governs it, and
+    // every same-uid sandbox shares one cache. Swapping the workload (e.g. a new model)
+    // makes the next compile hit a stale/incompatible entry and DEADLOCK the compiler
+    // (0% CPU hang; "monolithic_metal.pcm: Operation not permitted" in the EPERM variant).
+    // Clearing the cache gives each GPU launch a clean compile. Nothing of value is lost:
+    // sandbox writes to the cache are denied, so it holds only the previous run's kernels,
+    // which are already resident in GPU memory for any still-running peer. Cost is at most
+    // one recompile (seconds) at startup. See sandbox.rs GPU notes.
+    if iso.allow_gpu {
+        reset_metal_cache();
+    }
 
     // Layer extra env vars onto the inherited environment before fork, so the
     // child inherits them through execvp. We're single-threaded here.
@@ -371,5 +427,18 @@ mod tests {
         assert_eq!(mode, 0o700, "private tmp must be owner-only, got {mode:o}");
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn darwin_user_cache_dir_resolves_to_var_folders() {
+        // macOS always provides this; it's where the Metal caches live. We only assert
+        // the lookup works and looks sane — we deliberately do NOT call reset_metal_cache()
+        // in a unit test, since that would wipe the dev machine's shared Metal cache.
+        let dir = darwin_user_cache_dir().expect("DARWIN_USER_CACHE_DIR must resolve on macOS");
+        let s = dir.to_string_lossy();
+        assert!(
+            s.contains("/var/folders/") && s.trim_end_matches('/').ends_with("/C"),
+            "unexpected cache dir: {s}"
+        );
     }
 }
