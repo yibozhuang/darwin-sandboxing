@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "cronjob-controller"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "fleet-api",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "dsbx"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "fleet"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-agent"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-api"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "async-trait",
  "futures",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-scaletest"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "keg"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64",
