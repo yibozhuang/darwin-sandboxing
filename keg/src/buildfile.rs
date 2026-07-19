@@ -2,7 +2,6 @@
 //!
 //! It declares the workload's *identity* and the *capabilities* it needs:
 //!
-//!   TAG name:tag                 image tag (overridable on the CLI)
 //!   FROM <image>                 build on a base image — inherit its files AND its
 //!                                CMD/ENV/WORKDIR + capabilities; this image overrides
 //!                                CMD/WORKDIR, overrides ENV per-key, and unions caps
@@ -16,7 +15,9 @@
 //!   EXEC                         workload spawns other binaries
 //!
 //! Deployment decisions (resource caps, host-path sharing, lockdown) are NOT
-//! baked in — they're `keg run` flags. Private-tmp + process-hiding are secure
+//! baked in — they're `keg run` flags. Neither is the image *name*: a tag is a
+//! pointer in the store/registry, so it comes from `keg build -t` (untagged
+//! builds get a generated unique tag). Private-tmp + process-hiding are secure
 //! defaults applied by keg. Exclusions come from a `.dsbxignore` file.
 //! `${BUNDLE}`/`${MODEL_CACHE}` are expanded by `keg run`.
 
@@ -32,7 +33,6 @@ use std::path::Path;
 /// processes) is a secure default applied by keg, not an instruction.
 #[derive(Default)]
 pub struct Spec {
-    pub tag: String,
     /// Optional base image (its layers are reused; this image adds a top layer).
     pub from: Option<String>,
     copies: Vec<(String, String)>,
@@ -82,10 +82,7 @@ pub fn parse(text: &str, build_args: &BTreeMap<String, String>) -> Result<Spec> 
         vars.insert(k.clone(), v.clone());
     }
 
-    let mut s = Spec {
-        tag: "dsbx-image:latest".into(),
-        ..Default::default()
-    };
+    let mut s = Spec::default();
     for (i, raw) in text.lines().enumerate() {
         let line = substitute(raw.trim(), &vars);
         let line = line.trim();
@@ -106,7 +103,6 @@ pub fn parse(text: &str, build_args: &BTreeMap<String, String>) -> Result<Spec> 
                 s.labels
                     .insert(k.trim().to_string(), v.trim().trim_matches('"').to_string());
             }
-            "TAG" => s.tag = rest,
             "FROM" => s.from = Some(rest),
             "COPY" => {
                 let p: Vec<&str> = rest.split_whitespace().collect();
@@ -139,17 +135,6 @@ pub fn parse(text: &str, build_args: &BTreeMap<String, String>) -> Result<Spec> 
                 .ports
                 .push(rest.trim().parse().context(format!("line {n}: PORT"))?),
             "EXEC" => s.exec = true,
-            // Removed instructions — guide users to the right place.
-            "LIMIT" => bail!("line {n}: LIMIT is a runtime control — use `keg run --memory/--cpus`"),
-            "WRITE" | "READ" | "DENYREAD" | "ISOLATED" => {
-                bail!("line {n}: {instr} is a runtime control — use `keg run -v PATH[:ro]` / --isolated")
-            }
-            "STRICT" => bail!("line {n}: STRICT is a runtime control — use `keg run --strict`"),
-            "HIDEPROCS" | "PRIVATETMP" => {
-                bail!("line {n}: {instr} is a secure default (always applied) — remove it")
-            }
-            "PREFETCH" => bail!("line {n}: PREFETCH was removed — fetch assets in your CMD/launcher (into ${{MODEL_CACHE}})"),
-            "IGNORE" => bail!("line {n}: IGNORE was removed — use a .dsbxignore file next to the Dsbxfile"),
             o => bail!("line {n}: unknown instruction {o}"),
         }
     }
@@ -426,7 +411,7 @@ fn q(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Remove paths matching an IGNORE pattern from the bundle. A pattern with `/`
+/// Remove paths matching a `.dsbxignore` pattern from the bundle. A pattern with `/`
 /// is a path relative to the bundle root; otherwise it's a basename match
 /// (`__pycache__`, or `*.suffix`) applied recursively.
 fn apply_ignore(bundle: &Path, pat: &str) {
@@ -513,10 +498,10 @@ mod tests {
 
     #[test]
     fn copy_rejects_context_escapes() {
-        let ok = "TAG x:1\nCMD [\"/bin/echo\",\"a\"]\nCOPY app/run.sh app/run.sh\n";
+        let ok = "CMD [\"/bin/echo\",\"a\"]\nCOPY app/run.sh app/run.sh\n";
         assert!(p(ok).is_ok(), "a plain relative COPY must parse");
         // ./foo is fine too.
-        assert!(p("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\nCOPY ./a ./b\n").is_ok());
+        assert!(p("CMD [\"/bin/echo\",\"a\"]\nCOPY ./a ./b\n").is_ok());
 
         // src or dest escaping the context/bundle must be refused — COPY is an unsandboxed
         // host read/write, so `..` or an absolute path is an arbitrary-file primitive.
@@ -527,7 +512,7 @@ mod tests {
             "COPY app /tmp/abs",             // absolute dest
             "COPY a/../../b c",              // `..` mid-path
         ] {
-            let src = format!("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n{bad}\n");
+            let src = format!("CMD [\"/bin/echo\",\"a\"]\n{bad}\n");
             assert!(p(&src).is_err(), "`{bad}` must be rejected");
         }
     }
@@ -545,9 +530,7 @@ mod tests {
 
     #[test]
     fn renders_capabilities_and_secure_defaults() {
-        let spec =
-            p("TAG demo:1\nCMD [\"/bin/echo\",\"hi there\"]\nGPU\nPORT 443\nEXEC\n").unwrap();
-        assert_eq!(spec.tag, "demo:1");
+        let spec = p("CMD [\"/bin/echo\",\"hi there\"]\nGPU\nPORT 443\nEXEC\n").unwrap();
         assert_eq!(spec.cmd, vec!["/bin/echo", "hi there"]);
         let pol = render_policy(&spec);
         assert!(pol.contains("command = \"/bin/echo\""));
@@ -563,21 +546,21 @@ mod tests {
 
     #[test]
     fn rejects_missing_cmd() {
-        assert!(p("TAG x:1\nGPU\n").is_err());
+        assert!(p("GPU\n").is_err());
     }
 
     #[test]
     fn from_allows_missing_cmd_but_bare_missing_cmd_still_fails() {
         // A CMD-less Dsbxfile is fine *with* FROM (it inherits one)...
-        assert!(p("TAG x:1\nFROM base:1\nENV A=b\n").is_ok());
+        assert!(p("FROM base:1\nENV A=b\n").is_ok());
         // ...but not without a base to inherit from.
-        assert!(p("TAG x:1\nENV A=b\n").is_err());
+        assert!(p("ENV A=b\n").is_err());
     }
 
     #[test]
     fn from_inherits_base_config_child_overrides() {
         // Child: FROM base, no CMD (inherit), overrides MESSAGE, adds a port.
-        let mut child = p("TAG child:1\nFROM base:1\nENV MESSAGE=child\nPORT 9090\n").unwrap();
+        let mut child = p("FROM base:1\nENV MESSAGE=child\nPORT 9090\n").unwrap();
         let base = "command = \"/app/httpapp\"\nargs = [\"--serve\"]\ncwd = \"/app\"\n\
                     env = [\"PORT=8080\", \"MESSAGE=base\"]\n\n\
                     [isolation]\nallow_network = true\nnetwork_ports = [8080]\nallow_exec = true\n";
@@ -597,7 +580,7 @@ mod tests {
 
     #[test]
     fn from_keeps_child_cmd_when_present() {
-        let mut child = p("TAG c:1\nFROM base:1\nCMD [\"/own\"]\n").unwrap();
+        let mut child = p("FROM base:1\nCMD [\"/own\"]\n").unwrap();
         child
             .inherit_base_policy("command = \"/base\"\ncwd = \"/b\"\n")
             .unwrap();
@@ -614,42 +597,36 @@ mod tests {
         let mut args = BTreeMap::new();
         args.insert("VER".to_string(), "9".to_string());
         let spec = parse(
-            "ARG VER=1\nLABEL maintainer=me\nTAG app:${VER}\nCMD [\"/bin/echo\",\"${VER}\"]\n",
+            "ARG VER=1\nLABEL maintainer=me\nLABEL version=${VER}\nCMD [\"/bin/echo\",\"${VER}\"]\n",
             &args,
         )
         .unwrap();
-        assert_eq!(spec.tag, "app:9", "--build-arg overrides ARG default");
-        assert_eq!(spec.cmd, vec!["/bin/echo", "9"]);
+        assert_eq!(
+            spec.cmd,
+            vec!["/bin/echo", "9"],
+            "--build-arg overrides ARG default"
+        );
         assert_eq!(
             spec.labels.get("maintainer").map(String::as_str),
             Some("me")
         );
+        assert_eq!(spec.labels.get("version").map(String::as_str), Some("9"));
         // ARG default used when no override
         let d = parse(
-            "ARG VER=1\nTAG app:${VER}\nCMD [\"/bin/echo\",\"x\"]\n",
+            "ARG VER=1\nCMD [\"/bin/echo\",\"${VER}\"]\n",
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(d.tag, "app:1");
+        assert_eq!(d.cmd, vec!["/bin/echo", "1"]);
         // ${BUNDLE} is a runtime placeholder, not substituted at build time
         let b = p("CMD [\"${BUNDLE}/x\"]\n").unwrap();
         assert_eq!(b.cmd, vec!["${BUNDLE}/x"]);
     }
 
     #[test]
-    fn rejects_runtime_only_instructions() {
-        for bad in [
-            "LIMIT memory 1",
-            "WRITE /tmp",
-            "READ /x",
-            "ISOLATED",
-            "STRICT",
-            "HIDEPROCS",
-            "PRIVATETMP",
-            "PREFETCH org/m",
-            "IGNORE *.pyc",
-        ] {
-            let src = format!("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n{bad}\n");
+    fn rejects_unknown_instructions() {
+        for bad in ["TAG x:1", "LIMIT memory 1", "BOGUS"] {
+            let src = format!("CMD [\"/bin/echo\",\"a\"]\n{bad}\n");
             assert!(p(&src).is_err(), "`{bad}` should be rejected");
         }
     }
@@ -663,7 +640,7 @@ mod tests {
         std::fs::write(ctx.join("app/run.sh"), "echo hi\n").unwrap();
         std::fs::write(ctx.join("app/junk.pyc"), "x").unwrap();
         std::fs::write(ctx.join(".dsbxignore"), "# drop bytecode\n*.pyc\n").unwrap();
-        let spec = p("TAG a:1\nCOPY ./app app\nCMD [\"/bin/echo\",\"x\"]\n").unwrap();
+        let spec = p("COPY ./app app\nCMD [\"/bin/echo\",\"x\"]\n").unwrap();
         let bundle = tmp.join("bundle");
         assemble(&spec, &ctx, &bundle, None).unwrap();
         assert!(bundle.join("app/run.sh").exists());
@@ -676,21 +653,17 @@ mod tests {
         assert!(std::fs::read_to_string(bundle.join("config.json"))
             .unwrap()
             .contains("ociVersion"));
-        assert!(
-            !bundle.join("dsbx-image.json").exists(),
-            "no prefetch metadata anymore"
-        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn build_key_is_stable_and_input_sensitive() {
         let ctx = std::env::temp_dir();
-        let a = p("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n").unwrap();
-        let k1 = a.build_key("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n", &ctx);
-        let k2 = a.build_key("TAG x:1\nCMD [\"/bin/echo\",\"a\"]\n", &ctx);
+        let a = p("CMD [\"/bin/echo\",\"a\"]\n").unwrap();
+        let k1 = a.build_key("CMD [\"/bin/echo\",\"a\"]\n", &ctx);
+        let k2 = a.build_key("CMD [\"/bin/echo\",\"a\"]\n", &ctx);
         assert_eq!(k1, k2, "same inputs -> same key");
-        let k3 = a.build_key("TAG x:1\nCMD [\"/bin/echo\",\"b\"]\n", &ctx);
+        let k3 = a.build_key("CMD [\"/bin/echo\",\"b\"]\n", &ctx);
         assert_ne!(k1, k3, "changed text -> different key");
     }
 

@@ -13,12 +13,19 @@ pub struct Built {
     pub cached: bool,
 }
 
+/// Tag for an untagged build: unique per build, so anonymous images never
+/// collide in the store (name them with `keg build -t` or `keg tag`).
+pub fn default_tag() -> String {
+    format!("keg-{}:latest", uuid::Uuid::new_v4().simple())
+}
+
 /// Build the Dsbxfile at `file` into the local store. `arg_overrides` win over the
-/// Dsbxfile's `ARG` defaults and `config` build args. Returns the resulting tag.
+/// Dsbxfile's `ARG` defaults and `config` build args. The image is stored as `tag`
+/// (a generated unique tag when `None`). Returns the resulting tag.
 pub fn build_dsbxfile(
     file: &Path,
     output: Option<&Path>,
-    tag_override: Option<&str>,
+    tag: Option<&str>,
     arg_overrides: &BTreeMap<String, String>,
     no_sandbox_build: bool,
     no_cache: bool,
@@ -35,9 +42,7 @@ pub fn build_dsbxfile(
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let tag = tag_override
-        .map(String::from)
-        .unwrap_or_else(|| spec.tag.clone());
+    let tag = tag.map(String::from).unwrap_or_else(default_tag);
 
     // Resolve FROM base once (digest feeds the cache key and the layered build).
     let base = match spec.from.clone() {

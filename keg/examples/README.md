@@ -1,7 +1,8 @@
 # keg examples
 
-Build any of these with `keg build -f <Dsbxfile>` (image is stored by tag),
-then `keg run <tag>` — or `push`/`pull` to move them through a registry.
+Build any of these with `keg build -f <Dsbxfile> -t <name:tag>` (the tag names the
+image in the local store), then `keg run <tag>` — or `push`/`pull` to move them
+through a registry.
 
 | File | What it builds |
 |---|---|

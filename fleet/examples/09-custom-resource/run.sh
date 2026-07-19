@@ -4,12 +4,12 @@ EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 D="$EX_DIR/09-custom-resource"
 
 echo "==> build the CronJob's workload image (job:1)"
-"$KEG" build -f "$D/Dsbxfile.job" >/dev/null && "$KEG" push job:1 "$REGISTRY/job:1" >/dev/null
+"$KEG" build -f "$D/Dsbxfile.job" -t job:1 >/dev/null && "$KEG" push job:1 "$REGISTRY/job:1" >/dev/null
 
 echo "==> build the Rust controller (cargo) + package it as an image"
 ( cd "$ROOT" && cargo build --release -p cronjob-controller ) >/dev/null 2>&1
 cp "$ROOT/target/release/cronjob-controller" "$D/cronjob-controller"
-"$KEG" build -f "$D/Dsbxfile.controller" >/dev/null && "$KEG" push cronjob-controller:1 "$REGISTRY/cronjob-controller:1" >/dev/null
+"$KEG" build -f "$D/Dsbxfile.controller" -t cronjob-controller:1 >/dev/null && "$KEG" push cronjob-controller:1 "$REGISTRY/cronjob-controller:1" >/dev/null
 
 echo "==> define the kind, deploy the controller, create a CronJob"
 "$FLEET" apply -f "$D/09-custom-resource.yaml"

@@ -20,7 +20,7 @@ cd 01-hello-app && ./run.sh
 `run.sh` does, in order:
 
 ```sh
-keg build -f Dsbxfile                       # -> hello:1 in the local store
+keg build -f Dsbxfile -t hello:1            # -> hello:1 in the local store
 keg push hello:1 127.0.0.1:5001/hello:1     # -> the in-cluster registry
 fleet apply -f 01-hello-app.yaml            # image: 127.0.0.1:5001/hello:1
 fleet get apps                              # hello 3/3

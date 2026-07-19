@@ -1,6 +1,5 @@
 # Package the compiled Rust controller (run.sh builds it with cargo, then copies the
 # binary here). It reaches the API over the host loopback and needs no host runtime.
-TAG cronjob-controller:1
 COPY ./cronjob-controller app/controller
 ENV FLEET_API=http://127.0.0.1:7070
 CMD ["${BUNDLE}/app/controller"]

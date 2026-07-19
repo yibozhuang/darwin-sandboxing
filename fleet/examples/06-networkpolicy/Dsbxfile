@@ -1,4 +1,3 @@
 # net-app: the shared httpbase image, reused for db/api/web. Each App sets its own
 # PORT via the App's env at deploy time, so nothing is overridden here.
-TAG net-app:1
 FROM httpbase:1

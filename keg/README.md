@@ -16,7 +16,8 @@ binary lands at `target/release/keg` (alongside `dsbx`, which keg runs).
 
 ```sh
 keg init                     # scaffold a starter Dsbxfile
-keg build -f Dsbxfile [-t name:tag]   # build into the local store (also: build <bundle>)
+keg build -f Dsbxfile -t name:tag     # build into the local store (also: build <bundle>);
+                             # untagged builds get a generated unique tag
 keg images                   # list stored images (alias: list)
 keg inspect <tag>            # show command / env / isolation / metadata
 keg tag <src> <new>          # add another tag
@@ -103,8 +104,10 @@ Subcommands: `up [svc…]` · `down [--remove-orphans]` · `build` · `config` �
 `logs [svc…]` · `exec <svc> <cmd>` · `run <svc> [cmd]` (one-off, foreground) ·
 `restart`/`start`/`stop`/`kill`/`rm [svc…]`.
 Each service becomes a managed container named `<project>-<service>`; it sets
-either `build` (a Dsbxfile path) or `image` (a stored/pulled tag), plus the same
-deploy-time controls as `keg run`. `depends_on` orders startup; `restart` re-spawns
+`build` (a Dsbxfile path) and/or `image` (a stored/pulled tag), plus the same
+deploy-time controls as `keg run`. With `build`, the image is tagged
+`<project>-<service>:latest` — or `image`'s value when both are set (so a
+compose build can produce a versioned, pushable name). `depends_on` orders startup; `restart` re-spawns
 on exit (the dsbx supervisor); `profiles` gate opt-in services.
 
 **Service discovery.** Sandboxes **share the host loopback**, so a service that
@@ -146,9 +149,11 @@ declares the workload's **identity** and the **capabilities** it needs; deployme
 choices (resource caps, host-path sharing, lockdown) are **`keg run` flags**, and
 private-tmp + process-hiding are **secure defaults** applied by keg.
 
+The image *name* is not an instruction: a tag names the image in the store/registry,
+so it comes from `keg build -t` (untagged builds get a generated unique tag).
+
 | Instruction | Meaning |
 |---|---|
-| `TAG name:tag` | image tag (CLI `--tag` overrides) |
 | `FROM <image>` | build on a base image — inherit its files **and** its config (see below) |
 | `COPY <src> <dest>` | copy a host file/dir into the bundle |
 | `RUN <shell cmd>` | build-time setup (jailed under dsbx; cwd = bundle, `$BUNDLE` set) |
@@ -198,14 +203,13 @@ declaring only what differs. Inheritance rules:
 So a shared binary + its command live in one base image, and each variant is tiny:
 
 ```dockerfile
-# base.Dsbxfile — build once
-TAG httpbase:1
+# base.Dsbxfile — build once: keg build -f base.Dsbxfile -t httpbase:1
 COPY ./httpapp app/httpapp
 CMD ["${BUNDLE}/app/httpapp"]
 NETWORK
 
 # web.Dsbxfile — a variant: no re-COPY, no re-CMD
-TAG web:1
+# keg build -f web.Dsbxfile -t web:1
 FROM httpbase:1
 ENV MESSAGE=hello from web
 ```

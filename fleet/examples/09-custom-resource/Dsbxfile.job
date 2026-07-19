@@ -1,4 +1,3 @@
-TAG job:1
 COPY ./job.sh app/job.sh
 CMD ["/bin/sh","${BUNDLE}/app/job.sh"]
 ENV PATH=/usr/bin:/bin

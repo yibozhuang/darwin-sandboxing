@@ -45,7 +45,7 @@ ensure_httpbase() {
 #   in-cluster registry as $REGISTRY/<name:tag>. Prints the full image ref to use.
 build_and_push() {
     dir=$1; tag=$2
-    "$KEG" build -f "$dir/Dsbxfile" >&2
+    "$KEG" build -f "$dir/Dsbxfile" -t "$tag" >&2
     "$KEG" push "$tag" "$REGISTRY/$tag" >&2
     echo "$REGISTRY/$tag"
 }

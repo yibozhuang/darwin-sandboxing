@@ -157,10 +157,12 @@ fn push_pull_roundtrip_against_mock() {
     let reg = start_mock();
     let r = root("rt");
     let f = r.join("Dsbxfile");
-    std::fs::write(&f, "TAG demo:1\nCMD [\"/bin/echo\",\"hi\"]\n").unwrap();
-    assert!(keg(&r, &["build", "-f", f.to_str().unwrap()])
-        .status
-        .success());
+    std::fs::write(&f, "CMD [\"/bin/echo\",\"hi\"]\n").unwrap();
+    assert!(
+        keg(&r, &["build", "-f", f.to_str().unwrap(), "-t", "demo:1"])
+            .status
+            .success()
+    );
 
     let target = format!("{reg}/myrepo:1");
     let push = keg(&r, &["push", "demo:1", &target]);

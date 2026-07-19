@@ -6,7 +6,7 @@ EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 
 echo "==> compile the registry binary + build the image (so the agent needs no pull)"
 compile_rs "$EX_DIR/00-registry/registry.rs" "$EX_DIR/00-registry/registry"
-"$KEG" build -f "$EX_DIR/00-registry/Dsbxfile"
+"$KEG" build -f "$EX_DIR/00-registry/Dsbxfile" -t keg-registry:1
 
 echo "==> deploy it as a fleet App"
 "$FLEET" apply -f "$EX_DIR/00-registry/registry.yaml"

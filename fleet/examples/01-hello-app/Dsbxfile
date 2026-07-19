@@ -1,5 +1,4 @@
 # Package the hello script as a keg image.
-TAG hello:1
 COPY ./hello.sh app/hello.sh
 CMD ["/bin/sh","${BUNDLE}/app/hello.sh"]
 ENV PATH=/usr/bin:/bin

@@ -21,7 +21,9 @@ networks:
   backend: {}
 
 services:
-  # A service built from a Dsbxfile (path relative to this file), then run.
+  # A service built from a Dsbxfile (path relative to this file), then run;
+  # the built image is tagged <project>-<service>:latest (here: demo-api:latest).
+  # Add `image: name:tag` alongside `build:` to name the built image yourself.
   # `expose` advertises the port it listens on; because sandboxes share the host
   # loopback, dependents get API_HOST / API_PORT / API_ADDR (=127.0.0.1:8080)
   # injected so they can reach it — the macOS-honest form of service discovery.
