@@ -31,6 +31,18 @@ Images live in a local **store** (`oci-layout` under `$KEG_ROOT`, default
 `~/.keg/store`), referenced by tag. Large blobs stream to the registry in chunks,
 so fat (weights-baked) multi-GB images push without exhausting memory.
 
+## Registries
+
+```sh
+keg config                                              # show current defaults
+keg config --default-registry ghcr.io/me                # short targets: keg push myimg:1
+keg config --insecure-registry registry.internal:5000   # plain HTTP, no TLS
+```
+
+Push/pull is HTTPS-only by default. Loopback is always allowed over plain HTTP;
+any other plain-HTTP registry must be marked `insecure` first. The setting lives
+in `~/.keg/config.toml` and applies to every pull and push.
+
 ## Containers (running instances)
 
 ```sh
@@ -44,7 +56,6 @@ keg top <name> / keg events <name>     # processes / live events
 keg cp <src> <name>:<dst>              # copy files in/out of a container
 keg ps -a                              # include stopped containers
 keg version / keg df                   # versions / store disk usage
-keg config --registry ghcr.io/me       # default registry; then: keg push myimg:1
 ```
 
 Run overrides (applied on top of the image's policy):
@@ -225,14 +236,17 @@ isolated.
 
 ## Credentials
 
-For private repos and `push`, set credentials in the environment — they are never
-read from or written to disk by the tool, and never baked into an image:
+For private repos and `push`, set credentials in the environment — never baked
+into an image:
 
 ```sh
 export KEG_USER=<registry-username>
 export KEG_PASS=<registry-token>
 keg push <layout> ghcr.io/<you>/<repo>:tag
 ```
+
+Or persist them with `keg login --user <u>` (token on stdin) -> `~/.keg/auth.json`
+(0600). `$KEG_USER`/`$KEG_PASS` win when both are present.
 
 ## Example: an MLX LLM as a portable sandbox
 
