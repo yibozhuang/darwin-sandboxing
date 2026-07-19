@@ -24,3 +24,10 @@ The volume lives at `$FLEET_VOLUME_ROOT/<app>-<replica>/<name>` (default
 `~/.fleet/volumes`). A replica is **sticky to its node** (node-local storage): if that
 node dies, the data is gone (like a local disk) and the scheduler emits a
 `StatefulReplicaMoved` warning — replicate at the app layer for HA (see example 07).
+
+Every declared volume also gets a `Volume` object named `<app>.<volume>`
+(`fleet get volumes` shows its phase + owning app) tracking its lifecycle. **Deleting
+the App reclaims the data** by default; set `reclaim: retain` on the mount to keep it
+instead — the Volume turns `Released`, the dirs stay, and recreating the App rebinds
+them (`fleet delete volume db.data -n <namespace>` reclaims for real). Scale-down and
+restarts never delete data.

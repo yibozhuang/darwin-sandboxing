@@ -27,6 +27,7 @@ pub mod subnet;
 pub mod tls;
 pub mod token;
 pub mod ui;
+pub mod volume;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -665,6 +666,52 @@ fn check_name(field: &str, val: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A POSIX-ish environment variable name: `[A-Za-z_][A-Za-z0-9_]*`. Rejects `=` and
+/// newlines, so a volume's `env` can't inject extra sandbox env entries.
+fn valid_env_name(s: &str) -> bool {
+    let mut cs = s.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Kind-specific spec admission. Today: an App's `spec.volumes[].name` becomes a host
+/// path component (a directory the agent creates and mounts read+write into the
+/// sandbox), so it MUST be path-safe — `check_name` only guards `metadata.*`, not spec
+/// fields, so an unvalidated volume name would be a path-traversal primitive. The
+/// optional `env` is interpolated into the sandbox environment, so it must be a plain
+/// env-var name (no `=`/newline injection).
+fn validate_spec(kind: &str, obj: &Object) -> Result<(), ApiError> {
+    if kind == "App" {
+        if let Some(vols) = obj.spec.get("volumes").and_then(|v| v.as_array()) {
+            for v in vols {
+                match v.get("name").and_then(|n| n.as_str()) {
+                    Some(name) if fleet_api::kinds::valid_volume_name(name) => {}
+                    Some(name) => {
+                        return Err(err(StoreError::Invalid(format!(
+                            "invalid volume name {name:?}: letters, digits, '-', '_' only \
+                             (no '/', no '.', no '..')"
+                        ))))
+                    }
+                    None => {
+                        return Err(err(StoreError::Invalid(
+                            "a spec.volumes entry is missing 'name'".into(),
+                        )))
+                    }
+                }
+                if let Some(ev) = v.get("env").and_then(|e| e.as_str()) {
+                    if !valid_env_name(ev) {
+                        return Err(err(StoreError::Invalid(format!(
+                            "invalid volume env {ev:?}: must be an env-var name \
+                             ([A-Za-z_][A-Za-z0-9_]*)"
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     namespace: Option<String>,
@@ -713,6 +760,7 @@ async fn create(
     if !obj.metadata.namespace.is_empty() {
         check_name("metadata.namespace", &obj.metadata.namespace)?;
     }
+    validate_spec(&obj.kind, &obj)?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -745,6 +793,7 @@ async fn create_ns(
     check_name("namespace", &namespace)?;
     obj.metadata.namespace = namespace;
     check_name("metadata.name", &obj.metadata.name)?;
+    validate_spec(&obj.kind, &obj)?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -774,6 +823,7 @@ async fn update(
     check_name("name", &name)?;
     obj.metadata.namespace = namespace;
     obj.metadata.name = name;
+    validate_spec(&obj.kind, &obj)?;
     let updated = st.store.update(obj).await.map_err(err)?;
     Ok(Json(updated))
 }
@@ -1271,6 +1321,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn env_names_reject_injection() {
+        for ok in ["PGDATA", "DATA_DIR", "_x", "A1"] {
+            assert!(valid_env_name(ok), "{ok} should be accepted");
+        }
+        for bad in ["", "1BAD", "A=B", "A\nB", "A B", "A-B", "a.b"] {
+            assert!(!valid_env_name(bad), "{bad:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_rejects_unsafe_volume_name_and_env() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let app = router(store);
+        // A path-traversal volume name -> 400.
+        let bad_name = serde_json::json!({
+            "metadata": { "name": "db" },
+            "spec": { "image": "x:1", "volumes": [{ "name": "../../etc" }] }
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/apps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_name.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "traversal volume name"
+        );
+        // An env value that would inject a second env entry -> 400.
+        let bad_env = serde_json::json!({
+            "metadata": { "name": "db" },
+            "spec": { "image": "x:1", "volumes": [{ "name": "data", "env": "A=x\nB" }] }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/apps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_env.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "injecting volume env"
+        );
     }
 
     async fn json(resp: axum::response::Response) -> serde_json::Value {

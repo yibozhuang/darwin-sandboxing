@@ -543,6 +543,10 @@ async fn main() -> Result<()> {
                                     liveness.clone(),
                                     secs(5),
                                 )));
+                                running.push(tokio::spawn(fleet_server::volume::run(
+                                    store.clone(),
+                                    secs(5),
+                                )));
                                 running.push(tokio::spawn(fleet_server::namespace::run(
                                     store.clone(),
                                     secs(10),

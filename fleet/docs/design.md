@@ -31,7 +31,7 @@ status: { ... }   # observed — system-owned
 ```
 
 - **Built-in kinds:** `Node`, `App`, `Service`, `Network`, `NetworkPolicy`, `Ingress`,
-  `Namespace`, `Event`, `ResourceDefinition`, … (a Rust type + a registration).
+  `Volume`, `Namespace`, `Event`, `ResourceDefinition`, … (a Rust type + a registration).
 - **Runtime kinds (CRD analog):** POST a `ResourceDefinition` (name + JSON schema) and the
   apiserver immediately serves generic CRUD + watch for it — no recompile.
 - **`resourceVersion` = the Raft log index** (monotonic, cluster-wide). It drives *watches*
@@ -49,9 +49,9 @@ A few in-process loops, not microservices:
 - **apiserver** (axum) — generic REST for every kind + an SSE watch stream; `/metrics`,
   `/healthz`, `/raft/*`.
 - **Controllers** — small reconcile loops: scheduler (place App replicas), service
-  (endpoints), network + subnet (IPAM), namespace, event-sweep, crd, DNS. They **run only
-  on the Raft leader** (a supervisor starts/stops them on failover), so an N-node control
-  plane does 1× the work, not N×.
+  (endpoints), volume (data lifecycle), network + subnet (IPAM), namespace, event-sweep,
+  crd, DNS. They **run only on the Raft leader** (a supervisor starts/stops them on
+  failover), so an N-node control plane does 1× the work, not N×.
 - **Liveness** — an in-memory heartbeat tracker the scheduler reads (see Scale model).
 
 ## Node agent (`fleet agent`)
@@ -68,6 +68,38 @@ plane is briefly unreachable.
   double-forks so sandboxes outlive the agent), pulls/unpacks images, and self-heals.
 - **Networking.** Owns its node's per-sandbox IPs, the overlay tunnel, `pf` policy, and the
   scoped DNS resolver — see **[networking.md](networking.md)**.
+
+## Volumes (stateful Apps)
+
+`AppSpec.volumes` gives each replica a stable node-local host dir
+(`$FLEET_VOLUME_ROOT/<ns>~<app>-<replica>/<name>` — **namespaced**, so same-named Apps
+in different namespaces never share a directory), shared read+write into the sandbox
+and exposed via `FLEET_VOLUME_<NAME>` env. Volume names are validated path-safe at
+admission (they become directory components). The **volume controller** materializes
+the lifecycle record: **one `Volume` object per (App, volume name)** — never per
+replica (the scale model) — named `<app>.<volume>` (an injective encoding, so two Apps
+can't collide onto one record) with the per-replica placement as one compact
+`status.attachments` map. `spec.type` is the extension seam for future backends;
+`"local"` is the only implemented type.
+
+Lifecycle: App exists → `Bound`. App deleted → the object is deleted
+(`reclaim: delete`, the default) or kept as `Released` (`reclaim: retain`) until an
+explicit `fleet delete volume`; recreating the App rebinds a Released volume to its
+old data. Editing a volume out of a live App's spec always Releases (a manifest edit
+never destroys data). Scale-down and reschedule never delete data.
+
+Node cleanup is **level-triggered, not orchestrated**: at provision time the agent
+drops an ownership marker (`.fleet-volumes.json`) recording the owner (namespace + app)
+and each volume's reclaim policy, so the **node enforces `retain` on its own** — a
+controller failover can't cause retained data to be deleted. Each reconcile the agent
+reclaims a *marked* volume dir (keyed by namespace+app+volume) once no live App and no
+Volume object cover it; a `retain` volume is kept until the agent has *confirmed* its
+Volume object existed and then saw it deleted (an unconfirmed object means the
+controller is merely lagging). **Unmarked dirs are never touched** — only
+fleet-provisioned dirs are managed. The whole pass is gated on a cheap local signal (a
+volume-declaring replica here, or a non-empty root) so volume-free nodes pay nothing,
+and skipped if the Volume list can't be fetched. No finalizers, no tombstones, nothing
+per-tick in Raft — an offline node converges when it returns.
 
 ## Scale model (the load-bearing invariant)
 

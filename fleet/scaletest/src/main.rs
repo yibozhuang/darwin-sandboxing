@@ -67,6 +67,16 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    // Thousands of in-process agents share this process's env, so they all resolve the
+    // SAME volume root. Pin it to an isolated scratch dir (unless the caller set one) so
+    // the simulated agents' volume GC can never touch a developer's real
+    // ~/.fleet/volumes (their store holds only synthetic apps, which would judge real
+    // marked dirs orphaned).
+    if std::env::var_os("FLEET_VOLUME_ROOT").is_none() {
+        let scratch =
+            std::env::temp_dir().join(format!("fleet-scaletest-vols-{}", std::process::id()));
+        std::env::set_var("FLEET_VOLUME_ROOT", &scratch);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         // plenty of blocking threads: each agent's HTTP calls run on this pool

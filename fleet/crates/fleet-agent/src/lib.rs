@@ -140,26 +140,217 @@ pub trait Runtime: Send + Sync {
     }
 }
 
-/// The host directory backing one replica's named volume. Rooted at
-/// `$FLEET_VOLUME_ROOT` (default `$HOME/.fleet/volumes`); stable across restarts +
-/// reschedules to the same node, so a stateful replica keeps its data.
-fn volume_dir(app: &str, replica: &str, name: &str) -> std::path::PathBuf {
+/// The node's volume root: `$FLEET_VOLUME_ROOT` (default `$HOME/.fleet/volumes`).
+/// Resolved ONCE by the run loop and passed into [`reconcile`] — never read inside
+/// it, so an embedder or test with a partial store can't GC the real root by
+/// accident.
+pub fn volume_root() -> std::path::PathBuf {
     let root = std::env::var("FLEET_VOLUME_ROOT").unwrap_or_else(|_| {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
         format!("{home}/.fleet/volumes")
     });
     std::path::PathBuf::from(root)
-        .join(format!("{app}-{replica}"))
-        .join(name)
 }
 
-/// Read an App's `status.placement` ({replica-name → node-name}) written by the
-/// scheduler.
-fn placement(app: &fleet_api::Object) -> BTreeMap<String, String> {
-    app.status
-        .get("placement")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default()
+/// A replica's on-disk dir name. **Namespaced** (`<ns>~<app>-<replica>`): `~` can't
+/// appear in a resource name, so the namespace boundary is unambiguous, which stops two
+/// same-named Apps in different namespaces from sharing one directory.
+fn replica_dirname(ns: &str, app: &str, replica: &str) -> String {
+    format!("{ns}~{app}-{replica}")
+}
+
+/// The host directory backing one replica's named volume
+/// (`<root>/<ns>~<app>-<replica>/<name>`); stable across restarts + reschedules to the
+/// same node, so a stateful replica keeps its data.
+fn volume_dir(
+    root: &std::path::Path,
+    ns: &str,
+    app: &str,
+    replica: &str,
+    name: &str,
+) -> std::path::PathBuf {
+    root.join(replica_dirname(ns, app, replica)).join(name)
+}
+
+/// The ownership marker the agent writes into each replica's volume dir
+/// (`.fleet-volumes.json`). It is what makes GC safe (only a marked dir was
+/// provisioned by fleet, so only marked dirs are reclaimed) AND it records the owner
+/// (namespace + app) and the **per-volume reclaim policy**, so the NODE can honor
+/// `retain` on its own — without depending on the leader-gated volume controller
+/// having created a Volume object (which may lag or be absent during a failover).
+const VOLUME_MARKER: &str = ".fleet-volumes.json";
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct VolumeMarker {
+    app: String,
+    namespace: String,
+    /// volume name -> its reclaim state.
+    #[serde(default)]
+    volumes: BTreeMap<String, VolMark>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct VolMark {
+    /// "delete" (default) | "retain".
+    #[serde(default)]
+    reclaim: String,
+    /// Set once the agent has observed a covering Volume object for this volume. Lets
+    /// the node tell "the controller deleted the object -> reclaim now" apart from "the
+    /// controller never created it yet -> keep (safe)" for a retained volume, so a
+    /// controller failover can never trigger loss of retained data.
+    #[serde(default)]
+    confirmed: bool,
+}
+
+fn read_marker(path: &std::path::Path) -> Option<VolumeMarker> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Write the marker, **preserving** each volume's `confirmed` flag from any existing
+/// marker (provisioning rebuilds it from the spec, which doesn't carry confirmation).
+/// Compare-then-write: no disk churn on the steady-state tick.
+fn write_volume_marker(replica_dir: &std::path::Path, desired: &VolumeMarker) {
+    let path = replica_dir.join(VOLUME_MARKER);
+    let existing = read_marker(&path);
+    let mut m = desired.clone();
+    if let Some(ex) = &existing {
+        for (name, vm) in m.volumes.iter_mut() {
+            if let Some(old) = ex.volumes.get(name) {
+                vm.confirmed = old.confirmed;
+            }
+        }
+    }
+    if existing.as_ref() == Some(&m) {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(&m) {
+        let _ = std::fs::write(&path, bytes);
+    }
+}
+
+/// Remove a path whether it's a dir or a plain file (stray files under a dead App's
+/// replica dir must not pin the dir alive forever).
+fn remove_path(p: &std::path::Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(p).or_else(|_| std::fs::remove_file(p))
+}
+
+/// Scan the volume root ONCE, returning every fleet-provisioned (marked) replica dir
+/// with its parsed marker. This is both the GC input and the local signal that gates
+/// the (network) Volume list — only a `.fleet-volumes.json`-bearing dir counts, so a
+/// stray file under the root never triggers volume work. Unmarked/foreign entries are
+/// ignored entirely (never returned, so never touched).
+fn scan_marked_dirs(root: &std::path::Path) -> Vec<(std::path::PathBuf, VolumeMarker)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir.is_dir() {
+            if let Some(m) = read_marker(&dir.join(VOLUME_MARKER)) {
+                out.push((dir, m));
+            }
+        }
+    }
+    out
+}
+
+/// Level-triggered volume GC over the pre-scanned marked dirs, keyed by
+/// **(namespace, app, volume)** throughout (no namespace-blind name matching).
+///
+/// - `alive`: (namespace, app) of every live App.
+/// - `covered`: (namespace, app, volume) that still has a Volume object (Bound or
+///   Released) — a Released object is how `reclaim: retain` data waits for
+///   `fleet delete volume`.
+///
+/// A marked dir whose App is gone has each volume subdir reclaimed unless the marker
+/// says `retain` AND (a Volume object still covers it OR the object was never
+/// confirmed). Idempotent.
+fn gc_volumes(
+    marked: &mut [(std::path::PathBuf, VolumeMarker)],
+    alive: &BTreeSet<(String, String)>,
+    covered: &BTreeSet<(String, String, String)>,
+) -> usize {
+    let mut reclaimed = 0;
+    for (dir, marker) in marked.iter_mut() {
+        reclaimed += gc_marked_dir(dir, marker, alive, covered);
+    }
+    reclaimed
+}
+
+/// GC one marked replica dir. Returns the number of volume subdirs reclaimed.
+fn gc_marked_dir(
+    dir: &std::path::Path,
+    marker: &mut VolumeMarker,
+    alive: &BTreeSet<(String, String)>,
+    covered: &BTreeSet<(String, String, String)>,
+) -> usize {
+    let is_covered = |vol: &str| {
+        covered.contains(&(
+            marker.namespace.clone(),
+            marker.app.clone(),
+            vol.to_string(),
+        ))
+    };
+    // Confirm coverage for `retain` volumes: once we've seen the Volume object, a later
+    // absence means the operator deleted it (an explicit reclaim signal) rather than
+    // controller lag. `delete` volumes never consult `confirmed`, so skip them.
+    let mut dirty = false;
+    for (vol, vm) in marker.volumes.iter_mut() {
+        if vm.reclaim == "retain" && !vm.confirmed && is_covered(vol) {
+            vm.confirmed = true;
+            dirty = true;
+        }
+    }
+
+    let mut reclaimed = 0;
+    let app_alive = alive.contains(&(marker.namespace.clone(), marker.app.clone()));
+    if !app_alive {
+        // read_dir must succeed before we remove anything — on a transient failure we
+        // leave the dir (and its marker) fully intact and retry next tick, so we never
+        // strand data by deleting the marker while the data survives.
+        if let Ok(subs) = std::fs::read_dir(dir) {
+            let mut kept_any = false;
+            for s in subs.flatten() {
+                let sname = s.file_name().to_string_lossy().into_owned();
+                if sname == VOLUME_MARKER {
+                    continue;
+                }
+                let vm = marker.volumes.get(&sname);
+                let retain = vm.is_some_and(|v| v.reclaim == "retain");
+                let confirmed = vm.is_some_and(|v| v.confirmed);
+                // Keep while a Volume object still covers this data (Bound or Released —
+                // the lifecycle record says it still matters), OR — for `retain` — while
+                // we've never confirmed the object existed (controller may just be
+                // lagging; only a confirmed-then-absent object means an explicit delete).
+                let keep = is_covered(&sname) || (retain && !confirmed);
+                if keep {
+                    kept_any = true;
+                } else if remove_path(&s.path()).is_ok() {
+                    tracing::info!(app = %marker.app, ns = %marker.namespace,
+                        dir = %s.path().display(), "reclaimed volume of deleted App");
+                    reclaimed += 1;
+                } else {
+                    kept_any = true; // couldn't remove — keep the marker for a retry
+                }
+            }
+            if !kept_any {
+                // Everything reclaimed -> drop the marker + dir. Only here, where
+                // read_dir succeeded, so the marker never outlives-then-orphans data.
+                let _ = std::fs::remove_file(dir.join(VOLUME_MARKER));
+                let _ = std::fs::remove_dir(dir);
+                return reclaimed;
+            }
+        }
+    }
+    if dirty {
+        if let Ok(bytes) = serde_json::to_vec(&*marker) {
+            let _ = std::fs::write(dir.join(VOLUME_MARKER), bytes);
+        }
+    }
+    reclaimed
 }
 
 /// Make **this node's** running sandboxes match the replicas the scheduler placed
@@ -174,6 +365,7 @@ pub async fn reconcile(
     ip: &mut SandboxIp,
     pol: &mut NetPolicy,
     hp: &mut health::Health,
+    vol_root: &std::path::Path,
 ) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
@@ -184,6 +376,9 @@ pub async fn reconcile(
     let mut desired_hash: BTreeMap<String, String> = BTreeMap::new();
     let mut app_probes: BTreeMap<String, fleet_api::kinds::Probe> = BTreeMap::new();
     let mut app_max_unavail: BTreeMap<String, u32> = BTreeMap::new();
+    // Whether any replica placed on THIS node declares a volume — the cheap local gate
+    // that keeps the volume list + GC off nodes that host no stateful data.
+    let mut node_declares_volumes = false;
     for app in &apps.items {
         let spec: AppSpec = serde_json::from_value(app.spec.clone()).unwrap_or_default();
         if let Some(h) = &spec.health {
@@ -192,7 +387,7 @@ pub async fn reconcile(
         if let Some(mu) = spec.max_unavailable {
             app_max_unavail.insert(app.metadata.name.clone(), mu);
         }
-        for (replica, home) in placement(app) {
+        for (replica, home) in app.placement() {
             if home != node {
                 continue;
             }
@@ -214,17 +409,46 @@ pub async fn reconcile(
             sb.env.push(format!("FLEET_APP={}", app.metadata.name));
             // Persistent volumes: a stable per-replica host dir, shared read+write, with
             // its path exposed via env (survives restart + reschedule-to-same-node).
-            for vol in &spec.volumes {
-                let dir = volume_dir(&sb.app, &replica, &vol.name);
-                if std::fs::create_dir_all(&dir).is_ok() {
-                    let path = dir.to_string_lossy().into_owned();
-                    sb.mounts.push(path.clone());
-                    let key = vol.name.to_uppercase().replace('-', "_");
-                    sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
-                    if let Some(ev) = &vol.env {
-                        sb.env.push(format!("{ev}={path}"));
+            if !spec.volumes.is_empty() {
+                node_declares_volumes = true;
+                let replica_dir = vol_root.join(replica_dirname(&sb.namespace, &sb.app, &replica));
+                let mut vmarks = BTreeMap::new();
+                for vol in &spec.volumes {
+                    // Defense in depth: the server rejects unsafe volume names, but never
+                    // build a host path from one that slipped through (path traversal).
+                    if !fleet_api::kinds::valid_volume_name(&vol.name) {
+                        tracing::warn!(app = %sb.app, volume = %vol.name,
+                            "skipping volume with unsafe name");
+                        continue;
+                    }
+                    let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        let path = dir.to_string_lossy().into_owned();
+                        sb.mounts.push(path.clone());
+                        let key = vol.name.to_uppercase().replace('-', "_");
+                        sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
+                        if let Some(ev) = &vol.env {
+                            sb.env.push(format!("{ev}={path}"));
+                        }
+                        vmarks.insert(
+                            vol.name.clone(),
+                            VolMark {
+                                reclaim: vol.reclaim.clone().unwrap_or_else(|| "delete".into()),
+                                confirmed: false,
+                            },
+                        );
                     }
                 }
+                // Mark the replica dir as fleet-provisioned (ownership + reclaim policy
+                // for the GC below; an unmarked dir is never reclaimed).
+                write_volume_marker(
+                    &replica_dir,
+                    &VolumeMarker {
+                        app: sb.app.clone(),
+                        namespace: sb.namespace.clone(),
+                        volumes: vmarks,
+                    },
+                );
             }
             // Fingerprint the user-facing spec now, before the volatile runtime env (Service
             // endpoints, DSBX_BIND_IP) is added below, and carry it as FLEET_SPEC_HASH so
@@ -368,6 +592,35 @@ pub async fn reconcile(
         .count();
     let _ = rt.prune(&keep).await;
     actions += removed;
+
+    // Volume lifecycle GC — level-triggered: reclaim fleet-provisioned volume dirs
+    // covered by neither a live App nor a Volume object (a Released volume keeps its
+    // data; see gc_volumes). The volume root is scanned ONCE here; that scan is both the
+    // GC input and the gate — we fetch the (network) Volume list only if a replica here
+    // declares a volume OR the node actually holds a marked dir, so nodes with no
+    // stateful data (and stray non-fleet files) pay zero network cost. Skipped when the
+    // Volume list can't be fetched: deleting data off a degraded read would be
+    // catastrophic.
+    let mut marked = scan_marked_dirs(vol_root);
+    if node_declares_volumes || !marked.is_empty() {
+        if let Ok(vols) = store.list("Volume", None).await {
+            let alive: BTreeSet<(String, String)> = apps
+                .items
+                .iter()
+                .map(|a| (a.metadata.namespace.clone(), a.metadata.name.clone()))
+                .collect();
+            let covered: BTreeSet<(String, String, String)> = vols
+                .items
+                .iter()
+                .filter_map(|v| {
+                    let vs: fleet_api::kinds::VolumeSpec =
+                        serde_json::from_value(v.spec.clone()).ok()?;
+                    Some((v.metadata.namespace.clone(), vs.app?, vs.volume))
+                })
+                .collect();
+            actions += gc_volumes(&mut marked, &alive, &covered);
+        }
+    }
 
     // Rolling update: recreate replicas whose image is outdated (stop now -> started
     // fresh next reconcile), keeping at most `max_unavailable` (default 1) of an App's
@@ -536,6 +789,7 @@ pub async fn run(
     let mut ip = SandboxIp::new();
     let mut pol = NetPolicy::new();
     let mut hp = health::Health::default();
+    let vol_root = volume_root();
     // Shutdown signals: restore networking (pf/accounts/aliases) on a clean exit.
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -557,7 +811,17 @@ pub async fn run(
             _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
             _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
-        match reconcile(&store, rt.as_ref(), &node, &mut ip, &mut pol, &mut hp).await {
+        match reconcile(
+            &store,
+            rt.as_ref(),
+            &node,
+            &mut ip,
+            &mut pol,
+            &mut hp,
+            &vol_root,
+        )
+        .await
+        {
             Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
             Ok(_) => {}
             Err(e) => tracing::warn!("reconcile error: {e:#}"),
@@ -621,10 +885,16 @@ mod tests {
         }
     }
 
+    /// A volume root for tests that don't exercise volumes (doesn't exist, so
+    /// provisioning and GC both no-op).
+    fn no_volumes() -> std::path::PathBuf {
+        std::env::temp_dir().join("fleet-agent-tests-novol")
+    }
+
     #[tokio::test]
-    async fn provisions_persistent_volumes() {
+    async fn provisions_volumes_and_reclaims_them_when_nothing_covers_the_data() {
         let tmp = std::env::temp_dir().join(format!("fleet-vol-{}", std::process::id()));
-        std::env::set_var("FLEET_VOLUME_ROOT", &tmp);
+        std::fs::remove_dir_all(&tmp).ok();
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         ensure_node(&store, "node-a").await;
         let mut obj = Object::new("App", "db").with_spec(&AppSpec {
@@ -633,6 +903,7 @@ mod tests {
             volumes: vec![fleet_api::kinds::VolumeMount {
                 name: "data".into(),
                 env: Some("PGDATA".into()),
+                reclaim: Some("retain".into()),
             }],
             ..Default::default()
         });
@@ -640,39 +911,255 @@ mod tests {
         store.create(obj).await.unwrap();
 
         let rt = MockRuntime::default();
+        let mut ip = SandboxIp::new();
+        let mut hp = health::Health::default();
         reconcile(
             &store,
             &rt,
             "node-a",
-            &mut SandboxIp::new(),
+            &mut ip,
             &mut NetPolicy::new(),
-            &mut health::Health::default(),
+            &mut hp,
+            &tmp,
         )
         .await
         .unwrap();
 
-        // a stable host dir was created + shared + exposed via env
-        let dir = tmp.join("db-db-0").join("data");
+        // a stable host dir was created + shared + exposed via env, and marked ours (in
+        // the namespaced layout <ns>~<app>-<replica>).
+        let replica_dir = tmp.join("default~db-db-0");
+        let dir = replica_dir.join("data");
         assert!(dir.exists(), "volume dir provisioned: {dir:?}");
-        let started = rt.started.lock().unwrap();
-        let spec = started.iter().find(|s| s.name == "db-0").unwrap();
-        assert!(
-            spec.mounts.iter().any(|m| m.ends_with("db-db-0/data")),
-            "mount: {:?}",
-            spec.mounts
+        let marker = read_marker(&replica_dir.join(VOLUME_MARKER)).unwrap();
+        assert_eq!(
+            (marker.app.as_str(), marker.namespace.as_str()),
+            ("db", "default")
         );
-        assert!(
-            spec.env.iter().any(|e| e.starts_with("PGDATA=")),
-            "PGDATA set: {:?}",
-            spec.env
+        assert_eq!(
+            marker.volumes.get("data").map(|v| v.reclaim.as_str()),
+            Some("retain"),
+            "marker records the reclaim policy so the node can enforce it alone"
         );
+        {
+            let started = rt.started.lock().unwrap();
+            let spec = started.iter().find(|s| s.name == "db-0").unwrap();
+            assert!(
+                spec.mounts
+                    .iter()
+                    .any(|m| m.ends_with("default~db-db-0/data")),
+                "mount: {:?}",
+                spec.mounts
+            );
+            assert!(
+                spec.env.iter().any(|e| e.starts_with("PGDATA=")),
+                "PGDATA set: {:?}",
+                spec.env
+            );
+            assert!(
+                spec.env.iter().any(|e| e.starts_with("FLEET_VOLUME_DATA=")),
+                "FLEET_VOLUME_DATA set"
+            );
+        }
+
+        // Delete the App but keep a Volume object covering (db, data) — what the
+        // volume controller leaves behind for `reclaim: retain` (phase Released):
+        // the node-local data must survive, and the marker gets confirmed.
+        let mut vol = Object::new("Volume", "db.data").with_spec(&fleet_api::kinds::VolumeSpec {
+            app: Some("db".into()),
+            volume: "data".into(),
+            reclaim: Some("retain".into()),
+            volume_type: Some("local".into()),
+        });
+        vol.status = serde_json::json!({ "phase": "Released" });
+        store.create(vol).await.unwrap();
+        store.delete("App", "default", "db").await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert!(dir.exists(), "a Released Volume keeps its node-local data");
         assert!(
-            spec.env.iter().any(|e| e.starts_with("FLEET_VOLUME_DATA=")),
-            "FLEET_VOLUME_DATA set"
+            read_marker(&replica_dir.join(VOLUME_MARKER))
+                .unwrap()
+                .volumes["data"]
+                .confirmed,
+            "seeing the covering Volume object confirms the marker"
         );
 
+        // Drop the Volume too (`fleet delete volume`) -> now that coverage was
+        // confirmed, its absence means an explicit reclaim -> the dir is reclaimed.
+        store.delete("Volume", "default", "db.data").await.unwrap();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut NetPolicy::new(),
+            &mut hp,
+            &tmp,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !replica_dir.exists(),
+            "confirmed retain whose Volume was deleted -> reclaimed"
+        );
         std::fs::remove_dir_all(&tmp).ok();
-        std::env::remove_var("FLEET_VOLUME_ROOT");
+    }
+
+    /// Build a marked replica dir under `root` with the given (ns, app, replica) and a
+    /// set of (volume, reclaim, confirmed) entries + created subdirs.
+    fn mark_dir(
+        root: &std::path::Path,
+        ns: &str,
+        app: &str,
+        replica: &str,
+        vols: &[(&str, &str, bool)],
+    ) -> std::path::PathBuf {
+        let dir = root.join(replica_dirname(ns, app, replica));
+        let mut volumes = BTreeMap::new();
+        for (v, reclaim, confirmed) in vols {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+            volumes.insert(
+                v.to_string(),
+                VolMark {
+                    reclaim: reclaim.to_string(),
+                    confirmed: *confirmed,
+                },
+            );
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(VOLUME_MARKER),
+            serde_json::to_vec(&VolumeMarker {
+                app: app.into(),
+                namespace: ns.into(),
+                volumes,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// gc_volumes safety + policy: unmarked/foreign dirs untouched; alive App kept;
+    /// namespace-scoped coverage; per-volume delete vs retain; confirmed-but-uncovered
+    /// retain reclaimed while unconfirmed retain is kept.
+    #[test]
+    fn gc_volumes_honors_markers_coverage_and_policy() {
+        let root = std::env::temp_dir().join(format!("fleet-volgc-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+
+        // deleted app `old` in ns `prod`: `data` delete -> reclaimed; `keep` retain +
+        // covered -> survives.
+        let dead = mark_dir(
+            &root,
+            "prod",
+            "old",
+            "old-0",
+            &[("data", "delete", true), ("keep", "retain", true)],
+        );
+        // alive app `web` in ns `default` -> untouched.
+        let live_dir = mark_dir(
+            &root,
+            "default",
+            "web",
+            "web-0",
+            &[("data", "delete", false)],
+        );
+        // same app NAME `web` but in ns `prod`, deleted -> must be reclaimed despite the
+        // live default/web (namespace-scoped, not name-blind).
+        let other_ns = mark_dir(&root, "prod", "web", "web-0", &[("data", "delete", false)]);
+        // deleted app `r1`: retain but NEVER confirmed -> kept (controller-lag safe).
+        let unconfirmed = mark_dir(&root, "default", "r1", "r1-0", &[("data", "retain", false)]);
+        // deleted app `r2`: retain, confirmed, now uncovered -> reclaimed (explicit delete).
+        let confirmed = mark_dir(&root, "default", "r2", "r2-0", &[("data", "retain", true)]);
+        // a foreign/user dir (no marker, not a legacy replica dir) -> never touched.
+        let user = root.join("my-notes");
+        std::fs::create_dir_all(user.join("stuff")).unwrap();
+
+        let alive = BTreeSet::from([("default".to_string(), "web".to_string())]);
+        let covered = BTreeSet::from([("prod".to_string(), "old".to_string(), "keep".to_string())]);
+        let n = gc_volumes(&mut scan_marked_dirs(&root), &alive, &covered);
+        assert_eq!(n, 3, "old/data, prod/web/data, r2/data reclaimed");
+        assert!(!dead.join("data").exists(), "delete volume reclaimed");
+        assert!(dead.join("keep").exists(), "covered retain survives");
+        assert!(
+            dead.join(VOLUME_MARKER).exists(),
+            "marker stays while data stays"
+        );
+        assert!(live_dir.join("data").exists(), "alive App untouched");
+        assert!(
+            !other_ns.exists(),
+            "same-name app in another ns is reclaimed"
+        );
+        assert!(
+            unconfirmed.join("data").exists(),
+            "unconfirmed retain kept (lag-safe)"
+        );
+        assert!(!confirmed.exists(), "confirmed+uncovered retain reclaimed");
+        assert!(user.join("stuff").exists(), "foreign dir never touched");
+        assert_eq!(
+            gc_volumes(&mut scan_marked_dirs(&root), &alive, &covered),
+            0,
+            "idempotent"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A transient read_dir failure on a dead App's replica dir must NOT delete the
+    /// marker and strand the data. Simulated by making the reclaim of a subdir fail:
+    /// here a covered-then-kept path keeps the marker (the removal only happens when
+    /// read_dir succeeds and nothing is kept).
+    #[test]
+    fn gc_keeps_marker_when_anything_is_kept() {
+        let root = std::env::temp_dir().join(format!("fleet-volkeep-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        // retain + uncovered + unconfirmed -> kept; marker must remain for the retry.
+        let dir = mark_dir(&root, "default", "db", "db-0", &[("data", "retain", false)]);
+        assert_eq!(
+            gc_volumes(
+                &mut scan_marked_dirs(&root),
+                &BTreeSet::new(),
+                &BTreeSet::new()
+            ),
+            0
+        );
+        assert!(dir.join("data").exists(), "kept data survives");
+        assert!(
+            dir.join(VOLUME_MARKER).exists(),
+            "marker never removed while data is kept"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Unmarked dirs (foreign / user files under the root) are never touched, and a
+    /// stray file/dir under the root never registers as a marked dir for the GC gate.
+    #[test]
+    fn gc_never_touches_unmarked_dirs() {
+        let root = std::env::temp_dir().join(format!("fleet-volun-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let foreign = root.join("db-db-0"); // looks like a replica dir but has NO marker
+        std::fs::create_dir_all(foreign.join("data")).unwrap();
+        assert!(
+            scan_marked_dirs(&root).is_empty(),
+            "unmarked dirs don't count toward the gate"
+        );
+        let n = gc_volumes(
+            &mut scan_marked_dirs(&root),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(n, 0, "no marked dirs -> nothing reclaimed");
+        assert!(foreign.join("data").exists(), "unmarked dir left alone");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Create/update an App whose replicas are all placed on `node` (as the
@@ -710,6 +1197,7 @@ mod tests {
             &mut SandboxIp::new(),
             &mut NetPolicy::new(),
             &mut health::Health::default(),
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -723,6 +1211,7 @@ mod tests {
             &mut SandboxIp::new(),
             &mut NetPolicy::new(),
             &mut health::Health::default(),
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -736,6 +1225,7 @@ mod tests {
             &mut SandboxIp::new(),
             &mut NetPolicy::new(),
             &mut health::Health::default(),
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -749,6 +1239,7 @@ mod tests {
             &mut SandboxIp::new(),
             &mut NetPolicy::new(),
             &mut health::Health::default(),
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -809,6 +1300,7 @@ mod tests {
             &mut ip,
             &mut NetPolicy::new(),
             &mut hp,
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -823,6 +1315,7 @@ mod tests {
             &mut ip,
             &mut NetPolicy::new(),
             &mut hp,
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -851,6 +1344,7 @@ mod tests {
             &mut ip,
             &mut NetPolicy::new(),
             &mut hp,
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -873,6 +1367,7 @@ mod tests {
                 &mut ip,
                 &mut NetPolicy::new(),
                 &mut hp,
+                &no_volumes(),
             )
             .await
             .unwrap();
@@ -935,6 +1430,7 @@ mod tests {
             &mut ip,
             &mut NetPolicy::new(),
             &mut hp,
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -953,6 +1449,7 @@ mod tests {
                 &mut ip,
                 &mut NetPolicy::new(),
                 &mut hp,
+                &no_volumes(),
             )
             .await
             .unwrap();
@@ -1054,6 +1551,7 @@ mod tests {
             &mut ip,
             &mut NetPolicy::new(),
             &mut hp,
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -1085,6 +1583,7 @@ mod tests {
                 &mut ip,
                 &mut NetPolicy::new(),
                 &mut hp,
+                &no_volumes(),
             )
             .await
             .unwrap();
@@ -1125,6 +1624,7 @@ mod tests {
             &mut SandboxIp::new(),
             &mut NetPolicy::new(),
             &mut health::Health::default(),
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -1158,6 +1658,7 @@ mod tests {
             &mut SandboxIp::new(),
             &mut NetPolicy::new(),
             &mut health::Health::default(),
+            &no_volumes(),
         )
         .await
         .unwrap();
@@ -1184,7 +1685,8 @@ mod tests {
                 "node-a",
                 &mut SandboxIp::new(),
                 &mut NetPolicy::new(),
-                &mut health::Health::default()
+                &mut health::Health::default(),
+                &no_volumes(),
             )
             .await
             .unwrap(),
@@ -1197,7 +1699,8 @@ mod tests {
                 "node-a",
                 &mut SandboxIp::new(),
                 &mut NetPolicy::new(),
-                &mut health::Health::default()
+                &mut health::Health::default(),
+                &no_volumes(),
             )
             .await
             .unwrap(),

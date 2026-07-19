@@ -700,6 +700,30 @@ pub fn render_table(kind: &str, items: &[Object]) -> String {
                 );
             }
         }
+        "Volume" => {
+            let _ = writeln!(
+                out,
+                "{:<24} {:<12} {:<10} {:<10} AGE",
+                "NAME", "NAMESPACE", "PHASE", "APP"
+            );
+            for o in items {
+                let phase = o
+                    .status
+                    .get("phase")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("-");
+                let app = o.spec.get("app").and_then(|v| v.as_str()).unwrap_or("-");
+                let _ = writeln!(
+                    out,
+                    "{:<24} {:<12} {:<10} {:<10} {}",
+                    o.metadata.name,
+                    o.metadata.namespace,
+                    phase,
+                    app,
+                    age(o)
+                );
+            }
+        }
         _ => {
             let _ = writeln!(out, "{:<24} {:<16} AGE", "NAME", "NAMESPACE");
             for o in items {

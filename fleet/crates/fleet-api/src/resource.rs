@@ -86,6 +86,15 @@ impl Object {
         self.spec = serde_json::to_value(spec).unwrap_or(serde_json::Value::Null);
         self
     }
+
+    /// The scheduler-written `status.placement` map ({replica → node}), or empty. The
+    /// service, volume, and scheduler controllers all read this same shape.
+    pub fn placement(&self) -> BTreeMap<String, String> {
+        self.status
+            .get("placement")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// The identity of an object in the store.
