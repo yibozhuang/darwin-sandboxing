@@ -27,7 +27,7 @@ fi
 # registry — solving the bootstrap), then deploy it as a fleet App.
 echo "building + deploying the in-cluster registry ..."
 compile_rs "$EX_DIR/00-registry/registry.rs" "$EX_DIR/00-registry/registry"
-"$KEG" build -f "$EX_DIR/00-registry/Dsbxfile" >/dev/null
+"$KEG" build -f "$EX_DIR/00-registry/Dsbxfile" -t keg-registry:1 >/dev/null
 "$FLEET" apply -f "$EX_DIR/00-registry/registry.yaml" >/dev/null
 if wait_url "http://$REGISTRY/v2/" 40; then
     echo "registry up at http://$REGISTRY  (push here: keg push <img> $REGISTRY/<img>)"

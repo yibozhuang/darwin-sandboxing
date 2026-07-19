@@ -25,6 +25,7 @@ enum Cmd {
         file: Option<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Name the image (name:tag). Untagged builds get a generated unique tag.
         #[arg(short, long)]
         tag: Option<String>,
         /// Set a build arg (KEY=VAL), substituted as ${KEY}. Repeatable.
@@ -262,13 +263,13 @@ enum ComposeCmd {
     Rm { services: Vec<String> },
 }
 
-const INIT_TEMPLATE: &str = r#"# Dsbxfile — build a sandboxed image with `keg build -f Dsbxfile`.
+const INIT_TEMPLATE: &str = r#"# Dsbxfile — build a sandboxed image with `keg build -f Dsbxfile -t myapp:1`.
 # A Dsbxfile declares the workload (identity) + the capabilities it needs.
-# Deployment choices (resource caps, host-path sharing, lockdown level) are
-# `keg run` flags, not baked into the image. Private-tmp + process-hiding are
-# applied by default. ${BUNDLE}/${MODEL_CACHE} are expanded by `keg run`.
-
-TAG myapp:1
+# The image name comes from `keg build -t` (a tag names the image in the
+# store/registry, not the build). Deployment choices (resource caps, host-path
+# sharing, lockdown level) are `keg run` flags, not baked into the image.
+# Private-tmp + process-hiding are applied by default. ${BUNDLE}/${MODEL_CACHE}
+# are expanded by `keg run`.
 
 # Identity:
 # FROM mybase:1                  # reuse a base image's layers
@@ -391,7 +392,7 @@ fn build(
     // Plain bundle-dir build (no Dsbxfile, no cache/FROM).
     let Some(f) = file else {
         let b = bundle.context("provide a <bundle> dir or --file <Dsbxfile>")?;
-        let tag = tag.unwrap_or_else(|| "keg-bundle:latest".into());
+        let tag = tag.unwrap_or_else(keg::builder::default_tag);
         let keep = output.is_some();
         let layout = output.unwrap_or_else(|| {
             std::env::temp_dir().join(format!("keg-out-{}", std::process::id()))

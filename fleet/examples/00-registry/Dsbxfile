@@ -1,7 +1,6 @@
 # Package the pure-Rust OCI registry binary as a keg image.
 #   rustc -O registry.rs -o registry        # build the binary first
-#   keg build -f Dsbxfile                    # -> keg-registry:1 in the local store
-TAG keg-registry:1
+#   keg build -f Dsbxfile -t keg-registry:1  # -> keg-registry:1 in the local store
 COPY ./registry app/registry
 # 5000 is macOS AirPlay Receiver, so serve on 5001. (No inline comments on ENV lines —
 # the value would swallow them.)

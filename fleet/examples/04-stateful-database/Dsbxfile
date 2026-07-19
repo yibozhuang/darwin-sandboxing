@@ -1,4 +1,3 @@
-TAG db:1
 COPY ./db.sh app/db.sh
 CMD ["/bin/sh","${BUNDLE}/app/db.sh"]
 ENV PATH=/usr/bin:/bin

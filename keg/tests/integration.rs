@@ -46,13 +46,18 @@ fn dsbxfile(root: &Path, body: &str) -> PathBuf {
     p
 }
 
-const ECHO: &str = "TAG demo:1\nCMD [\"/bin/echo\",\"hello-keg\"]\n";
+/// `keg build -f <file> -t <tag>` (a Dsbxfile carries no name; the tag is CLI-side).
+fn build(root: &Path, file: &Path, tag: &str) -> Output {
+    keg(root, &["build", "-f", file.to_str().unwrap(), "-t", tag])
+}
+
+const ECHO: &str = "CMD [\"/bin/echo\",\"hello-keg\"]\n";
 
 #[test]
 fn build_images_inspect_rmi() {
     let r = root("img");
     let f = dsbxfile(&r, ECHO);
-    let b = keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    let b = build(&r, &f, "demo:1");
     assert!(
         b.status.success(),
         "build failed: {}",
@@ -76,7 +81,7 @@ fn build_images_inspect_rmi() {
 fn tag_save_load_roundtrip() {
     let r = root("save");
     let f = dsbxfile(&r, ECHO);
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    build(&r, &f, "demo:1");
 
     assert!(keg(&r, &["tag", "demo:1", "demo:copy"]).status.success());
     assert!(out(&keg(&r, &["images"])).contains("demo:copy"));
@@ -101,10 +106,7 @@ fn tag_save_load_roundtrip() {
 #[test]
 fn build_cache_hits() {
     let r = root("cache");
-    let f = dsbxfile(
-        &r,
-        "TAG c:1\nRUN echo x > m.txt\nCMD [\"/bin/echo\",\"hi\"]\n",
-    );
+    let f = dsbxfile(&r, "RUN echo x > m.txt\nCMD [\"/bin/echo\",\"hi\"]\n");
     let first = keg(
         &r,
         &["build", "-f", f.to_str().unwrap(), "--no-sandbox-build"],
@@ -174,7 +176,7 @@ fn prune_and_ps_empty() {
     let r = root("prune");
     assert!(out(&keg(&r, &["ps"])).contains("no containers"));
     let f = dsbxfile(&r, ECHO);
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    build(&r, &f, "demo:1");
     keg(&r, &["rmi", "demo:1"]);
     assert!(keg(&r, &["prune"]).status.success());
 }
@@ -206,21 +208,12 @@ fn from_base_shares_layer() {
     // base image with some content
     std::fs::create_dir_all(r.join("envsrc")).unwrap();
     std::fs::write(r.join("envsrc/lib.txt"), "BASE").unwrap();
-    let base = dsbxfile(
-        &r,
-        "TAG base:1\nCOPY ./envsrc env\nCMD [\"/bin/echo\",\"b\"]\n",
-    );
-    assert!(keg(&r, &["build", "-f", base.to_str().unwrap()])
-        .status
-        .success());
+    let base = dsbxfile(&r, "COPY ./envsrc env\nCMD [\"/bin/echo\",\"b\"]\n");
+    assert!(build(&r, &base, "base:1").status.success());
     // child FROM base
     let child = r.join("Dsbxfile.child");
-    std::fs::write(
-        &child,
-        "FROM base:1\nTAG child:1\nCMD [\"/bin/echo\",\"c\"]\n",
-    )
-    .unwrap();
-    let cb = keg(&r, &["build", "-f", child.to_str().unwrap()]);
+    std::fs::write(&child, "FROM base:1\nCMD [\"/bin/echo\",\"c\"]\n").unwrap();
+    let cb = build(&r, &child, "child:1");
     assert!(
         cb.status.success(),
         "child build: {}",
@@ -239,11 +232,19 @@ fn build_arg_label_and_config() {
     let r = root("args");
     let f = dsbxfile(
         &r,
-        "ARG MSG=default\nLABEL maintainer=alice\nTAG a:1\nCMD [\"/bin/echo\",\"${MSG}\"]\n",
+        "ARG MSG=default\nLABEL maintainer=alice\nCMD [\"/bin/echo\",\"${MSG}\"]\n",
     );
     let b = keg(
         &r,
-        &["build", "-f", f.to_str().unwrap(), "--build-arg", "MSG=hi"],
+        &[
+            "build",
+            "-f",
+            f.to_str().unwrap(),
+            "-t",
+            "a:1",
+            "--build-arg",
+            "MSG=hi",
+        ],
     );
     assert!(
         b.status.success(),
@@ -269,16 +270,16 @@ fn compose_up_ps_logs_down() {
     // one service builds a Dsbxfile, one runs a pre-built image
     let one = dsbxfile(
         &r,
-        "TAG svc-one:1\nCMD [\"/bin/sh\",\"-c\",\"echo one-up; sleep 30\"]\nEXEC\n",
+        "CMD [\"/bin/sh\",\"-c\",\"echo one-up; sleep 30\"]\nEXEC\n",
     );
     let _ = std::fs::rename(&one, r.join("Dsbxfile.one"));
     let two = r.join("Dsbxfile.two");
     std::fs::write(
         &two,
-        "TAG prebuilt:1\nCMD [\"/bin/sh\",\"-c\",\"echo two-up; sleep 30\"]\nEXEC\n",
+        "CMD [\"/bin/sh\",\"-c\",\"echo two-up; sleep 30\"]\nEXEC\n",
     )
     .unwrap();
-    keg(&r, &["build", "-f", two.to_str().unwrap()]);
+    build(&r, &two, "prebuilt:1");
 
     let compose = r.join("keg-compose.yml");
     std::fs::write(
@@ -309,15 +310,11 @@ fn compose_up_ps_logs_down() {
 fn compose_config_and_build() {
     // config + build need no sandbox, so this runs without dsbx.
     let r = root("ccfg");
-    std::fs::write(
-        r.join("Dsbxfile.a"),
-        "TAG ca:1\nCMD [\"/bin/echo\",\"a\"]\n",
-    )
-    .unwrap();
+    std::fs::write(r.join("Dsbxfile.a"), "CMD [\"/bin/echo\",\"a\"]\n").unwrap();
     let compose = r.join("keg-compose.yml");
     std::fs::write(
         &compose,
-        "name: cc\nservices:\n  a:\n    build: ./Dsbxfile.a\n    expose: 9000\n  b:\n    image: someimg:1\n    depends_on: [a]\n",
+        "name: cc\nservices:\n  a:\n    build: ./Dsbxfile.a\n    expose: 9000\n  b:\n    image: someimg:1\n    depends_on: [a]\n  c:\n    build: ./Dsbxfile.a\n    image: named:2\n",
     )
     .unwrap();
     let cf = compose.to_str().unwrap();
@@ -339,8 +336,12 @@ fn compose_config_and_build() {
         "build: {}",
         String::from_utf8_lossy(&b.stderr)
     );
-    assert!(out(&b).contains("ca:1"));
-    assert!(out(&keg(&r, &["images"])).contains("ca:1"));
+    // built services are tagged <project>-<service>:latest — unless `image:`
+    // names the build (docker semantics)
+    assert!(out(&b).contains("cc-a:latest"));
+    assert!(out(&b).contains("named:2"));
+    let imgs = out(&keg(&r, &["images"]));
+    assert!(imgs.contains("cc-a:latest") && imgs.contains("named:2"));
 }
 
 #[test]
@@ -353,12 +354,12 @@ fn compose_depends_on_and_discovery() {
     // injected and connects over the shared host loopback.
     std::fs::write(
         r.join("Dsbxfile.api"),
-        "TAG cd-api:1\nCMD [\"/usr/bin/nc\",\"-l\",\"127.0.0.1\",\"8099\"]\nNETWORK\n",
+        "CMD [\"/usr/bin/nc\",\"-l\",\"127.0.0.1\",\"8099\"]\nNETWORK\n",
     )
     .unwrap();
     std::fs::write(
         r.join("Dsbxfile.web"),
-        "TAG cd-web:1\nCMD [\"/bin/sh\",\"-c\",\"for i in 1 2 3; do echo REACHED-API | /usr/bin/nc -w2 ${API_HOST} ${API_PORT} && break; sleep 1; done\"]\nNETWORK\nEXEC\n",
+        "CMD [\"/bin/sh\",\"-c\",\"for i in 1 2 3; do echo REACHED-API | /usr/bin/nc -w2 ${API_HOST} ${API_PORT} && break; sleep 1; done\"]\nNETWORK\nEXEC\n",
     )
     .unwrap();
     let compose = r.join("keg-compose.yml");
@@ -397,7 +398,7 @@ fn version_and_df() {
     let r = root("ver");
     assert!(out(&keg(&r, &["version"])).contains("keg "));
     let f = dsbxfile(&r, ECHO);
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    build(&r, &f, "demo:1");
     let df = out(&keg(&r, &["df"]));
     assert!(
         df.contains("images:") && df.contains("store size:"),
@@ -411,8 +412,8 @@ fn cp_and_ps_filter() {
         return;
     }
     let r = root("cp");
-    let f = dsbxfile(&r, "TAG s:1\nCMD [\"/bin/sleep\",\"60\"]\n");
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    let f = dsbxfile(&r, "CMD [\"/bin/sleep\",\"60\"]\n");
+    build(&r, &f, "s:1");
     assert!(keg(&r, &["run", "-d", "--name", "k1", "s:1"])
         .status
         .success());
@@ -442,9 +443,9 @@ fn container_logs_stats_restart() {
     let r = root("ops");
     let f = dsbxfile(
         &r,
-        "TAG s:1\nCMD [\"/bin/sh\",\"-c\",\"echo started; sleep 60\"]\nEXEC\n",
+        "CMD [\"/bin/sh\",\"-c\",\"echo started; sleep 60\"]\nEXEC\n",
     );
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    build(&r, &f, "s:1");
     assert!(keg(&r, &["run", "-d", "--name", "o1", "s:1"])
         .status
         .success());
@@ -463,7 +464,7 @@ fn run_foreground() {
     }
     let r = root("run");
     let f = dsbxfile(&r, ECHO);
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    build(&r, &f, "demo:1");
     let o = keg(&r, &["run", "demo:1"]);
     assert!(
         out(&o).contains("hello-keg"),
@@ -479,8 +480,8 @@ fn run_command_override_and_env() {
         return;
     }
     let r = root("ovr");
-    let f = dsbxfile(&r, "TAG s:1\nCMD [\"/bin/sleep\",\"60\"]\n");
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    let f = dsbxfile(&r, "CMD [\"/bin/sleep\",\"60\"]\n");
+    build(&r, &f, "s:1");
     // command override: run echo instead of sleep
     let o = keg(&r, &["run", "s:1", "/bin/echo", "overridden"]);
     assert!(out(&o).contains("overridden"));
@@ -495,8 +496,8 @@ fn container_lifecycle() {
         return;
     }
     let r = root("life");
-    let f = dsbxfile(&r, "TAG s:1\nCMD [\"/bin/sleep\",\"60\"]\n");
-    keg(&r, &["build", "-f", f.to_str().unwrap()]);
+    let f = dsbxfile(&r, "CMD [\"/bin/sleep\",\"60\"]\n");
+    build(&r, &f, "s:1");
 
     let run = keg(&r, &["run", "-d", "--name", "c1", "s:1"]);
     assert!(

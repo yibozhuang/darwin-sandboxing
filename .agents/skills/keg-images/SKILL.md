@@ -15,9 +15,12 @@ Describes a workload's **identity + capabilities** (deploy-time controls like ca
 `keg run` flags, not build instructions). macOS has no rootfs, so a build assembles a **bundle
 dir + a dsbx policy**, not a rootfs.
 
+The image *name* is **not** an instruction — a tag names the image in the store/registry, so
+it comes from `keg build -t name:tag` (untagged builds get a generated unique tag; `keg compose`
+tags built services `<project>-<service>:latest`, or the service's `image:` when set).
+
 | Instruction | Meaning |
 |---|---|
-| `TAG name:tag` | image tag (`--tag`/`-t` overrides) |
 | `FROM <image>` | build on a base image: inherit its files + CMD/ENV/WORKDIR/caps (child overrides CMD/WORKDIR, overrides ENV per-key, unions caps) |
 | `COPY <src> <dest>` | copy a host path into the bundle |
 | `RUN <cmd>` | build-time step, **sandboxed** (net+exec allowed, writes confined to the bundle/caches) |
@@ -33,7 +36,7 @@ cache) in the policy/env, so images are location-independent. Exclude files with
 ## Common flow
 
 ```sh
-keg build -f Dsbxfile [-t name:tag]          # -> local store  (also --build-arg K=V)
+keg build -f Dsbxfile -t name:tag            # -> local store  (also --build-arg K=V)
 keg run [opts] <tag> [cmd...]                # foreground; -d --name for a managed container
 keg ps / logs <n> / exec <n> <cmd> / stop|rm # container lifecycle
 keg push <tag> <registry>/<repo>:tag         # creds: $KEG_USER/$KEG_PASS, else `keg login`

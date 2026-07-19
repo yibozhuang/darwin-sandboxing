@@ -1,5 +1,4 @@
 # api: the shared httpbase image, versioned via --build-arg to demo a rolling update.
-TAG api:1
 FROM httpbase:1
 ARG VERSION=v1
 ENV PORT=8080

@@ -1,6 +1,6 @@
 # A generic Python CLI built from scratch (standalone python + a pip package).
-# Swap the URL/package/CMD for any tool.  keg build -f Dsbxfile ; keg run cowsay-keg:1
-TAG cowsay-keg:1
+# Swap the URL/package/CMD for any tool.
+#   keg build -f Dsbxfile -t cowsay-keg:1 ; keg run cowsay-keg:1
 RUN curl -sL https://github.com/astral-sh/python-build-standalone/releases/download/20260623/cpython-3.12.13+20260623-aarch64-apple-darwin-install_only.tar.gz -o py.tgz && tar -xzf py.tgz && mv python env
 RUN ./env/bin/python3 -m pip install --quiet --no-input cowsay
 CMD ["${BUNDLE}/env/bin/python3","-m","cowsay","-t","hello from a sandboxed, self-contained keg image"]

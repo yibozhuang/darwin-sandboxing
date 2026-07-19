@@ -33,7 +33,7 @@ cd 00-registry && ./run.sh
 Then push anything to it:
 
 ```sh
-keg build -f some/Dsbxfile              # -> myapp:1 in the local store
+keg build -f some/Dsbxfile -t myapp:1   # -> myapp:1 in the local store
 keg push myapp:1 127.0.0.1:5001/myapp:1 # -> the fleet-hosted registry
 fleet apply -f myapp.yaml               # image: 127.0.0.1:5001/myapp:1 — the agent pulls it
 ```

@@ -259,6 +259,16 @@ fn iname(project: &str, svc: &str) -> String {
     format!("{project}-{svc}")
 }
 
+/// Tag for a service built from `build:` — the service's `image:` when set
+/// (docker semantics: `image` names what `build` produces), else derived from
+/// project + service, so the Dsbxfile stays name-free and two projects sharing
+/// one never collide.
+fn build_tag(def: &Service, project: &str, svc: &str) -> String {
+    def.image
+        .clone()
+        .unwrap_or_else(|| format!("{project}-{svc}:latest"))
+}
+
 /// Topological start order honoring `depends_on` (deps first). Errors on cycles.
 fn order(c: &Compose) -> Result<Vec<String>> {
     let mut indeg: BTreeMap<String, usize> = c
@@ -390,8 +400,15 @@ pub fn up(file: &Path, only: &[String], no_cache: bool, active: &[String]) -> Re
         let image = match (&def.build, &def.image) {
             (Some(b), _) => {
                 let dsbxfile = ctx.map(|c| c.join(b)).unwrap_or_else(|| b.into());
-                builder::build_dsbxfile(&dsbxfile, None, None, &BTreeMap::new(), false, no_cache)?
-                    .tag
+                builder::build_dsbxfile(
+                    &dsbxfile,
+                    None,
+                    Some(&build_tag(def, &project, &svc)),
+                    &BTreeMap::new(),
+                    false,
+                    no_cache,
+                )?
+                .tag
             }
             (None, Some(img)) => img.clone(),
             (None, None) => anyhow::bail!("service '{svc}' needs `image` or `build`"),
@@ -443,13 +460,21 @@ fn net_discovery(c: &Compose, plan: &crate::network::Plan, svc: &str) -> Vec<Str
 /// Build the images of services that have `build:` (subset or all), without running.
 pub fn build(file: &Path, only: &[String], no_cache: bool) -> Result<()> {
     let c = load(file)?;
+    let project = project_name(&c, file);
     let ctx = file.parent().filter(|p| !p.as_os_str().is_empty());
     let mut built = false;
     for svc in selected(&c, only)? {
-        if let Some(b) = &c.services[&svc].build {
+        let def = &c.services[&svc];
+        if let Some(b) = &def.build {
             let dsbxfile = ctx.map(|c| c.join(b)).unwrap_or_else(|| b.into());
-            let r =
-                builder::build_dsbxfile(&dsbxfile, None, None, &BTreeMap::new(), false, no_cache)?;
+            let r = builder::build_dsbxfile(
+                &dsbxfile,
+                None,
+                Some(&build_tag(def, &project, &svc)),
+                &BTreeMap::new(),
+                false,
+                no_cache,
+            )?;
             println!(
                 "built {svc} -> {}{}",
                 r.tag,
@@ -621,7 +646,15 @@ pub fn run(file: &Path, service: &str, command: &[String], no_cache: bool) -> Re
     let image = match (&def.build, &def.image) {
         (Some(b), _) => {
             let dsbxfile = ctx.map(|c| c.join(b)).unwrap_or_else(|| b.into());
-            builder::build_dsbxfile(&dsbxfile, None, None, &BTreeMap::new(), false, no_cache)?.tag
+            builder::build_dsbxfile(
+                &dsbxfile,
+                None,
+                Some(&build_tag(def, &project_name(&c, file), service)),
+                &BTreeMap::new(),
+                false,
+                no_cache,
+            )?
+            .tag
         }
         (None, Some(img)) => img.clone(),
         (None, None) => anyhow::bail!("service '{service}' needs `image` or `build`"),

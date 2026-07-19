@@ -20,5 +20,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # HTTP with rustls TLS (no OpenSSL/system TLS, no shell-out).
 ureq = { version = "2", features = ["json"] }
 base64 = "0.22"
+uuid = { workspace = true }
 serde_norway = "0.9.42"
 libc = "0.2.186"
