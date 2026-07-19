@@ -40,8 +40,12 @@ enum Cmd {
     /// Show or set CLI defaults (~/.keg/config.toml).
     Config {
         /// Set the default registry prefix for short push targets (e.g. ghcr.io/me).
-        #[arg(long)]
-        registry: Option<String>,
+        #[arg(long = "default-registry", alias = "registry")]
+        default_registry: Option<String>,
+        /// Mark a registry as plain-HTTP, no TLS (e.g. registry.internal:5000).
+        /// Repeatable; omit the port to match any port on that host.
+        #[arg(long = "insecure-registry", value_name = "HOST[:PORT]")]
+        insecure_registry: Vec<String>,
     },
     /// Bring a multi-sandbox project up/down from a compose file (YAML).
     Compose {
@@ -440,21 +444,22 @@ fn main() -> Result<()> {
             no_sandbox_build,
             no_cache,
         )?,
-        Cmd::Config { registry } => {
+        Cmd::Config {
+            default_registry,
+            insecure_registry,
+        } => {
             let mut cfg = config::load();
-            if let Some(r) = registry {
-                cfg.registry = Some(r);
-                config::save(&cfg)?;
-                println!("set registry = {}", cfg.registry.as_deref().unwrap_or(""));
-            } else {
-                println!(
-                    "registry = {}",
-                    cfg.registry.as_deref().unwrap_or("(unset)")
-                );
-                for (k, v) in &cfg.build_args {
-                    println!("build_arg {k} = {v}");
-                }
+            let changed = default_registry.is_some() || !insecure_registry.is_empty();
+            if let Some(r) = default_registry {
+                cfg.default_registry = Some(r);
             }
+            for host in &insecure_registry {
+                cfg.set_insecure(host);
+            }
+            if changed {
+                config::save(&cfg)?;
+            }
+            print!("{cfg}");
         }
         Cmd::Compose {
             file,
@@ -546,7 +551,7 @@ fn main() -> Result<()> {
             let target = match reference {
                 Some(r) => r,
                 None => {
-                    let reg = config::load().registry.context(
+                    let reg = config::load().default_registry.context(
                         "no target given and no default registry set (keg config --registry ...)",
                     )?;
                     config::expand_target(&reg, &image)

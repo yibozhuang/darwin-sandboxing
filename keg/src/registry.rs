@@ -105,30 +105,37 @@ fn split_top_commas(s: &str) -> Vec<String> {
 
 pub struct Client {
     agent: ureq::Agent,
-    base: String, // https://<registry>
+    base: String,     // <scheme>://<registry>
+    registry: String, // host[:port] this client talks to
     repo: String,
     creds: Option<(String, String)>,
     token: Option<String>,
+    /// Whether this client's own registry is plain HTTP.
+    plaintext: bool,
+}
+
+/// Plain HTTP for loopback, or a registry marked `insecure` in the config; HTTPS otherwise.
+fn is_plaintext_registry(registry: &str) -> bool {
+    registry.starts_with("localhost")
+        || registry.starts_with("127.0.0.1")
+        || crate::config::is_insecure(registry)
 }
 
 impl Client {
     pub fn new(reference: &Reference, creds: Option<(String, String)>) -> Self {
-        // Plain HTTP for localhost (local/test registries); HTTPS otherwise.
-        let scheme = if reference.registry.starts_with("localhost")
-            || reference.registry.starts_with("127.0.0.1")
-        {
-            "http"
-        } else {
-            "https"
-        };
+        // From config, not a parameter, so every caller (CLI or embedder) behaves the same.
+        let plaintext = is_plaintext_registry(&reference.registry);
+        let scheme = if plaintext { "http" } else { "https" };
         Client {
             agent: ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(60))
                 .build(),
             base: format!("{scheme}://{}", reference.registry),
+            registry: reference.registry.clone(),
             repo: reference.repository.clone(),
             creds,
             token: None,
+            plaintext,
         }
     }
 
@@ -149,7 +156,7 @@ impl Client {
                 // request below. Require a TLS realm (or an explicit localhost dev registry)
                 // so a hostile/MITM'd registry can't set `realm` to an http:// URL of its
                 // choosing and harvest the credentials in cleartext.
-                if self.creds.is_some() && !realm_is_safe(&realm) {
+                if self.creds.is_some() && !realm_is_safe(&realm, &self.registry, self.plaintext) {
                     bail!(
                         "refusing to send registry credentials to a non-HTTPS auth realm {realm:?}"
                     );
@@ -307,12 +314,14 @@ fn read_body(resp: ureq::Response, max: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Whether an auth realm is safe to send Basic credentials to: a TLS URL, or an explicit
-/// loopback dev registry (which legitimately runs plain HTTP on this machine).
-fn realm_is_safe(realm: &str) -> bool {
+/// Whether an auth realm is safe for Basic credentials: TLS, loopback, or a plaintext realm
+/// on this same registry when it's marked insecure. Blocks a hostile registry from steering
+/// credentials to a plaintext host of its choosing.
+fn realm_is_safe(realm: &str, registry: &str, plaintext: bool) -> bool {
     realm.starts_with("https://")
         || realm.starts_with("http://localhost")
         || realm.starts_with("http://127.0.0.1")
+        || (plaintext && realm.starts_with(&format!("http://{registry}")))
 }
 
 /// If `reference` is a `sha256:` digest, verify `data` hashes to it. A tag reference (no
@@ -425,11 +434,40 @@ mod tests {
 
     #[test]
     fn realm_is_safe_requires_tls_or_loopback() {
-        assert!(realm_is_safe("https://auth.example.io/token"));
-        assert!(realm_is_safe("http://localhost:5000/token"));
-        assert!(realm_is_safe("http://127.0.0.1/token"));
+        let reg = "registry.example.io";
+        assert!(realm_is_safe("https://auth.example.io/token", reg, false));
+        assert!(realm_is_safe("http://localhost:5000/token", reg, false));
+        assert!(realm_is_safe("http://127.0.0.1/token", reg, false));
         // The attack this blocks: a challenge steering Basic creds to a plaintext host.
-        assert!(!realm_is_safe("http://evil.example.io/token"));
-        assert!(!realm_is_safe("http://10.0.0.5/token"));
+        assert!(!realm_is_safe("http://evil.example.io/token", reg, false));
+        assert!(!realm_is_safe("http://10.0.0.5/token", reg, false));
+    }
+
+    #[test]
+    fn plaintext_registry_only_trusts_a_realm_on_itself() {
+        // Its own plaintext realm is allowed.
+        assert!(realm_is_safe(
+            "http://registry.internal:5000/token",
+            "registry.internal:5000",
+            true
+        ));
+        // But not a different host, even if that one is also marked insecure.
+        assert!(!realm_is_safe(
+            "http://other.internal:5000/token",
+            "registry.internal:5000",
+            true
+        ));
+        // TLS-required registry: its own http realm is still refused.
+        assert!(!realm_is_safe(
+            "http://registry.internal:5000/token",
+            "registry.internal:5000",
+            false
+        ));
+    }
+
+    #[test]
+    fn loopback_is_plaintext_without_any_config() {
+        assert!(is_plaintext_registry("127.0.0.1:15001"));
+        assert!(is_plaintext_registry("localhost:5000"));
     }
 }

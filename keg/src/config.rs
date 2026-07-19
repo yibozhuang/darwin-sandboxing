@@ -1,5 +1,6 @@
 //! User defaults at `~/.keg/config.toml` (next to the store). Keeps the CLI
-//! terse: a default registry for short push/pull targets, and default build args.
+//! terse: a default registry for short push/pull targets, default build args,
+//! and per-registry settings.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -9,11 +10,60 @@ use std::path::PathBuf;
 #[derive(Default, Serialize, Deserialize)]
 pub struct Config {
     /// Default registry prefix for short push targets, e.g. "ghcr.io/me".
-    #[serde(default)]
-    pub registry: Option<String>,
+    #[serde(default, alias = "registry")]
+    pub default_registry: Option<String>,
     /// Default build args (overridable by `--build-arg`).
     #[serde(default)]
     pub build_args: BTreeMap<String, String>,
+    /// Per-registry settings, keyed by `host[:port]`; a key without a port matches any port.
+    #[serde(default)]
+    pub registries: BTreeMap<String, RegistryConfig>,
+}
+
+/// Settings for one registry.
+#[derive(Default, Serialize, Deserialize)]
+pub struct RegistryConfig {
+    /// Served over plain HTTP (no TLS).
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+impl Config {
+    /// Mark `registry` (`host[:port]`) as plain HTTP.
+    pub fn set_insecure(&mut self, registry: &str) {
+        self.registries
+            .entry(registry.to_string())
+            .or_default()
+            .insecure = true;
+    }
+}
+
+/// Renders the settings as `keg config` lists them.
+impl std::fmt::Display for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "default_registry = {}",
+            self.default_registry.as_deref().unwrap_or("(unset)")
+        )?;
+        for (host, r) in &self.registries {
+            writeln!(f, "registries.\"{host}\".insecure = {}", r.insecure)?;
+        }
+        for (k, v) in &self.build_args {
+            writeln!(f, "build_arg {k} = {v}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether `registry` (`host[:port]`) is configured as plain HTTP.
+pub fn is_insecure(registry: &str) -> bool {
+    let cfg = load();
+    let host = registry.split(':').next().unwrap_or(registry);
+    cfg.registries
+        .get(registry)
+        .or_else(|| cfg.registries.get(host))
+        .is_some_and(|r| r.insecure)
 }
 
 fn path() -> PathBuf {

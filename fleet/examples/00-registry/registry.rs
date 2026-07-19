@@ -83,7 +83,12 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
 }
 
 fn resp(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-    let mut r = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+    // One request per connection, so say so: HTTP/1.1 assumes keep-alive otherwise, and a
+    // client that pools the socket hits EOF on its next request.
+    let mut r = format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
     for (k, v) in headers {
         r.push_str(&format!("{k}: {v}\r\n"));
     }

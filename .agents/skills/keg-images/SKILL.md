@@ -36,7 +36,7 @@ cache) in the policy/env, so images are location-independent. Exclude files with
 keg build -f Dsbxfile [-t name:tag]          # -> local store  (also --build-arg K=V)
 keg run [opts] <tag> [cmd...]                # foreground; -d --name for a managed container
 keg ps / logs <n> / exec <n> <cmd> / stop|rm # container lifecycle
-keg push <tag> <registry>/<repo>:tag         # KEG_USER/KEG_PASS from env, never from disk
+keg push <tag> <registry>/<repo>:tag         # creds: $KEG_USER/$KEG_PASS, else `keg login`
 keg pull <ref>                               # into the store
 ```
 
@@ -46,6 +46,9 @@ Run overrides: `-e K=V`, `-v /path[:ro]`, `--isolated`, `-p <port>`/`--network`,
 
 - A **local registry** to push/pull without external services: `fleet/examples/00-registry` runs one
   *as a fleet App* (pure-Rust OCI v2, `127.0.0.1:5001`). Handy for any e2e loop.
+- Registries are **HTTPS-only except loopback**. For a plain-HTTP registry on any other host:
+  `keg config --insecure-registry <host>[:port]` — stored in `~/.keg/config.toml`, honored by
+  every push and pull (including the runtime's, so a sandbox can run such an image).
 - **Self-contained image:** `RUN` steps that build the workload's own runtime into `env/` so it
   needs nothing on the host; large assets (weights) stay out of the image and are fetched into
   `${MODEL_CACHE}` on first run. See `keg/examples/Dsbxfile.qwen`.
