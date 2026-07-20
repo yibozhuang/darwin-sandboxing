@@ -103,18 +103,102 @@ pub fn exists(id: &str) -> bool {
 }
 
 /// Persist the resolved policy alongside the sandbox, so `exec` can reuse it.
+/// The launcher-declared allowed set, persisted NEXT TO `policy.json` rather than inside it.
+///
+/// It cannot live in the policy file: `Isolation::allow_ro`/`allow_rw` are `#[serde(skip)]`
+/// precisely so a policy file can never grant itself access. But `exec` re-loads the saved
+/// policy, and with an empty allowed set `confined` evaluates false — so an exec'd process ran
+/// UNCONFINED while the sandbox's own process was confined. This sidecar is written by dsbx at
+/// spawn (the trusted channel, never a policy file) and re-attached on load, so `exec` is
+/// confined exactly like the sandbox it joins.
+/// NO `#[serde(default)]` on these: a truncated or partially written sidecar must fail to parse
+/// rather than silently deserialize as "no allowed set", which would re-open the sandbox.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AllowedSet {
+    ro: Vec<PathBuf>,
+    rw: Vec<PathBuf>,
+}
+
+fn allowed_sidecar(state_dir: &std::path::Path) -> PathBuf {
+    state_dir.join("allowed.json")
+}
+
+/// Serialize an allowed set for hand-off **in memory**, so a joined `exec` never has to read it
+/// back from disk. The supervisor holds the authoritative policy for as long as the sandbox runs;
+/// passing it straight to the exec helper removes the window where a file could be edited or
+/// deleted between spawn and exec. The on-disk sidecar remains only for the degraded path, when
+/// there is no supervisor left to ask.
+pub fn allowed_to_json(iso: &crate::policy::Isolation) -> Result<String> {
+    Ok(serde_json::to_string(&AllowedSet {
+        ro: iso.allow_ro.clone(),
+        rw: iso.allow_rw.clone(),
+    })?)
+}
+
+/// Apply an allowed set produced by [`allowed_to_json`]. Same strictness as the on-disk path: a
+/// malformed value is an error, never silently "nothing allowed".
+pub fn allowed_from_json(s: &str, iso: &mut crate::policy::Isolation) -> Result<()> {
+    let a: AllowedSet = serde_json::from_str(s).context("unreadable allowed set")?;
+    iso.allow_ro = a.ro;
+    iso.allow_rw = a.rw;
+    Ok(())
+}
+
+/// Write the launcher's allowed set beside a saved policy.
+fn save_allowed(state_dir: &std::path::Path, iso: &crate::policy::Isolation) -> Result<()> {
+    // Shares `allowed_to_json` so the on-disk and in-memory encodings cannot drift apart — they
+    // are read back by the same parser.
+    let p = allowed_sidecar(state_dir);
+    std::fs::write(&p, allowed_to_json(iso)?)?;
+    // 0600 in its own right: the enclosing state dir is only forced to 0700 for detached runs, so
+    // a foreground run would otherwise leave this readable by any local user.
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+/// Re-attach a previously saved allowed set. FAILS CLOSED: a missing or unparseable sidecar is an
+/// error, never "no allowed set". Silently continuing would drop confinement — the caller would
+/// see empty `allow_ro`/`allow_rw`, `confined` would evaluate false, and the process would run
+/// unconfined. Deleting one file must not be enough to re-open a sandbox.
+fn load_allowed(state_dir: &std::path::Path, iso: &mut crate::policy::Isolation) -> Result<()> {
+    let p = allowed_sidecar(state_dir);
+    let t = std::fs::read_to_string(&p).with_context(|| {
+        format!(
+            "no recorded allowed set at {} — refusing to run unconfined; restart the sandbox so \
+             it is written again",
+            p.display()
+        )
+    })?;
+    let a: AllowedSet = serde_json::from_str(&t)
+        .with_context(|| format!("unreadable allowed set at {}", p.display()))?;
+    iso.allow_ro = a.ro;
+    iso.allow_rw = a.rw;
+    Ok(())
+}
+
 pub fn save_policy(id: &str, pol: &crate::policy::Policy) -> Result<()> {
     let d = dir(id);
     std::fs::create_dir_all(&d)?;
     std::fs::write(d.join("policy.json"), serde_json::to_string_pretty(pol)?)?;
+    save_allowed(&d, &pol.isolation)?;
     Ok(())
 }
 
 pub fn load_policy(id: &str) -> Result<crate::policy::Policy> {
     let f = dir(id).join("policy.json");
-    let text = std::fs::read_to_string(&f)
-        .with_context(|| format!("no saved policy for {id} ({})", f.display()))?;
-    Ok(serde_json::from_str(&text)?)
+    load_policy_at(&f).with_context(|| format!("no saved policy for {id} ({})", f.display()))
+}
+
+/// Load a saved policy by path and re-attach its allowed set. Used by the joined-exec helper,
+/// which is handed the `policy.json` path rather than a sandbox id.
+pub fn load_policy_at(policy_json: &std::path::Path) -> Result<crate::policy::Policy> {
+    let text = std::fs::read_to_string(policy_json)?;
+    let mut pol: crate::policy::Policy = serde_json::from_str(&text)?;
+    if let Some(d) = policy_json.parent() {
+        load_allowed(d, &mut pol.isolation)?;
+    }
+    Ok(pol)
 }
 
 pub fn list() -> Vec<State> {
@@ -255,5 +339,77 @@ mod tests {
         };
         assert!(!s.alive());
         assert_eq!(s.effective_status(), "exited");
+    }
+
+    /// A missing or corrupt sidecar must be an ERROR, never "no allowed set". Failing open here
+    /// means deleting one file re-opens a confined sandbox: the caller gets empty allow_ro/allow_rw,
+    /// `confined` evaluates false, and the process runs unconfined.
+    #[test]
+    fn missing_or_corrupt_allowed_set_fails_closed() {
+        let d = std::env::temp_dir().join(format!("dsbx-failclosed-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut iso = crate::policy::Isolation::default();
+
+        assert!(
+            load_allowed(&d, &mut iso).is_err(),
+            "missing sidecar must fail, not silently yield an empty allowed set"
+        );
+
+        std::fs::write(allowed_sidecar(&d), "{\"ro\": [").unwrap(); // truncated
+        assert!(
+            load_allowed(&d, &mut iso).is_err(),
+            "truncated sidecar must fail"
+        );
+
+        std::fs::write(allowed_sidecar(&d), "{}").unwrap(); // parses as empty only if defaults exist
+        assert!(
+            load_allowed(&d, &mut iso).is_err(),
+            "a sidecar missing its fields must fail, not deserialize as no-allowed-set"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The launcher's allowed set MUST survive save -> load. It is `#[serde(skip)]` on the policy
+    /// (so a policy file can't grant itself access), which meant `exec` reloaded an EMPTY set, making
+    /// `confined` false — an exec'd process ran unconfined inside a confined sandbox.
+    ///
+    /// Path-based, so it neither reads nor mutates `$DSBX_ROOT` (that would race parallel tests).
+    #[test]
+    fn allowed_set_round_trips_beside_the_policy() {
+        let d = std::env::temp_dir().join(format!("dsbx-allowed-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+
+        let iso = crate::policy::Isolation {
+            allow_ro: vec![PathBuf::from("/usr")],
+            allow_rw: vec![PathBuf::from("/tmp/work")],
+            ..Default::default()
+        };
+        save_allowed(&d, &iso).unwrap();
+
+        let mut restored = crate::policy::Isolation::default();
+        assert!(
+            restored.allow_ro.is_empty(),
+            "starts empty -> would be unconfined"
+        );
+        load_allowed(&d, &mut restored).expect("a sidecar we just wrote must load");
+        assert_eq!(restored.allow_ro, iso.allow_ro, "allow_ro must survive");
+        assert_eq!(restored.allow_rw, iso.allow_rw, "allow_rw must survive");
+
+        // and the policy file itself must still never carry it
+        let json = serde_json::to_string(&crate::policy::Policy {
+            command: "/bin/echo".into(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            isolation: iso,
+            limits: Default::default(),
+            restart: None,
+        })
+        .unwrap();
+        assert!(
+            !json.contains("allow_ro"),
+            "the policy file must never carry the allowed set"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
