@@ -21,6 +21,11 @@ use policy::Policy;
 use std::path::PathBuf;
 use std::process::exit;
 
+/// Carries the launcher's allowed set from the supervisor's memory into the exec helper. Internal
+/// to a single fork+exec — never inherited by the sandboxed workload, and never a substitute for
+/// the `--allow-ro`/`--allow-rw` flags, which remain the only way to *declare* one.
+pub const ALLOWED_SET_VAR: &str = "DSBX_ALLOWED_SET";
+
 #[derive(Parser)]
 #[command(
     name = "dsbx",
@@ -371,8 +376,26 @@ fn real_main() -> Result<()> {
             policy_json,
             command,
         } => {
-            let text = std::fs::read_to_string(&policy_json).context("reading policy.json")?;
-            let mut pol: Policy = serde_json::from_str(&text).context("parsing policy.json")?;
+            // The allowed set must be re-attached, or `confined` evaluates false and this runs
+            // UNCONFINED. Prefer the supervisor's in-memory hand-off: it cannot be edited or
+            // deleted the way the on-disk copy can. Fall back to the sidecar only when there is no
+            // supervisor to ask (that path fails closed if it is missing or malformed).
+            let mut pol: Policy = match std::env::var(ALLOWED_SET_VAR) {
+                Ok(allowed) => {
+                    let text =
+                        std::fs::read_to_string(&policy_json).context("reading policy.json")?;
+                    let mut p: Policy =
+                        serde_json::from_str(&text).context("parsing policy.json")?;
+                    state::allowed_from_json(&allowed, &mut p.isolation)?;
+                    p
+                }
+                Err(_) => state::load_policy_at(&policy_json).context("reading policy.json")?,
+            };
+            // Drop it before exec: `exec_in_place` layers the policy env onto THIS process's
+            // environment and execs, so anything left here is inherited by the workload. The
+            // allowed set is an internal hand-off, not something a sandboxed process should be
+            // handed a map of.
+            std::env::remove_var(ALLOWED_SET_VAR);
             pol.command = command[0].clone();
             pol.args = command[1..].to_vec();
             spawn::exec_in_place(&pol)?; // never returns on success

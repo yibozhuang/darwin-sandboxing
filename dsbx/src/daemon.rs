@@ -134,8 +134,15 @@ unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bo
     let leader = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(child_pid));
     if let Ok(exe) = std::env::current_exe() {
         let (sock2, pjson, lead) = (sock.clone(), d.join("policy.json"), leader.clone());
+        // Hand the allowed set over from memory. The supervisor is the authority for as long as
+        // the sandbox lives, so a joined exec never depends on the on-disk copy still being intact.
+        //
+        // The fallback is safe rather than lucky: save_policy above already serialized this same
+        // data, so failure here is unreachable in practice — and an empty string is not "no
+        // restrictions", it fails to parse in the helper, which refuses to exec.
+        let allowed = state::allowed_to_json(&pol.isolation).unwrap_or_default();
         std::thread::spawn(move || {
-            crate::control::serve(sock2, lead, pjson, exe);
+            crate::control::serve(sock2, lead, pjson, allowed, exe);
         });
     }
 

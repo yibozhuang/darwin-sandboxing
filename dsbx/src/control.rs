@@ -22,7 +22,13 @@ use std::sync::Arc;
 /// dedicated thread; `leader` holds the *current* sandbox group (it changes when
 /// an auto-restart re-spawns the child), `policy_json` the saved policy, `dsbx_exe`
 /// this binary (for the helper re-exec).
-pub fn serve(sock_path: PathBuf, leader: Arc<AtomicI32>, policy_json: PathBuf, dsbx_exe: PathBuf) {
+pub fn serve(
+    sock_path: PathBuf,
+    leader: Arc<AtomicI32>,
+    policy_json: PathBuf,
+    allowed_json: String,
+    dsbx_exe: PathBuf,
+) {
     let _ = std::fs::remove_file(&sock_path);
     // Keep the enclosing state dir owner-only: this socket exec's argv joined to the sandbox
     // group with caller-supplied fds, so reaching it is code execution. Directory mode is
@@ -49,6 +55,7 @@ pub fn serve(sock_path: PathBuf, leader: Arc<AtomicI32>, policy_json: PathBuf, d
             let code = spawn_joined(
                 leader.load(Ordering::SeqCst),
                 &policy_json,
+                &allowed_json,
                 &dsbx_exe,
                 &argv,
                 fds,
@@ -72,9 +79,15 @@ fn peer_is_self(stream: &UnixStream) -> bool {
 
 /// Fork an exec process that joins `leader_pgid`, wires the passed stdio, and
 /// execs `dsbx __exec-helper <policy_json> <argv...>`. Returns the exit code.
+///
+/// `allowed_json` carries the launcher's allowed set from the supervisor's memory into the helper
+/// via an explicit envp, so the normal exec path never reads it from disk — nothing on disk can be
+/// edited or removed to weaken it. The helper falls back to the sidecar only when this is absent
+/// (no supervisor), and fails closed there.
 fn spawn_joined(
     leader_pgid: i32,
     policy_json: &Path,
+    allowed_json: &str,
     dsbx_exe: &Path,
     argv: &[String],
     fds: [RawFd; 3],
@@ -95,6 +108,30 @@ fn spawn_joined(
     cargv.push(std::ptr::null());
     let exe = CString::new(dsbx_exe.to_string_lossy().as_bytes()).unwrap();
 
+    // Explicit envp: this process's environment plus the allowed set. Scoped to the helper, so the
+    // supervisor's own environment is never mutated. Built before fork (allocation isn't async-safe).
+    //
+    // vars_os + raw bytes, NOT vars(): environment values need not be UTF-8 on unix, and
+    // `std::env::vars()` PANICS on one that isn't — here that would take down the thread serving
+    // the exec socket. It would also silently drop such variables, which plain `execv` passed
+    // through untouched.
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut envs: Vec<CString> = std::env::vars_os()
+        .filter(|(k, _)| k.as_bytes() != crate::ALLOWED_SET_VAR.as_bytes())
+        .filter_map(|(k, v)| {
+            let mut kv = k.into_vec();
+            kv.push(b'=');
+            kv.extend_from_slice(v.as_bytes());
+            CString::new(kv).ok()
+        })
+        .collect();
+    match CString::new(format!("{}={allowed_json}", crate::ALLOWED_SET_VAR)) {
+        Ok(c) => envs.push(c),
+        Err(_) => return 126,
+    }
+    let mut cenvp: Vec<*const libc::c_char> = envs.iter().map(|c| c.as_ptr()).collect();
+    cenvp.push(std::ptr::null());
+
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return -1;
@@ -106,7 +143,7 @@ fn spawn_joined(
             libc::dup2(fds[0], 0);
             libc::dup2(fds[1], 1);
             libc::dup2(fds[2], 2);
-            libc::execv(exe.as_ptr(), cargv.as_ptr());
+            libc::execve(exe.as_ptr(), cargv.as_ptr(), cenvp.as_ptr());
             libc::_exit(127);
         }
     }

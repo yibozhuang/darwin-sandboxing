@@ -236,12 +236,30 @@ pub const SYSTEM_READ_ROOTS: &[&str] = &["/usr", "/System", "/bin", "/sbin", "/d
 
 /// Narrow carve-outs inside otherwise-denied roots. `/private` is denied wholesale —
 /// that's what removes `/private/tmp` and `/private/var/folders`, the shared scratch
-/// dirs every sandbox would otherwise see — and only these come back:
-///   * `/private/etc`        — hosts/resolv.conf/ssl
-///   * `/private/var/db`     — timezone + dyld data
-///   * `/private/var/select` — `sh` reads it at startup
-pub const SYSTEM_READ_SUBPATHS: &[&str] =
-    &["/private/etc", "/private/var/db", "/private/var/select"];
+/// dirs every sandbox would otherwise see — and only these come back.
+///
+/// `/private/etc` is granted FILE BY FILE, not as a subpath. Granting the directory hands every
+/// sandbox whatever else lives there — `/etc/master.passwd`, `/etc/ssh` host keys, and any
+/// credentials or private keys an operator has put there. Sandboxes commonly run as root, so
+/// filesystem permissions gate none of it and this profile is the only thing that does. Listed
+/// here is what a dynamically linked process actually needs to resolve names, verify TLS, map
+/// uids and read the clock.
+pub const SYSTEM_READ_SUBPATHS: &[&str] = &[
+    // name resolution
+    "/private/etc/hosts",
+    "/private/etc/resolv.conf",
+    "/private/etc/services",
+    "/private/etc/protocols",
+    // TLS trust store (openssl-style consumers)
+    "/private/etc/ssl",
+    // uid/gid mapping — getpwuid(); NOT master.passwd, which holds the hashes
+    "/private/etc/passwd",
+    "/private/etc/group",
+    // timezone
+    "/private/etc/localtime",
+    "/private/var/db",
+    "/private/var/select",
+];
 
 /// Top-level entries that are NOT in `allowed` — the deny list that gives allowlist
 /// semantics. Computed from the REAL filesystem rather than hard-coded, so a root we
@@ -592,6 +610,38 @@ mod tests {
             confined.contains(&format!("(allow file-read* (subpath \"{stage}\"))")),
             "confined profile must grant the interposer dir {stage}, else dyld aborts"
         );
+    }
+
+    /// `/private/etc` must be granted FILE BY FILE. Granting the directory hands every sandbox
+    /// whatever else lives there — `/etc/master.passwd`, `/etc/ssh`, and any credentials an
+    /// operator keeps under `/etc`. Sandboxes often run as root, so file permissions gate none
+    /// of it and this profile is the only control.
+    #[test]
+    fn confined_profile_does_not_grant_all_of_etc() {
+        let confined = build_profile(
+            &Isolation {
+                allow_ro: vec![std::path::PathBuf::from("/Users")],
+                ..Default::default()
+            },
+            Path::new("/bin/echo"),
+        );
+        assert!(
+            !confined.contains("(allow file-read* (subpath \"/private/etc\"))"),
+            "must not grant all of /private/etc"
+        );
+        for needed in [
+            "/private/etc/hosts",
+            "/private/etc/resolv.conf",
+            "/private/etc/ssl",
+        ] {
+            assert!(
+                confined.contains(&format!("(subpath \"{needed}\")")),
+                "still needs {needed} to resolve names / verify TLS"
+            );
+        }
+        for secret in ["/private/etc/master.passwd", "/private/etc/ssh"] {
+            assert!(!confined.contains(secret), "{secret} must never be granted");
+        }
     }
 
     /// The grant must be emitted CANONICALLY. Seatbelt matches the symlink-resolved path, so a
