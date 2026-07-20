@@ -61,6 +61,7 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
         for sub in SYSTEM_READ_SUBPATHS {
             allow_read_path(&mut p, sub);
         }
+        allow_interposer(&mut p, &crate::interpose::stage_dir());
     }
     // Traversal for the allowed set: `chdir()` into a granted directory fails when an
     // ancestor is denied (open/read/list still work — only traversal breaks), which
@@ -313,6 +314,17 @@ fn is_within(path: &str, granted: &str) -> bool {
     path == granted || path.starts_with(&format!("{}/", granted.trim_end_matches('/')))
 }
 
+/// Grant read on the dir dsbx stages its bind interposer in. dsbx injects that dylib itself
+/// via DYLD_INSERT_LIBRARIES, so a confined profile that denies it aborts the process before
+/// `main()`. Costs nothing in the threat model: the dir is 0700, uid-owned, written
+/// O_EXCL+rename (see interpose.rs).
+///
+/// MUST canonicalize — Seatbelt matches the symlink-RESOLVED path and the state root sits under
+/// `/var` -> `/private/var`, so an unresolved grant silently matches nothing.
+fn allow_interposer(p: &mut String, stage_dir: &Path) {
+    allow_read_path(p, &canonical(stage_dir));
+}
+
 /// Grant reads (content + metadata) of a subpath.
 fn allow_read_path(p: &mut String, path: &str) {
     let c = sbpl_str(path);
@@ -553,6 +565,62 @@ mod tests {
             iso.allow_ro.is_empty() && iso.allow_rw.is_empty(),
             "a policy file must NOT be able to grant itself access"
         );
+    }
+
+    /// A confined profile MUST grant read on the interposer staging dir. dsbx injects that
+    /// dylib itself via DYLD_INSERT_LIBRARIES, so denying it aborts every sandbox before
+    /// main() with "blocked by sandbox" — which is what broke every overlay-networked
+    /// workload when confinement first shipped.
+    #[test]
+    fn confined_profile_grants_the_interposer_it_injects() {
+        let stage = canonical(&crate::interpose::stage_dir());
+
+        let unconfined = build_profile(&Isolation::default(), Path::new("/bin/echo"));
+        assert!(
+            !unconfined.contains("(deny file-read*"),
+            "no allowed set declared -> reads stay open, nothing to grant"
+        );
+
+        let confined = build_profile(
+            &Isolation {
+                allow_ro: vec![std::path::PathBuf::from("/Users")],
+                ..Default::default()
+            },
+            Path::new("/bin/echo"),
+        );
+        assert!(
+            confined.contains(&format!("(allow file-read* (subpath \"{stage}\"))")),
+            "confined profile must grant the interposer dir {stage}, else dyld aborts"
+        );
+    }
+
+    /// The grant must be emitted CANONICALLY. Seatbelt matches the symlink-resolved path, so a
+    /// grant naming `/var/root/.dsbx/cache` never matches the real `/private/var/...` — the
+    /// profile looks correct and the sandbox still dies. Uses a dir under `/tmp` (a symlink to
+    /// `/private/tmp`) so raw and resolved genuinely differ; `~/.dsbx` on a dev machine is under
+    /// `/Users`, which is NOT symlinked, so testing the default path would prove nothing.
+    #[test]
+    fn interposer_grant_is_canonicalized() {
+        let raw = std::env::temp_dir().join(format!("dsbx-canon-{}", std::process::id()));
+        std::fs::create_dir_all(&raw).unwrap();
+        let resolved = std::fs::canonicalize(&raw).unwrap();
+        assert_ne!(
+            raw, resolved,
+            "test needs a path where raw != resolved (macOS /tmp -> /private/tmp)"
+        );
+
+        let mut p = String::new();
+        allow_interposer(&mut p, &raw);
+
+        assert!(
+            p.contains(&format!("(subpath \"{}\")", resolved.display())),
+            "must grant the RESOLVED path"
+        );
+        assert!(
+            !p.contains(&format!("(subpath \"{}\")", raw.display())),
+            "must NOT grant the unresolved path — Seatbelt would never match it"
+        );
+        let _ = std::fs::remove_dir_all(&raw);
     }
 
     #[test]
