@@ -8,22 +8,28 @@
 //! — no in-process special case, so a one-machine cluster and a hundred-machine cluster
 //! exercise identical paths.
 //!
-//! Layout on a node:
+//! Layout on a node — everything fleet owns lives under one root, `0700`:
 //! ```text
 //! /usr/local/bin/{fleet,dsbx,keg}          binaries
-//! /etc/fleet/pki/                          CA + server cert       (server only, 0600)
-//! /etc/fleet/tokens.toml                   minted tokens          (server only, 0600)
-//! /etc/fleet/ca.pem                        pinned cluster CA      (agent)
+//! /var/lib/fleet/pki/                      CA + server cert       (server only, 0600)
+//! /var/lib/fleet/tokens.toml               minted tokens          (server only, 0600)
+//! /var/lib/fleet/ca.pem                    pinned cluster CA      (agent)
 //! /var/lib/fleet/                          control-plane state    (server only)
 //! /var/log/fleet-{server,agent}.log        logs
 //! /Library/LaunchDaemons/dev.dsbx.fleet-{server,agent}.plist
 //! ```
+//!
+//! NOT `/etc`: a sandbox profile has to grant some of `/etc` for a dynamically linked process to
+//! resolve names and verify TLS, so anything kept there is within reach of sandboxed workloads.
+//! `/var/lib` is outside that set, which keeps this material private even if the profile's `/etc`
+//! carve-out is later widened.
 
 use anyhow::{bail, Context, Result};
 use fleet_server::token::{Token, TokenRole};
 use std::path::{Path, PathBuf};
 
-pub const ETC: &str = "/etc/fleet";
+/// Node-private material (PKI, tokens, this node's key/cert) AND control-plane state. One root so
+/// there is a single thing to protect, back up, and reason about.
 pub const VAR: &str = "/var/lib/fleet";
 const LAUNCHD: &str = "/Library/LaunchDaemons";
 const SERVER_LABEL: &str = "dev.dsbx.fleet-server";
@@ -65,6 +71,18 @@ fn require_root() -> Result<()> {
         bail!("`fleet bootstrap` must run as root (try: sudo fleet bootstrap …)");
     }
     Ok(())
+}
+
+/// Create (or adopt) the fleet root at `0700` and return it. Owner-only from the start: it holds
+/// the cluster CA, this node's private key, and the tokens — a world-listable directory would leak
+/// their names and sizes even while the files themselves are `0600`.
+fn fleet_root() -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = PathBuf::from(VAR);
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("securing {}", root.display()))?;
+    Ok(root)
 }
 
 fn write_0600(p: &Path, s: &str) -> Result<()> {
@@ -152,9 +170,9 @@ fn install_service(label: &str, body: &str) -> Result<()> {
 /// tokens already handed to nodes.
 pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
     require_root()?;
-    let etc = PathBuf::from(ETC);
-    let pki = etc.join("pki");
-    let tokens_path = etc.join("tokens.toml");
+    let root = fleet_root()?;
+    let pki = root.join("pki");
+    let tokens_path = root.join("tokens.toml");
 
     // 1. PKI — the server cert must be valid for the name nodes will dial.
     if !pki.join("ca.pem").exists() {
@@ -230,7 +248,7 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
         advertised,
     ]
     .to_vec();
-    std::fs::create_dir_all(VAR)?;
+    fleet_root()?;
     install_service(SERVER_LABEL, &plist(SERVER_LABEL, &args, &daemon_env(&[])))?;
     Ok(tokens)
 }
@@ -280,7 +298,7 @@ pub fn agent(
     // Fetch + pin the CA before anything else trusts this control plane.
     let (ca_pem, advertised) = crate::config::fetch_ca(server, &token)
         .context("fetching the cluster CA (is the control plane up?)")?;
-    let ca = PathBuf::from(ETC).join("ca.pem");
+    let ca = fleet_root()?.join("ca.pem");
     write_0600(&ca, &ca_pem)?;
 
     // Every node must have its own certificate — there is no shared-token fallback for
@@ -299,7 +317,7 @@ pub fn agent(
         std::env::set_var("FLEET_TOKEN", token_str.trim());
         std::env::set_var("FLEET_CA", &ca);
         let http = fleet_api::client::build_agent();
-        crate::nodecert::request_and_store(&http, server_url, node_name, ETC, Some(join_ticket))
+        crate::nodecert::request_and_store(&http, server_url, node_name, VAR, Some(join_ticket))
             .context(
             "obtaining this node's certificate (join ticket invalid, expired, or already used?)",
         )?
@@ -353,7 +371,7 @@ pub fn agent(
         ),
         (
             "FLEET_CLIENT_KEY".to_string(),
-            crate::nodecert::key_path(ETC).to_string_lossy().to_string(),
+            crate::nodecert::key_path(VAR).to_string_lossy().to_string(),
         ),
     ];
     // What this node will let an App's `hostPath` volume share. Carried as environment
