@@ -172,38 +172,54 @@ fn strict_runs_and_hides() {
 }
 
 #[test]
-fn deny_home_reads_blocks_home_but_runs() {
-    let fakehome = unique_dir("home");
-    std::fs::write(fakehome.join("secret.txt"), "s").unwrap();
-    let d = unique_dir("dhr");
+fn declaring_an_allowed_set_confines_host_reads() {
+    // Declaring an allowed set switches on confinement: host data outside it is denied
+    // (content AND existence) while system paths stay readable so binaries still run.
+    let home = unique_dir("home");
+    std::fs::write(home.join("secret.txt"), "s").unwrap();
+    let own = unique_dir("own");
+    let d = unique_dir("conf");
+
     let p = d.join("p.toml");
     std::fs::write(
         &p,
         format!(
-            "command = \"/bin/cat\"\nargs = [\"{}/secret.txt\"]\n[isolation]\ndeny_home_reads = true\n",
-            fakehome.display()
+            "command = \"/bin/cat\"\nargs = [\"{}/secret.txt\"]\n",
+            home.display()
         ),
     )
     .unwrap();
-    let blocked = Command::new(DSBX)
-        .env("HOME", &fakehome)
+    // Unconfined (no allowed set): the policy is authoritative, the read succeeds.
+    let unconfined = Command::new(DSBX)
         .arg("run")
         .arg("-p")
         .arg(&p)
         .output()
         .unwrap();
-    assert!(!blocked.status.success(), "home read should be denied");
+    assert!(unconfined.status.success(), "unconfined read should work");
+    // Confined: same policy, but the launcher declared what may be touched.
+    let blocked = Command::new(DSBX)
+        .arg("run")
+        .arg("-p")
+        .arg(&p)
+        .arg("--allow-rw")
+        .arg(&own)
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "host read outside the set must be denied"
+    );
+
+    // A system binary still runs under confinement.
     let dp = d.join("d.toml");
-    std::fs::write(
-        &dp,
-        "command = \"/bin/date\"\n[isolation]\ndeny_home_reads = true\n",
-    )
-    .unwrap();
+    std::fs::write(&dp, "command = \"/bin/date\"\n").unwrap();
     let ok = Command::new(DSBX)
-        .env("HOME", &fakehome)
         .arg("run")
         .arg("-p")
         .arg(&dp)
+        .arg("--allow-rw")
+        .arg(&own)
         .output()
         .unwrap();
     assert!(ok.status.success(), "system binary should still run");
@@ -213,9 +229,15 @@ fn deny_home_reads_blocks_home_but_runs() {
 fn private_tmp_isolates_temp() {
     let d = unique_dir("ptmp");
     let host_probe = d.join("host-probe"); // an absolute host path NOT in allow_write
+
+    // A host file OUTSIDE any allowed set, and a SIBLING of the private tmp dir under the
+    // shared temp root — so it is readable only while reads are open.
+    let host_read = d.join("host-read");
+    std::fs::write(&host_read, "host-visible").unwrap();
     let toml = format!(
-        "command = \"/bin/sh\"\nargs = [\"-c\", \"touch $TMPDIR/ok && echo wrote-priv; touch {} 2>/dev/null || true\"]\n[isolation]\nallow_exec = true\nprivate_tmp = true\n",
-        host_probe.display()
+        "command = \"/bin/sh\"\nargs = [\"-c\", \"touch $TMPDIR/ok && echo wrote-priv; touch {} 2>/dev/null || true; cat {} 2>/dev/null || true\"]\n[isolation]\nallow_exec = true\nprivate_tmp = true\n",
+        host_probe.display(),
+        host_read.display()
     );
     let o = run_policy(&toml);
     assert!(
@@ -225,6 +247,46 @@ fn private_tmp_isolates_temp() {
     assert!(
         !host_probe.exists(),
         "host write must be denied under deny-by-default"
+    );
+    // `private_tmp` alone must NEVER switch confinement on: no allowed set was declared
+    // here, so the policy is authoritative and reads stay open. Granting the private tmp
+    // dir through the launcher's channel (`allow_rw`) instead of `allow_write` would make
+    // the set non-empty and seal every host read — a silent, sweeping behavior change that
+    // the temp assertions above would not catch, since the temp write still succeeds.
+    assert!(
+        stdout(&o).contains("host-visible"),
+        "a bare policy run must stay UNCONFINED (host reads open); got: {}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn private_tmp_works_under_confinement() {
+    // Regression: under a declared allowed set the private $TMPDIR lives inside the
+    // sealed /private, so it must be granted as part of the allowed set — otherwise it's
+    // read- AND write-denied and any workload using $TMPDIR fails with EPERM. Write then
+    // read back through $TMPDIR under confinement, which pre-fix would have failed.
+    let d = unique_dir("ptmp-conf");
+    let own = unique_dir("ptmp-conf-own");
+    let toml = "command = \"/bin/sh\"\nargs = [\"-c\", \"echo hi > $TMPDIR/f && cat $TMPDIR/f\"]\n[isolation]\nallow_exec = true\nprivate_tmp = true\n";
+    let p = d.join("p.toml");
+    std::fs::write(&p, toml).unwrap();
+    let o = Command::new(DSBX)
+        .arg("run")
+        .arg("-p")
+        .arg(&p)
+        .arg("--allow-rw")
+        .arg(&own)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "confined private $TMPDIR read/write should work: {}",
+        stderr(&o)
+    );
+    assert!(
+        stdout(&o).contains("hi"),
+        "the file written to $TMPDIR must be readable back"
     );
 }
 

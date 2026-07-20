@@ -137,19 +137,34 @@ async fn requires_the_control_planes_identity_over_mtls_for_logs_and_exec() {
         ureq::AgentBuilder::new().tls_config(Arc::new(cfg)).build()
     };
 
-    let status = |agent: ureq::Agent, url: String| {
-        tokio::task::spawn_blocking(move || match agent.get(&url).call() {
-            Ok(r) => r.status(),
-            Err(ureq::Error::Status(c, _)) => c,
-            Err(e) => panic!("transport: {e}"),
-        })
-    };
+    // ureq 2.x PANICS on a short read instead of returning an error, and a loaded
+    // machine can trigger that mid-response even when the server behaved correctly —
+    // which would fail the assertion for reasons unrelated to what's being tested.
+    // spawn_blocking turns that panic into a JoinError, so retry it; a real
+    // 401-vs-200 difference is stable across attempts, a transport hiccup is not.
+    async fn status_of(mk: impl Fn() -> ureq::Agent, url: &str) -> u16 {
+        for attempt in 0..5 {
+            let (agent, url) = (mk(), url.to_string());
+            match tokio::task::spawn_blocking(move || match agent.get(&url).call() {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(c, _)) => c,
+                Err(e) => panic!("transport: {e}"),
+            })
+            .await
+            {
+                Ok(code) => return code,
+                Err(e) if attempt < 4 => eprintln!("retrying after transport panic: {e}"),
+                Err(e) => panic!("request kept failing at the transport level: {e}"),
+            }
+        }
+        unreachable!()
+    }
 
     // No client certificate at all: the handshake completes (so /healthz+/metrics stay
     // reachable by a plain scraper below), but the identity check refuses everything else.
     let logs_url = format!("{base}/logs/web-0");
     assert_eq!(
-        status(no_client_cert(), logs_url.clone()).await.unwrap(),
+        status_of(no_client_cert, &logs_url).await,
         401,
         "no client cert at all must be refused for a protected route"
     );
@@ -157,48 +172,50 @@ async fn requires_the_control_planes_identity_over_mtls_for_logs_and_exec() {
     // A cert signed by the real CA, but the wrong identity (some *other* node's own
     // certificate) — the LAN-attacker-with-a-valid-cluster-cert case this exists for.
     assert_eq!(
-        status(client_for("bravo.local"), logs_url.clone())
-            .await
-            .unwrap(),
+        status_of(|| client_for("bravo.local"), &logs_url).await,
         401,
         "a certificate that isn't the control plane's must be refused"
     );
 
     // The exec route is the dangerous one — it must be closed too.
-    let exec_code = tokio::task::spawn_blocking({
-        let (agent, url) = (client_for("bravo.local"), format!("{base}/exec/web-0"));
-        move || match agent.post(&url).send_json(vec!["id"]) {
+    let exec_url = format!("{base}/exec/web-0");
+    let mut exec_code = None;
+    for attempt in 0..5 {
+        let (agent, url) = (client_for("bravo.local"), exec_url.clone());
+        match tokio::task::spawn_blocking(move || match agent.post(&url).send_json(vec!["id"]) {
             Ok(r) => r.status(),
             Err(ureq::Error::Status(c, _)) => c,
             Err(e) => panic!("transport: {e}"),
+        })
+        .await
+        {
+            Ok(c) => {
+                exec_code = Some(c);
+                break;
+            }
+            Err(e) if attempt < 4 => eprintln!("retrying after transport panic: {e}"),
+            Err(e) => panic!("exec request kept failing at the transport level: {e}"),
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(exec_code, 401, "an untrusted identity must never exec");
+    }
+    assert_eq!(
+        exec_code.unwrap(),
+        401,
+        "an untrusted identity must never exec"
+    );
 
     // The control plane's own identity gets through.
     assert_eq!(
-        status(
-            client_for(fleet_server::tls::CP_CLIENT_CN),
-            logs_url.clone()
-        )
-        .await
-        .unwrap(),
+        status_of(|| client_for(fleet_server::tls::CP_CLIENT_CN), &logs_url).await,
         200
     );
 
     // Health/metrics stay open for scrapers, even without a client cert.
     assert_eq!(
-        status(no_client_cert(), format!("{base}/healthz"))
-            .await
-            .unwrap(),
+        status_of(no_client_cert, &format!("{base}/healthz")).await,
         200
     );
     assert_eq!(
-        status(no_client_cert(), format!("{base}/metrics"))
-            .await
-            .unwrap(),
+        status_of(no_client_cert, &format!("{base}/metrics")).await,
         200
     );
 

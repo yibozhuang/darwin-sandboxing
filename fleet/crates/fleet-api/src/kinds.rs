@@ -109,7 +109,13 @@ pub struct Resources {
 }
 
 /// An App: the unit of work. Its own Service by default (name in cluster DNS).
+///
+/// Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence,
+/// and the App would run without the setting its author believed they had asked for
+/// (a missed `max_unavailable` costs a rollout budget; a missed volume setting can
+/// cost data). Admission parses this type, so the author sees the bad key by name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AppSpec {
     pub image: String,
     #[serde(default = "one")]
@@ -159,24 +165,99 @@ pub struct Probe {
     pub failure_threshold: Option<u32>,
 }
 
-/// A persistent volume for a stateful App. The agent creates a stable directory per
-/// replica (`<root>/<app>-<replica>/<name>`), gives the sandbox read+write access, and
-/// exposes the path as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own
-/// config var — e.g. `PGDATA` — points at it). The directory persists across restarts.
+/// What backs a volume. Each variant carries only the settings that apply to it, so a
+/// combination like "a host path with a reclaim policy" can't be written at all —
+/// fleet never owns a host path, so reclaiming one is meaningless.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum VolumeSource {
+    /// A fleet-managed per-replica directory (the default). fleet creates it, owns it,
+    /// and reclaims it per the policy below.
+    Managed {
+        /// What happens to the data when the **App is deleted**: `"delete"` (default)
+        /// reclaims the directory; `"retain"` keeps it as a `Released` Volume until an
+        /// explicit `fleet delete volume`. Scale-down and reschedule never delete data.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reclaim: Option<String>,
+    },
+    /// An **existing host path** — a node resource the workload needs (a daemon's
+    /// socket, an operator-managed data dir). fleet does not create, own, GC, or
+    /// reclaim it, which is why there is no reclaim policy here.
+    ///
+    /// Two gates, because this is the one volume setting that names a path outside
+    /// fleet's control:
+    ///   * **cluster-admin only** — rejected from a namespace-scoped token, since a
+    ///     tenant granting itself a node path would be privilege escalation;
+    ///   * **the node must permit it** — each agent carries its own allow-list
+    ///     (`--host-path-allow`, default empty) and refuses anything not on it, so a
+    ///     node's exposure never depends on the control plane being trustworthy.
+    HostPath {
+        path: String,
+        /// Share it read-only. Default false (read+write).
+        #[serde(
+            default,
+            rename = "readOnly",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        read_only: bool,
+    },
+}
+
+impl Default for VolumeSource {
+    fn default() -> Self {
+        VolumeSource::Managed { reclaim: None }
+    }
+}
+
+impl VolumeSource {
+    /// The host path this source shares, if it is a host path.
+    pub fn host_path(&self) -> Option<&str> {
+        match self {
+            VolumeSource::HostPath { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+    /// Whether the share is read-only (host paths only; managed volumes are rw).
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self,
+            VolumeSource::HostPath {
+                read_only: true,
+                ..
+            }
+        )
+    }
+    /// The reclaim policy, for a managed volume.
+    pub fn reclaim(&self) -> Option<&str> {
+        match self {
+            VolumeSource::Managed { reclaim } => reclaim.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// A volume mounted into every replica of an App. Its path is exposed as
+/// `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own config var — e.g.
+/// `PGDATA` — points at it). What backs it is [`VolumeSource`]; omit `source` for a
+/// fleet-managed per-replica directory, which survives restart + reschedule-to-the
+/// same node.
+///
+/// Unknown keys are an ERROR, not ignored: a volume that silently dropped a setting
+/// would be a data-loss trap — a manifest saying `reclaim: retain` in the wrong place
+/// would look accepted while the data was reclaimed on delete. Better a loud failure
+/// the author fixes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct VolumeMount {
     /// Volume name (stable identity within the replica).
     pub name: String,
-    /// App env var to set to the volume's host path (e.g. "PGDATA"). Optional;
+    /// App env var to set to the volume's path (e.g. "PGDATA"). Optional;
     /// `FLEET_VOLUME_<NAME>` is always injected regardless.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
-    /// Reclaim policy — what happens to the data when the **App is deleted**:
-    /// `"delete"` (default) reclaims the host directory; `"retain"` keeps it as a
-    /// `Released` Volume until an explicit `fleet delete volume`. Scale-down and
-    /// reschedule never delete data — only App deletion does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reclaim: Option<String>,
+    /// What backs this volume. Omitted = a fleet-managed directory.
+    #[serde(default)]
+    pub source: VolumeSource,
 }
 
 fn one() -> u32 {

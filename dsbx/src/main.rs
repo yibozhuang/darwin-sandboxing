@@ -52,6 +52,18 @@ enum Cmd {
         /// Sandbox id (detached only; default: random).
         #[arg(long)]
         id: Option<String>,
+        /// Grant READ access to a host path (repeatable). Everything outside the
+        /// granted set — plus the minimal system roots a dynamically linked binary
+        /// needs — is denied, content AND existence.
+        ///
+        /// CLI-only on purpose: granting access is a permission, so it may only come
+        /// from the trusted channel. A policy file (which ships inside an image) can
+        /// only ever SUBTRACT, never widen.
+        #[arg(long = "allow-ro")]
+        allow_ro: Vec<PathBuf>,
+        /// Like --allow-ro but read+write. Repeatable.
+        #[arg(long = "allow-rw")]
+        allow_rw: Vec<PathBuf>,
     },
     /// Create a sandbox in the frozen "created" state without starting it.
     Create {
@@ -156,11 +168,12 @@ enum Cmd {
 const FEATURES: &str = "dsbx — macOS sandbox runtime features
 
 Enforced (public macOS APIs):
-  isolation:  seatbelt sandbox (write/network/exec confinement), deny_read,
-              hide_processes (can't see/inspect other procs), deny_home_reads
-              (no reads under $HOME), private_tmp, strict (+ no mach-lookup),
-              per-port network (network_ports), deny_host_reads + allow_read,
-              uid/gid drop, process-group teardown
+  isolation:  seatbelt sandbox. Filesystem is an ALLOWED SET: --allow-ro/--allow-rw
+              declare what the sandbox may touch; everything else is denied, content
+              AND existence (only the minimal system roots stay readable so dyld can
+              boot). A policy file can only subtract (deny_read) or narrow writes
+              (allow_write) — never widen. Plus hide_processes, private_tmp,
+              strict (+ no mach-lookup), per-port network, uid/gid drop
   hardware:   allow_gpu (Metal/GPU via narrow IOKit classes)
   resources:  rlimits (cpu_seconds, nofile, stack) [hard],
               memory + cpu% caps across the process tree [soft, live-updatable],
@@ -211,21 +224,18 @@ args = ["hello", "from", "dsbx"]
 # restart = "on-failure"        # detached only: no | on-failure[:N] | always | unless-stopped
 
 [isolation]
-# Writes are deny-by-default — list writable path prefixes here. Reads stay open:
-# read-confinement aborts dynamically-linked binaries on macOS.
-allow_write = ["/tmp"]
-# deny_read = ["~/.ssh", "~/.aws"]  # block sensitive paths (use real absolute paths);
-                                 # reads stay open elsewhere so the binary still runs
-deny_home_reads = false          # block ALL reads under $HOME (system dirs stay
-                                 # readable). For system tools; a binary in $HOME can't run.
+# What the sandbox may touch is the ALLOWED SET, declared by whoever launches it with
+# --allow-ro / --allow-rw. Everything outside it is denied (content AND existence);
+# only the minimal system roots stay readable so dynamically linked binaries can start.
+# This file can only ever NARROW that set:
+allow_write = ["/tmp"]           # writes — granted only where they fall inside --allow-rw
+# deny_read = ["~/.ssh", "~/.aws"]  # block paths outright (use real absolute paths)
 private_tmp = false              # give the process a private $TMPDIR (host /tmp stays
                                  # write-denied) so sandboxes can't collide on temp files
 allow_network = false            # outbound network (default: denied)
 allow_exec = false               # exec OTHER binaries (default: denied).
                                  # NOTE: /bin/sh re-execs to bash — set true for shells.
 # network_ports = [443]          # allow only these outbound TCP ports (+ DNS)
-# allow_read = ["/path"]         # re-share specific paths when deny_host_reads=true
-# deny_host_reads = false        # deny reads of /Users,/Volumes (share via allow_read)
 allow_gpu = false                # GPU/Metal access (IOKit). Required for any
                                  # GPU-accelerated workload; else "No Metal device".
 hide_processes = false           # hide other processes (ps/top see nothing) — macOS's
@@ -282,8 +292,15 @@ fn real_main() -> Result<()> {
             oci,
             detach,
             id,
+            allow_ro,
+            allow_rw,
         } => {
-            let pol = resolve_source(policy, bundle, oci)?;
+            let mut pol = resolve_source(policy, bundle, oci)?;
+            // The allowed set comes ONLY from here. The policy file can't express it
+            // (serde(skip)), which is what stops an image widening its own sandbox.
+            pol.isolation.allow_ro = allow_ro;
+            pol.isolation.allow_rw = allow_rw;
+            let pol = pol;
             warn_if_not_root(&pol);
             if detach {
                 let id = resolve_id(id)?;

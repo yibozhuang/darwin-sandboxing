@@ -46,5 +46,4 @@ services:
     restart: on-failure          # no | on-failure[:N] | always | unless-stopped
     # profiles: [batch]          # only started with: keg compose --profile batch up
     # command: ["/bin/sh", "-c", "exec myworker --api $API_ADDR"]
-    # isolated: true             # deny host data except the volumes above
     # strict: true               # hardened lockdown

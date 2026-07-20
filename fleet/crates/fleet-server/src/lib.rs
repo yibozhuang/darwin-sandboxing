@@ -142,6 +142,11 @@ pub struct Principal {
     pub namespace: Option<String>,
 }
 
+/// Marks a request as coming from a **namespace-scoped** (tenant) token. Attached by
+/// the auth layer so a handler can refuse fields that only a cluster admin may set.
+#[derive(Clone, Copy)]
+pub struct TenantScoped;
+
 /// API access control: bearer token -> principal. Empty means no auth (open).
 #[derive(Clone, Default)]
 pub struct AuthConfig {
@@ -423,6 +428,13 @@ async fn auth(
         .extensions()
         .get::<crate::peercert::PeerIdentity>()
         .map(|p| p.0.clone());
+    // Is this a namespace-scoped (tenant) token? Handlers use it to gate fields that
+    // only a cluster admin may set — the decision above answers "may you touch this
+    // namespace", not "are you the operator of this cluster".
+    let tenant = token
+        .as_deref()
+        .and_then(|t| cfg.tokens.get(t))
+        .is_some_and(|p| p.namespace.is_some());
     match cfg.decide_as(
         &path,
         &method,
@@ -430,7 +442,13 @@ async fn auth(
         target.as_deref(),
         peer.as_deref(),
     ) {
-        AuthOutcome::Allow => next.run(req).await,
+        AuthOutcome::Allow => {
+            let mut req = req;
+            if tenant {
+                req.extensions_mut().insert(TenantScoped);
+            }
+            next.run(req).await
+        }
         AuthOutcome::Unauthorized => refuse(req, StatusCode::UNAUTHORIZED, "unauthorized").await,
         AuthOutcome::Forbidden => {
             refuse(
@@ -680,33 +698,45 @@ fn valid_env_name(s: &str) -> bool {
 /// fields, so an unvalidated volume name would be a path-traversal primitive. The
 /// optional `env` is interpolated into the sandbox environment, so it must be a plain
 /// env-var name (no `=`/newline injection).
-fn validate_spec(kind: &str, obj: &Object) -> Result<(), ApiError> {
-    if kind == "App" {
-        if let Some(vols) = obj.spec.get("volumes").and_then(|v| v.as_array()) {
-            for v in vols {
-                match v.get("name").and_then(|n| n.as_str()) {
-                    Some(name) if fleet_api::kinds::valid_volume_name(name) => {}
-                    Some(name) => {
-                        return Err(err(StoreError::Invalid(format!(
-                            "invalid volume name {name:?}: letters, digits, '-', '_' only \
-                             (no '/', no '.', no '..')"
-                        ))))
-                    }
-                    None => {
-                        return Err(err(StoreError::Invalid(
-                            "a spec.volumes entry is missing 'name'".into(),
-                        )))
-                    }
-                }
-                if let Some(ev) = v.get("env").and_then(|e| e.as_str()) {
-                    if !valid_env_name(ev) {
-                        return Err(err(StoreError::Invalid(format!(
-                            "invalid volume env {ev:?}: must be an env-var name \
-                             ([A-Za-z_][A-Za-z0-9_]*)"
-                        ))));
-                    }
-                }
+fn validate_spec(kind: &str, obj: &Object, tenant: bool) -> Result<(), ApiError> {
+    if kind != "App" {
+        return Ok(());
+    }
+    // Parse into the typed spec FIRST. The store keeps specs as free-form JSON, and
+    // every consumer reads them back with `unwrap_or_default()` — so a spec that
+    // doesn't deserialize wouldn't fail here, it would silently become an EMPTY App
+    // and the workload would quietly do nothing. Rejecting at the edge turns that into
+    // an error the author sees, and it enforces the typed shape (e.g. a reclaim policy
+    // on a host path is not a field that exists, so it is refused here).
+    let spec: fleet_api::kinds::AppSpec = serde_json::from_value(obj.spec.clone())
+        .map_err(|e| err(StoreError::Invalid(format!("invalid App spec: {e}"))))?;
+
+    for v in &spec.volumes {
+        // A volume name becomes a directory the agent creates and shares into the
+        // sandbox, so it must be a path-safe single token.
+        if !fleet_api::kinds::valid_volume_name(&v.name) {
+            return Err(err(StoreError::Invalid(format!(
+                "invalid volume name {:?}: letters, digits, '-', '_' only \
+                 (no '/', no '.', no '..')",
+                v.name
+            ))));
+        }
+        // `env` is interpolated into the sandbox environment.
+        if let Some(ev) = &v.env {
+            if !valid_env_name(ev) {
+                return Err(err(StoreError::Invalid(format!(
+                    "invalid volume env {ev:?}: must be an env-var name \
+                     ([A-Za-z_][A-Za-z0-9_]*)"
+                ))));
             }
+        }
+        // A host path names a location outside fleet's control, so a tenant granting
+        // itself one would be privilege escalation onto the node. Cluster-admin only;
+        // the node's own allow-list still has the final say.
+        if v.source.host_path().is_some() && tenant {
+            return Err(err(StoreError::Invalid(
+                "spec.volumes[].source.hostPath is cluster-admin only".into(),
+            )));
         }
     }
     Ok(())
@@ -750,6 +780,7 @@ async fn list_or_watch(
 async fn create(
     State(st): State<ApiState>,
     Path(plural): Path<String>,
+    tenant: Option<axum::extract::Extension<TenantScoped>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
@@ -760,7 +791,7 @@ async fn create(
     if !obj.metadata.namespace.is_empty() {
         check_name("metadata.namespace", &obj.metadata.namespace)?;
     }
-    validate_spec(&obj.kind, &obj)?;
+    validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -785,6 +816,7 @@ async fn list_ns(
 async fn create_ns(
     State(st): State<ApiState>,
     Path((plural, namespace)): Path<(String, String)>,
+    tenant: Option<axum::extract::Extension<TenantScoped>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
@@ -793,7 +825,7 @@ async fn create_ns(
     check_name("namespace", &namespace)?;
     obj.metadata.namespace = namespace;
     check_name("metadata.name", &obj.metadata.name)?;
-    validate_spec(&obj.kind, &obj)?;
+    validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -812,6 +844,7 @@ async fn get_one(
 async fn update(
     State(st): State<ApiState>,
     Path((plural, namespace, name)): Path<(String, String, String)>,
+    tenant: Option<axum::extract::Extension<TenantScoped>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
@@ -823,7 +856,7 @@ async fn update(
     check_name("name", &name)?;
     obj.metadata.namespace = namespace;
     obj.metadata.name = name;
-    validate_spec(&obj.kind, &obj)?;
+    validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let updated = st.store.update(obj).await.map_err(err)?;
     Ok(Json(updated))
 }
@@ -1331,6 +1364,116 @@ mod tests {
         for bad in ["", "1BAD", "A=B", "A\nB", "A B", "A-B", "a.b"] {
             assert!(!valid_env_name(bad), "{bad:?} must be rejected");
         }
+    }
+
+    /// A volume that silently dropped a setting is a data-loss trap: a manifest saying
+    /// `reclaim: retain` in the wrong place would look accepted while the data was
+    /// reclaimed on delete. Unknown keys must fail loudly.
+    #[tokio::test]
+    async fn unknown_volume_keys_are_rejected_not_ignored() {
+        for bad in [
+            serde_json::json!({ "name": "d", "reclaim": "retain" }), // pre-restructure shape
+            serde_json::json!({ "name": "s", "hostPath": "/var/run/x" }), // ditto
+            serde_json::json!({ "name": "d", "enviroment": "X" }),   // typo
+        ] {
+            let body = serde_json::json!({
+                "metadata": { "name": "a" },
+                "spec": { "image": "x:1", "volumes": [bad] }
+            });
+            let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            let resp = router(store)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/apps")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "must reject: {body}"
+            );
+        }
+    }
+
+    /// The source shape makes "a host path with a reclaim policy" unrepresentable —
+    /// `reclaim` lives only on the managed variant — and an unknown key inside a
+    /// source is rejected rather than silently ignored.
+    #[tokio::test]
+    async fn reclaim_cannot_be_attached_to_a_host_path() {
+        let body = serde_json::json!({
+            "metadata": { "name": "svc" },
+            "spec": { "image": "x:1", "volumes": [
+                { "name": "sock",
+                  "source": { "hostPath": { "path": "/var/run/x.sock", "reclaim": "retain" } } }
+            ]}
+        });
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let resp = router(store)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/apps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "a reclaim policy on a host path must not be accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_path_is_cluster_admin_only() {
+        let app = |tenant: bool| {
+            let o = serde_json::json!({
+                "metadata": { "name": "svc" },
+                "spec": { "image": "x:1", "volumes": [
+                    { "name": "sock", "source": { "hostPath": { "path": "/var/run/x.sock" } } }
+                ]}
+            });
+            (o, tenant)
+        };
+        // A cluster admin may set it.
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (body, _) = app(false);
+        let resp = router(store)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/apps")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED, "admin may set hostPath");
+
+        // A namespace-scoped tenant may not — that would be escalation onto the node.
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (body, _) = app(true);
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/apps")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(TenantScoped);
+        let resp = router(store).oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "tenant must not set hostPath"
+        );
     }
 
     #[tokio::test]

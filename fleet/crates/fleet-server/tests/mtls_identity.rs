@@ -182,39 +182,47 @@ async fn raft_endpoints_require_the_control_plane_identity() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    // Run a GET and return its HTTP status (a gate refusal is 401; reaching the handler is 200).
-    async fn get_status(agent: ureq::Agent, url: String) -> u16 {
-        tokio::task::spawn_blocking(move || match agent.get(&url).call() {
-            Ok(r) => r.status(),
-            Err(ureq::Error::Status(code, _)) => code,
-            Err(e) => panic!("transport error (not an HTTP status): {e}"),
-        })
-        .await
-        .unwrap()
+    // Run a GET and return its HTTP status (a gate refusal is 401; reaching the handler
+    // is 200). ureq 2.x PANICS on a short read rather than returning an error, and a
+    // loaded machine can trigger that mid-response even when the server behaved
+    // correctly. spawn_blocking turns that into a JoinError, so retry it — a real
+    // 401-vs-200 difference is stable across attempts, a transport hiccup is not.
+    async fn get_status(mk: impl Fn() -> ureq::Agent, url: &str) -> u16 {
+        for attempt in 0..5 {
+            let (agent, url) = (mk(), url.to_string());
+            match tokio::task::spawn_blocking(move || match agent.get(&url).call() {
+                Ok(r) => r.status(),
+                Err(ureq::Error::Status(code, _)) => code,
+                Err(e) => panic!("transport error (not an HTTP status): {e}"),
+            })
+            .await
+            {
+                Ok(code) => return code,
+                Err(e) if attempt < 4 => eprintln!("retrying after transport panic: {e}"),
+                Err(e) => panic!("request kept failing at the transport level: {e}"),
+            }
+        }
+        unreachable!()
     }
 
     let status_url = format!("https://localhost:{port}/raft/status");
 
     // 1. The control-plane client identity reaches the handler.
-    let code = get_status(client(&ca, Some((&cp_cert, &cp_key))), status_url.clone()).await;
+    let code = get_status(|| client(&ca, Some((&cp_cert, &cp_key))), &status_url).await;
     assert_eq!(
         code, 200,
         "the control-plane client cert must reach /raft/*"
     );
 
     // 2. No client certificate — the unauthenticated-attacker case — is refused by the gate.
-    let code = get_status(client(&ca, None), status_url.clone()).await;
+    let code = get_status(|| client(&ca, None), &status_url).await;
     assert_eq!(code, 401, "an uncertified caller must be refused");
 
     // 3. A *valid node* certificate (CA-signed, but CN = its own name, not the CP identity)
     //    is refused: "signed by our CA" is not the bar — every node cert is CA-signed, so
     //    accepting one here would let any node drive consensus.
     let (node_cert, node_key) = issue(&ca, &ca_key, "bravo.local");
-    let code = get_status(
-        client(&ca, Some((&node_cert, &node_key))),
-        status_url.clone(),
-    )
-    .await;
+    let code = get_status(|| client(&ca, Some((&node_cert, &node_key))), &status_url).await;
     assert_eq!(code, 401, "a plain node cert must not reach /raft/*");
 
     // 4. The dangerous mutating endpoint specifically: POST /raft/write with no cert -> 401,

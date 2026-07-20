@@ -1,7 +1,11 @@
 components:
   schemas:
     AppSpec:
-      description: 'An App: the unit of work. Its own Service by default (name in cluster DNS).'
+      additionalProperties: false
+      description: |-
+        An App: the unit of work. Its own Service by default (name in cluster DNS).
+
+        Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence, and the App would run without the setting its author believed they had asked for (a missed `max_unavailable` costs a rollout budget; a missed volume setting can cost data). Admission parses this type, so the author sees the bad key by name.
       properties:
         env:
           items:
@@ -212,22 +216,64 @@ components:
       - app
       type: object
     VolumeMount:
-      description: A persistent volume for a stateful App. The agent creates a stable directory per replica (`<root>/<app>-<replica>/<name>`), gives the sandbox read+write access, and exposes the path as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own config var — e.g. `PGDATA` — points at it). The directory persists across restarts.
+      additionalProperties: false
+      description: |-
+        A volume mounted into every replica of an App. Its path is exposed as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own config var — e.g. `PGDATA` — points at it). What backs it is [`VolumeSource`]; omit `source` for a fleet-managed per-replica directory, which survives restart + reschedule-to-the same node.
+
+        Unknown keys are an ERROR, not ignored: a volume that silently dropped a setting would be a data-loss trap — a manifest saying `reclaim: retain` in the wrong place would look accepted while the data was reclaimed on delete. Better a loud failure the author fixes.
       properties:
         env:
-          description: App env var to set to the volume's host path (e.g. "PGDATA"). Optional; `FLEET_VOLUME_<NAME>` is always injected regardless.
+          description: App env var to set to the volume's path (e.g. "PGDATA"). Optional; `FLEET_VOLUME_<NAME>` is always injected regardless.
           nullable: true
           type: string
         name:
           description: Volume name (stable identity within the replica).
           type: string
-        reclaim:
-          description: 'Reclaim policy — what happens to the data when the **App is deleted**: `"delete"` (default) reclaims the host directory; `"retain"` keeps it as a `Released` Volume until an explicit `fleet delete volume`. Scale-down and reschedule never delete data — only App deletion does.'
-          nullable: true
-          type: string
+        source:
+          $ref: '#/components/schemas/VolumeSource'
+          default:
+            managed: {}
+          description: What backs this volume. Omitted = a fleet-managed directory.
       required:
       - name
       type: object
+    VolumeSource:
+      description: What backs a volume. Each variant carries only the settings that apply to it, so a combination like "a host path with a reclaim policy" can't be written at all — fleet never owns a host path, so reclaiming one is meaningless.
+      oneOf:
+      - additionalProperties: false
+        description: A fleet-managed per-replica directory (the default). fleet creates it, owns it, and reclaims it per the policy below.
+        properties:
+          managed:
+            additionalProperties: false
+            properties:
+              reclaim:
+                description: 'What happens to the data when the **App is deleted**: `"delete"` (default) reclaims the directory; `"retain"` keeps it as a `Released` Volume until an explicit `fleet delete volume`. Scale-down and reschedule never delete data.'
+                nullable: true
+                type: string
+            type: object
+        required:
+        - managed
+        type: object
+      - additionalProperties: false
+        description: |-
+          An **existing host path** — a node resource the workload needs (a daemon's socket, an operator-managed data dir). fleet does not create, own, GC, or reclaim it, which is why there is no reclaim policy here.
+
+          Two gates, because this is the one volume setting that names a path outside fleet's control: * **cluster-admin only** — rejected from a namespace-scoped token, since a tenant granting itself a node path would be privilege escalation; * **the node must permit it** — each agent carries its own allow-list (`--host-path-allow`, default empty) and refuses anything not on it, so a node's exposure never depends on the control plane being trustworthy.
+        properties:
+          hostPath:
+            additionalProperties: false
+            properties:
+              path:
+                type: string
+              readOnly:
+                description: Share it read-only. Default false (read+write).
+                type: boolean
+            required:
+            - path
+            type: object
+        required:
+        - hostPath
+        type: object
     VolumeSpec:
       description: 'A Volume: the lifecycle record for persistent data. **One per (App, volume name)** — not per replica, so object count scales with apps, never sandboxes (the scale model); the per-replica detail is one compact `status.attachments` map (`{replica → node}`), like App placement. The volume controller materializes these from `AppSpec.volumes`, keeps status in sync, and on App deletion either deletes the object (reclaim `delete`) or keeps it `Released` (reclaim `retain`) until an explicit `fleet delete volume`. Node-side cleanup is level-triggered: an agent reclaims a fleet-provisioned dir backed by neither a live App nor a Volume object.'
       properties:

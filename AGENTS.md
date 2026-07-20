@@ -103,6 +103,22 @@ pf enforcement (the networking examples note where).
 - Port **5000 is AirPlay Receiver** — don't bind it (examples use 5001).
 - `proc_pid_rusage` CPU time is in **mach ticks (~41.67ns), not nanoseconds**, and
   `mach_timebase_info` uselessly returns 1/1 — dsbx self-calibrates the tick.
-- Deny-by-default **reads aren't viable** (a dynamically-linked binary aborts before
-  `main()`); isolation is write/network/exec confinement + UID + chroot.
+- A blanket read-deny of `/` **isn't viable** (it denies the root dir itself, so path
+  resolution aborts before `main()`). Read confinement works the other way: deny each
+  **top-level entry** and re-allow the minimal system set. dsbx exposes this as one
+  model — `--allow-ro`/`--allow-rw` declare the allowed set, everything else is denied,
+  and a policy file can only narrow it. `file-read*` does **not** subsume
+  `file-read-metadata`, so a read-deny must emit both or existence still leaks.
 - Seatbelt matches the **real, symlink-resolved** path (`/tmp`→`/private/tmp`) — canonicalize.
+  It does **not** normalize `..` in a *rule*, so a `subpath` containing `..` silently matches
+  nothing — a grant built from an unresolved path is inert rather than wrong, but never rely
+  on that: check paths before they become rules.
+- Canonicalizing a path that **doesn't exist yet** (resolve the nearest existing ancestor,
+  re-append the rest) **drops `..` segments** rather than keeping them: `Path::file_name()`
+  is `None` for a component ending in `..`, so the walk-up skips it and `a/nope/../../x`
+  becomes `a/nope/x` — a *different* location that still compares as inside `a`. Reject `..`
+  on the way in; don't try to detect it afterwards.
+- A **unix socket is reached by a *network* rule, not a file rule**: a sandbox that can
+  neither stat nor list a socket path can still `connect()` to it, so blanket network
+  access would reach every daemon socket on the host. dsbx brings sockets under the same
+  allowed set as files; DNS (mDNSResponder) is the one always-permitted exception.

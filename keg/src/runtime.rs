@@ -52,7 +52,6 @@ pub struct RunOpts {
     pub network: bool,          // force allow_network (all)
     pub ports: Vec<u16>,        // allow only these outbound TCP ports
     pub gpu: bool,              // force allow_gpu
-    pub isolated: bool,         // deny host-data reads (share only mounts)
     pub strict: bool,           // strict lockdown (also denies mach-lookup)
     pub show_procs: bool,       // disable the default process-hiding
     #[serde(default)]
@@ -74,10 +73,19 @@ fn append_arr(t: &mut toml::Table, key: &str, items: &[String]) {
     t.insert(key.into(), a.into());
 }
 
-/// Rewrite an expanded policy.toml in place with the run overrides. `bundle` is
-/// the unpack dir (re-shared as readable under --isolated so the env still loads).
+/// Rewrite an expanded policy.toml in place with the run overrides.
 pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
     let mut doc: toml::Table = toml::from_str(&std::fs::read_to_string(policy)?)?;
+    // Default the working directory to the bundle when the image didn't set one
+    // (images built from an explicit `CMD` don't). Otherwise the child inherits
+    // whatever cwd the caller had, which the host-data seal denies — `getcwd()` then
+    // fails with EPERM, breaking any runtime that resolves its working directory at
+    // startup. The bundle is always carved out, so it is a cwd the sandbox can resolve.
+    if !doc.contains_key("cwd") {
+        if let Some(bundle) = policy.parent() {
+            doc.insert("cwd".into(), bundle.to_string_lossy().into_owned().into());
+        }
+    }
     if let Some((cmd, args)) = o.command.split_first() {
         doc.insert("command".into(), cmd.clone().into());
         doc.insert("args".into(), args.to_vec().into());
@@ -123,24 +131,11 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
             p.extend(o.ports.iter().map(|n| toml::Value::from(*n as i64)));
             t.insert("network_ports".into(), p.into());
         }
-        // The keg-managed model/asset cache is always writable+readable so a
-        // launcher can fetch into ${MODEL_CACHE}.
-        let cache = model_cache().to_string_lossy().into_owned();
+        // Writes the workload needs. These only take effect where they fall inside
+        // what the run grants (see run_args) — the policy can narrow, never widen.
         let mut writes = o.mounts.clone();
-        writes.push(cache.clone());
+        writes.push(model_cache().to_string_lossy().into_owned());
         append_arr(t, "allow_write", &writes);
-        // rw mounts -> readable too; ro mounts -> readable only.
-        let mut reads = o.mounts.clone();
-        reads.extend(o.mounts_ro.iter().cloned());
-        reads.push(cache);
-        if o.isolated {
-            t.insert("deny_host_reads".into(), true.into());
-            // keep the bundle env readable so the workload still loads.
-            if let Some(b) = policy.parent() {
-                reads.push(b.to_string_lossy().into_owned());
-            }
-        }
-        append_arr(t, "allow_read", &reads);
     }
     if o.memory.is_some() || o.cpus.is_some() {
         let lim = doc
@@ -173,11 +168,34 @@ pub fn prepare_policy(bundle: &Path, opts: &RunOpts) -> Result<Option<PathBuf>> 
 }
 
 /// Build the dsbx args (after `run`) for a prepared bundle: `-p <policy>` or `-b <bundle>`.
-fn run_args(bundle: &Path, policy: &Option<PathBuf>) -> Vec<std::ffi::OsString> {
-    match policy {
+fn run_args(bundle: &Path, policy: &Option<PathBuf>, opts: &RunOpts) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = match policy {
         Some(p) => vec!["-p".into(), p.clone().into_os_string()],
         None => vec!["-b".into(), bundle.as_os_str().to_owned()],
+    };
+    fn push(args: &mut Vec<std::ffi::OsString>, flag: &str, v: std::ffi::OsString) {
+        args.push(flag.into());
+        args.push(v);
     }
+    // What a container may touch, declared here on the COMMAND LINE — the trusted
+    // channel. Everything else is denied by default (content and existence), and the
+    // image's own policy can only narrow this, never widen it.
+    //
+    // Grant exactly what the container legitimately owns: its rootfs, the shared
+    // asset cache, and whatever the caller shared with -v.
+    push(&mut args, "--allow-rw", bundle.as_os_str().to_owned());
+    // The asset cache is granted to every container so a launcher can fetch into
+    // ${MODEL_CACHE}. NOTE: it is SHARED — containers can read and overwrite each
+    // other's cached assets. Fine for a single user; give tenants separate caches
+    // before running mutually-untrusted workloads on one node.
+    push(&mut args, "--allow-rw", model_cache().into_os_string());
+    for m in &opts.mounts {
+        push(&mut args, "--allow-rw", m.into()); // -v PATH
+    }
+    for m in &opts.mounts_ro {
+        push(&mut args, "--allow-ro", m.into()); // -v PATH:ro
+    }
+    args
 }
 
 /// Run an unpacked bundle foreground with dsbx (pre-fetch + expansion + overrides).
@@ -186,7 +204,7 @@ pub fn run_bundle(bundle: &Path, opts: &RunOpts) -> Result<()> {
     let policy = prepare_policy(bundle, opts)?;
     let status = std::process::Command::new(&dsbx)
         .arg("run")
-        .args(run_args(bundle, &policy))
+        .args(run_args(bundle, &policy, opts))
         .status()
         .with_context(|| format!("running {}", dsbx.display()))?;
     if !status.success() {
@@ -204,7 +222,7 @@ pub fn run_detached(bundle: &Path, name: &str, opts: &RunOpts) -> Result<String>
         .arg("-d")
         .arg("--id")
         .arg(name)
-        .args(run_args(bundle, &policy))
+        .args(run_args(bundle, &policy, opts))
         .output()
         .with_context(|| format!("running {}", dsbx.display()))?;
     if !out.status.success() {

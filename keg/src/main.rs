@@ -121,10 +121,6 @@ enum Cmd {
         /// (read-only). Repeatable.
         #[arg(short, long)]
         volume: Vec<String>,
-        /// Deny reads of your host data (/Users, /Volumes); only -v paths + the
-        /// image env stay readable.
-        #[arg(long)]
-        isolated: bool,
         /// Memory cap in bytes.
         #[arg(long)]
         memory: Option<u64>,
@@ -286,7 +282,7 @@ CMD ["/bin/echo", "hello from keg"]
 # EXEC                           # allow spawning other binaries (e.g. a shell)
 
 # Exclude paths from the image with a .dsbxignore file (glob patterns, one per line).
-# Deploy-time: keg run -v PATH[:ro]  --isolated  --memory N --cpus P  --strict
+# Deploy-time: keg run -v PATH[:ro]  --memory N --cpus P  --strict
 "#;
 
 fn inspect(name: &str) -> Result<()> {
@@ -600,7 +596,6 @@ fn main() -> Result<()> {
             name,
             env,
             volume,
-            isolated,
             memory,
             cpus,
             network,
@@ -633,7 +628,6 @@ fn main() -> Result<()> {
                 network,
                 ports: port,
                 gpu,
-                isolated,
                 strict,
                 show_procs,
                 restart,

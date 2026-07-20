@@ -59,9 +59,17 @@ keg ps -a                              # include stopped containers
 keg version / keg df                   # versions / store disk usage
 ```
 
+**Host data is denied by default.** A container may touch only what `keg` grants it:
+its own bundle, the asset cache, and the paths you share with `-v`. Everything else —
+your `$HOME`, `/opt`, `/Library`, `/Applications`, `/Volumes`, the shared temp dirs,
+and **other containers** — is unreadable *and undiscoverable* (content and existence);
+only the minimal system paths a dynamically linked binary needs stay readable. The
+grant is passed on the command line, and an image's own `policy.toml` can only ever
+**narrow** it — never widen it.
+
 Run overrides (applied on top of the image's policy):
 `-e KEY=VAL` env · `-v /path[:ro]` share a host path (rw or read-only) ·
-`--isolated` deny all your host data except the shares · `-p 443` allow only
+`-p 443` allow only
 those outbound ports (else `--network` for all) · `--memory`/`--cpus` caps ·
 `--gpu` · `--detach`/`--name` · trailing args override the command. *(macOS has no
 mount namespace, so `-v` shares the real host path; ports are filtered by Seatbelt,
@@ -97,7 +105,7 @@ services:
     depends_on: [api]           # started after api; reads $API_ADDR to reach it
     restart: on-failure         # no | on-failure[:N] | always | unless-stopped
     profiles: [batch]           # only with: keg compose --profile batch up
-    memory: 536870912           # plus volumes/cpus/gpu/ports/isolated/strict/command
+    memory: 536870912           # plus volumes/cpus/gpu/ports/strict/command
 ```
 
 Subcommands: `up [svc…]` · `down [--remove-orphans]` · `build` · `config` · `ps` ·
@@ -173,7 +181,7 @@ location-independent. The builder is **generic** — a static binary, a shell
 script, or a self-contained Python app. See [`examples/`](examples/).
 
 Everything else is a **runtime control** on `keg run`: `--memory`/`--cpus` (caps),
-`-v PATH[:ro]` / `--isolated` (host-path sharing), `--strict` (lockdown),
+`-v PATH[:ro]` (host-path sharing), `--strict` (lockdown),
 `--show-procs` (undo the default process-hiding), `--gpu`/`--network`/`-p`
 (force-on a capability).
 

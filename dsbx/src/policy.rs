@@ -66,28 +66,16 @@ pub struct Isolation {
     #[serde(default)]
     pub chroot: Option<PathBuf>,
 
-    /// Writable paths. Writes are deny-by-default; these carve allowances back in.
-    /// (Reads stay open — read-confinement aborts dyld at startup, so it isn't viable.)
+    /// Writable paths the policy file asks for. Writes are deny-by-default. This can
+    /// only ever **narrow**: a path here is granted only if it also falls inside the
+    /// launcher's allowed set ([`allow_rw`](Self::allow_rw)), so an untrusted policy
+    /// file cannot widen the sandbox by declaring a path.
     #[serde(default)]
     pub allow_write: Vec<PathBuf>,
-    /// Path prefixes to block from reading (e.g. ~/.ssh) while reads stay open
-    /// elsewhere. Implemented as SBPL deny-after-allow so the binary still starts.
+    /// Paths to block from reading (e.g. `~/.ssh`). Purely restrictive, so it is
+    /// always safe to honour even from an untrusted policy file.
     #[serde(default)]
     pub deny_read: Vec<PathBuf>,
-    /// Block reads under the user's home dir ($HOME) — keeps system dirs readable
-    /// so binaries still start, but a confined process can't read your files.
-    /// (A binary that lives in $HOME won't run under this; use it for system tools.)
-    #[serde(default)]
-    pub deny_home_reads: bool,
-    /// Deny reads of the user-data roots (/Users, /Volumes) by default — the
-    /// closest macOS gets to "deny all host reads". System dirs stay readable so
-    /// binaries launch; re-share specific paths via `allow_read`.
-    #[serde(default)]
-    pub deny_host_reads: bool,
-    /// Re-allow reads of these paths after the deny rules (last-match-wins). Used
-    /// to share specific host paths into an otherwise read-isolated sandbox.
-    #[serde(default)]
-    pub allow_read: Vec<PathBuf>,
     /// Give the process a private TMPDIR (a fresh dir, writes auto-allowed there).
     /// Since host writes are deny-by-default, the sandbox can't write to the host
     /// /tmp or another sandbox's temp — they can't see/collide on temp files.
@@ -119,6 +107,21 @@ pub struct Isolation {
     /// under it — those should use the default profile.
     #[serde(default)]
     pub strict: bool,
+
+    /// The runtime's **allowed set**, read-only. Everything outside it (and
+    /// [`allow_rw`](Self::allow_rw)) is denied — content *and* existence — on top of
+    /// the minimal system roots a dynamically linked binary needs to start.
+    ///
+    /// **Never deserialized from the policy file** (`serde(skip)`): granting access is
+    /// a *permission*, so it may only arrive through the trusted channel — the
+    /// `--allow-ro` CLI flag, set by whoever launches the sandbox. This is the whole
+    /// security model: the launcher declares what a sandbox may touch, and the policy
+    /// file it was handed can only subtract from that.
+    #[serde(skip)]
+    pub allow_ro: Vec<PathBuf>,
+    /// Like [`allow_ro`](Self::allow_ro) but read+write. Also trusted-channel only.
+    #[serde(skip)]
+    pub allow_rw: Vec<PathBuf>,
 }
 
 /// Resource limits. Hard limits use setrlimit; soft limits (memory_bytes,

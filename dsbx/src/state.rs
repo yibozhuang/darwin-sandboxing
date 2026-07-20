@@ -136,7 +136,7 @@ pub fn remove(id: &str) -> Result<()> {
     // `dir(id)` is `root().join(id)`, so an id with `/` or `..` would make this
     // `remove_dir_all` a directory *outside* the sandbox root. Enforce the same single-token
     // rule ids are created under, at the one place that deletes — defense in depth beneath
-    // fleet's apiserver name check and keg's instance-name check.
+    // the same shape of name check callers apply before handing us an id.
     if !valid_id(id) {
         bail!("invalid sandbox id: {id:?}");
     }

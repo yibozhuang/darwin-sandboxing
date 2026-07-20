@@ -41,6 +41,8 @@ pub struct SandboxSpec {
     pub env: Vec<String>,
     /// Host paths shared read+write into the sandbox (persistent volumes).
     pub mounts: Vec<String>,
+    /// Host paths shared read-only (a `hostPath` mount with `readOnly: true`).
+    pub mounts_ro: Vec<String>,
     /// Dedicated uid for network isolation (assigned when the App is on a Network).
     pub uid: Option<u32>,
     /// Allow GPU (Metal) access — from `AppSpec.resources.gpu`.
@@ -80,6 +82,11 @@ impl SandboxSpec {
         }
         for m in mounts {
             let _ = writeln!(canon, "mount\t{m}");
+        }
+        let mut ro: Vec<&String> = self.mounts_ro.iter().collect();
+        ro.sort();
+        for m in ro {
+            let _ = writeln!(canon, "mount-ro\t{m}");
         }
         let _ = writeln!(canon, "uid\t{:?}", self.uid);
         let _ = writeln!(canon, "gpu\t{}", self.gpu);
@@ -150,6 +157,123 @@ pub fn volume_root() -> std::path::PathBuf {
         format!("{home}/.fleet/volumes")
     });
     std::path::PathBuf::from(root)
+}
+
+/// Host paths this node is willing to share into a sandbox (`--host-path-allow`,
+/// repeatable; also `FLEET_HOST_PATH_ALLOW`, colon-separated). **Empty by default** —
+/// a node exposes nothing until its operator says so.
+///
+/// This is the load-bearing control for `hostPath` mounts: the list lives on the node,
+/// so what a node exposes never depends on the control plane, a manifest, or a tenant
+/// being trustworthy. A request for anything not on the list is refused.
+#[derive(Debug, Clone, Default)]
+pub struct HostPathPolicy {
+    allowed: Vec<std::path::PathBuf>,
+}
+
+impl HostPathPolicy {
+    /// Build from explicit entries plus `$FLEET_HOST_PATH_ALLOW`.
+    pub fn new(entries: impl IntoIterator<Item = String>) -> Self {
+        let mut allowed: Vec<std::path::PathBuf> = entries
+            .into_iter()
+            .chain(
+                std::env::var("FLEET_HOST_PATH_ALLOW")
+                    .unwrap_or_default()
+                    .split(':')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            )
+            .map(|s| canonical_path(std::path::Path::new(&s)))
+            .collect();
+        allowed.sort();
+        allowed.dedup();
+        Self { allowed }
+    }
+
+    /// Whether `path` may be shared: it must BE, or sit under, an allowed entry.
+    /// Compared canonicalized, so a symlink can't smuggle a path past the list.
+    pub fn permits(&self, path: &std::path::Path) -> bool {
+        // `..` is refused outright, before any comparison. `canonical_path` applies it
+        // only as far as the filesystem allows: through a component that doesn't exist,
+        // `canonicalize` gives up and the walk-up DISCARDS the `..` segments (a path
+        // ending in `..` has no `file_name`), so `<allowed>/nope/../../../../Users`
+        // silently becomes `<allowed>/nope/Users` — a different location that then
+        // compares as inside the list. Rather than reason about which `..` survived,
+        // refuse them all: a node path is written literally, so this costs nothing and
+        // leaves no unresolved segment to reason about.
+        if path
+            .components()
+            .any(|s| s == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        let c = canonical_path(path);
+        self.allowed.iter().any(|a| c == *a || c.starts_with(a))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed.is_empty()
+    }
+}
+
+/// Resolve symlinks so a check and the grant that follows refer to the same file.
+///
+/// A path that doesn't exist YET still has to normalize the same way as one that does,
+/// or the comparison silently fails: on macOS `/var` is a symlink to `/private/var`, so
+/// an allow-list entry of `/var/run` becomes `/private/var/run` while a not-yet-created
+/// `/var/run/x.sock` would stay literal and never match. So canonicalize the nearest
+/// existing ancestor and re-append the remainder.
+fn canonical_path(p: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            rest.push(name.to_owned());
+        }
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for n in rest.iter().rev() {
+                base.push(n);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
+/// Roots the sandbox runtime must leave readable to EVERY sandbox — a dynamically
+/// linked binary can't start otherwise. Mirrors the runtime's system set; kept here
+/// because the runtime ships as a binary, not a library. Erring by listing too FEW
+/// is safe (we'd reject a root the runtime would actually confine); listing too many
+/// is not, so this only grows deliberately.
+const SYSTEM_READABLE_ROOTS: &[&str] = &["/usr", "/System", "/bin", "/sbin", "/dev"];
+
+/// Reject a volume root the sandbox runtime leaves world-readable.
+///
+/// Per-replica dirs are shared into their own sandbox and denied to every other one —
+/// but only because they sit outside the system roots. Point the root at, say,
+/// `/usr/local/fleet` and every workload on the node could read every app's volume,
+/// silently: nothing would error, isolation would just be gone. So refuse it up front
+/// rather than run with a guarantee we can't keep.
+pub fn check_volume_root(root: &std::path::Path) -> anyhow::Result<()> {
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for sys in SYSTEM_READABLE_ROOTS {
+        let sys = std::path::Path::new(sys);
+        if canon == sys || canon.starts_with(sys) {
+            anyhow::bail!(
+                "volume root {} is inside {}, which every sandbox can read — \
+                 app volumes would not be isolated. Set FLEET_VOLUME_ROOT to a path \
+                 outside {:?}.",
+                canon.display(),
+                sys.display(),
+                SYSTEM_READABLE_ROOTS
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A replica's on-disk dir name. **Namespaced** (`<ns>~<app>-<replica>`): `~` can't
@@ -366,6 +490,7 @@ pub async fn reconcile(
     pol: &mut NetPolicy,
     hp: &mut health::Health,
     vol_root: &std::path::Path,
+    host_paths: &HostPathPolicy,
 ) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
@@ -398,6 +523,7 @@ pub async fn reconcile(
                 image: spec.image.clone(),
                 env: spec.env.clone(),
                 mounts: Vec::new(),
+                mounts_ro: Vec::new(),
                 uid: None,
                 gpu: spec.resources.gpu,
                 memory: spec.resources.memory,
@@ -409,8 +535,8 @@ pub async fn reconcile(
             sb.env.push(format!("FLEET_APP={}", app.metadata.name));
             // Persistent volumes: a stable per-replica host dir, shared read+write, with
             // its path exposed via env (survives restart + reschedule-to-same-node).
+            let mut blocked = false;
             if !spec.volumes.is_empty() {
-                node_declares_volumes = true;
                 let replica_dir = vol_root.join(replica_dirname(&sb.namespace, &sb.app, &replica));
                 let mut vmarks = BTreeMap::new();
                 for vol in &spec.volumes {
@@ -421,11 +547,38 @@ pub async fn reconcile(
                             "skipping volume with unsafe name");
                         continue;
                     }
+                    let key = vol.name.to_uppercase().replace('-', "_");
+                    // A hostPath mount shares an EXISTING node path — fleet never creates,
+                    // owns or reclaims it, so it gets no dir, marker or GC entry. The node's
+                    // own allow-list decides; anything else refuses to start rather than
+                    // running with less confinement than the manifest implies.
+                    if let Some(hp) = vol.source.host_path() {
+                        let path = std::path::Path::new(hp);
+                        if !host_paths.permits(path) {
+                            tracing::error!(app = %sb.app, replica = %replica, path = %hp,
+                                "hostPath not permitted by this node's allow-list \
+                                 (--host-path-allow); refusing to start the replica");
+                            blocked = true;
+                            break;
+                        }
+                        let path = canonical_path(path).to_string_lossy().into_owned();
+                        if vol.source.read_only() {
+                            sb.mounts_ro.push(path.clone());
+                        } else {
+                            sb.mounts.push(path.clone());
+                        }
+                        sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
+                        if let Some(ev) = &vol.env {
+                            sb.env.push(format!("{ev}={path}"));
+                        }
+                        continue;
+                    }
+                    // Managed volume: a stable per-replica dir fleet owns and reclaims.
+                    node_declares_volumes = true;
                     let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
                     if std::fs::create_dir_all(&dir).is_ok() {
                         let path = dir.to_string_lossy().into_owned();
                         sb.mounts.push(path.clone());
-                        let key = vol.name.to_uppercase().replace('-', "_");
                         sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
                         if let Some(ev) = &vol.env {
                             sb.env.push(format!("{ev}={path}"));
@@ -433,22 +586,28 @@ pub async fn reconcile(
                         vmarks.insert(
                             vol.name.clone(),
                             VolMark {
-                                reclaim: vol.reclaim.clone().unwrap_or_else(|| "delete".into()),
+                                reclaim: vol.source.reclaim().unwrap_or("delete").to_string(),
                                 confirmed: false,
                             },
                         );
                     }
                 }
                 // Mark the replica dir as fleet-provisioned (ownership + reclaim policy
-                // for the GC below; an unmarked dir is never reclaimed).
-                write_volume_marker(
-                    &replica_dir,
-                    &VolumeMarker {
-                        app: sb.app.clone(),
-                        namespace: sb.namespace.clone(),
-                        volumes: vmarks,
-                    },
-                );
+                // for the GC below; an unmarked dir is never reclaimed). Only when the
+                // App actually has managed data — a hostPath-only App owns nothing here.
+                if !vmarks.is_empty() {
+                    write_volume_marker(
+                        &replica_dir,
+                        &VolumeMarker {
+                            app: sb.app.clone(),
+                            namespace: sb.namespace.clone(),
+                            volumes: vmarks,
+                        },
+                    );
+                }
+            }
+            if blocked {
+                continue;
             }
             // Fingerprint the user-facing spec now, before the volatile runtime env (Service
             // endpoints, DSBX_BIND_IP) is added below, and carry it as FLEET_SPEC_HASH so
@@ -746,6 +905,7 @@ pub async fn run(
     node: String,
     resync: std::time::Duration,
     heartbeat: Heartbeat,
+    host_paths: HostPathPolicy,
 ) {
     use futures::StreamExt;
 
@@ -790,6 +950,12 @@ pub async fn run(
     let mut pol = NetPolicy::new();
     let mut hp = health::Health::default();
     let vol_root = volume_root();
+    // Refuse to reconcile if volume data would land somewhere every sandbox can read
+    // — better a loud stop than silently running without the isolation we advertise.
+    if let Err(e) = check_volume_root(&vol_root) {
+        tracing::error!("refusing to start: {e:#}");
+        return;
+    }
     // Shutdown signals: restore networking (pf/accounts/aliases) on a clean exit.
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -819,6 +985,7 @@ pub async fn run(
             &mut pol,
             &mut hp,
             &vol_root,
+            &host_paths,
         )
         .await
         {
@@ -903,7 +1070,9 @@ mod tests {
             volumes: vec![fleet_api::kinds::VolumeMount {
                 name: "data".into(),
                 env: Some("PGDATA".into()),
-                reclaim: Some("retain".into()),
+                source: fleet_api::kinds::VolumeSource::Managed {
+                    reclaim: Some("retain".into()),
+                },
             }],
             ..Default::default()
         });
@@ -921,6 +1090,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &tmp,
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -981,6 +1151,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &tmp,
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1004,6 +1175,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &tmp,
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1140,6 +1312,185 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Allow-list matching is by path COMPONENT, not string prefix — `/var/run` must
+    /// not admit `/var/runner`. (A string-prefix check is how look-alike bypasses get in.)
+    #[test]
+    fn allow_list_matches_components_not_string_prefixes() {
+        let p = HostPathPolicy::new(["/var/run".to_string()]);
+        assert!(p.permits(std::path::Path::new("/var/run")));
+        assert!(p.permits(std::path::Path::new("/var/run/tailscaled.socket")));
+        assert!(!p.permits(std::path::Path::new("/var/runner/secrets")));
+        assert!(!p.permits(std::path::Path::new("/var")));
+        assert!(!p.permits(std::path::Path::new("/etc/passwd")));
+        // Empty policy permits nothing — the default posture.
+        assert!(!HostPathPolicy::default().permits(std::path::Path::new("/var/run")));
+    }
+
+    /// The allow-list gates ONLY `hostPath`. A managed volume never consults it, so
+    /// stateful Apps keep working on a node that shares nothing (the default).
+    #[tokio::test]
+    async fn managed_volumes_ignore_the_host_path_allow_list() {
+        let tmp = std::env::temp_dir().join(format!("fleet-hp-managed-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        let mut obj = Object::new("App", "db").with_spec(&AppSpec {
+            image: "db:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "data".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "db-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        let rt = MockRuntime::default();
+        // Empty policy — this node shares no host paths at all.
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+            &tmp,
+            &HostPathPolicy::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.list().await.len(), 1, "managed volume App still starts");
+        assert!(tmp.join("default~db-db-0").join("data").exists());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The allow-list is the node's own boundary, so `..` must never walk out of it —
+    /// including through a component that doesn't exist, where `canonicalize` gives up
+    /// and leaves the `..` segments in place for a component-wise comparison to accept.
+    #[test]
+    fn host_path_allow_list_refuses_parent_traversal() {
+        let base = std::env::temp_dir().join(format!("fleet-hp-trav-{}", std::process::id()));
+        let inside = base.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let pol = HostPathPolicy::new([base.to_string_lossy().into_owned()]);
+
+        assert!(pol.permits(&inside), "a path under the entry is permitted");
+        assert!(pol.permits(&base), "the entry itself is permitted");
+        // Every component exists, so this resolves and lands outside.
+        assert!(
+            !pol.permits(&base.join("inside/../../..")),
+            "resolvable .. must not escape the allow-list"
+        );
+        // `nope` does not exist, so canonicalization stops short; the walk-up then drops
+        // the `..` and the path would otherwise compare as inside the list.
+        assert!(
+            !pol.permits(&base.join("nope/../../../../Users")),
+            ".. through a missing component must not escape the allow-list"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A hostPath the node doesn't permit refuses the replica rather than starting it
+    /// with less sharing than the manifest asked for.
+    #[tokio::test]
+    async fn host_path_requires_the_node_to_permit_it() {
+        let tmp = std::env::temp_dir().join(format!("fleet-hp-deny-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let shared = std::env::temp_dir().join(format!("fleet-hp-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&shared).unwrap();
+
+        let mk = |store: &Arc<dyn Store>| {
+            let mut obj = Object::new("App", "svc").with_spec(&AppSpec {
+                image: "svc:1".into(),
+                replicas: 1,
+                volumes: vec![fleet_api::kinds::VolumeMount {
+                    name: "sock".into(),
+                    source: fleet_api::kinds::VolumeSource::HostPath {
+                        path: shared.to_string_lossy().into_owned(),
+                        read_only: true,
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            obj.status = serde_json::json!({ "replicas": 1, "placement": { "svc-0": "node-a" } });
+            let store = store.clone();
+            async move { store.create(obj).await.unwrap() }
+        };
+
+        // Not permitted -> the replica does not start.
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        mk(&store).await;
+        let rt = MockRuntime::default();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+            &tmp,
+            &HostPathPolicy::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.list().await.len(),
+            0,
+            "unpermitted hostPath must not start"
+        );
+
+        // Permitted -> starts, shared READ-ONLY, and fleet creates no dir for it.
+        let rt = MockRuntime::default();
+        let policy = HostPathPolicy::new([shared.to_string_lossy().into_owned()]);
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+            &tmp,
+            &policy,
+        )
+        .await
+        .unwrap();
+        let started = rt.started.lock().unwrap();
+        let spec = started.iter().find(|s| s.name == "svc-0").expect("started");
+        assert!(spec.mounts_ro.iter().any(|m| m.contains("fleet-hp-shared")));
+        assert!(spec.mounts.is_empty(), "readOnly must not grant write");
+        assert!(
+            !tmp.exists(),
+            "fleet owns no directory for a hostPath mount"
+        );
+        drop(started);
+        std::fs::remove_dir_all(&shared).ok();
+    }
+
+    /// A volume root inside a system-readable location can't be isolated, so the agent
+    /// must refuse it rather than run with a guarantee it can't keep.
+    #[test]
+    fn rejects_a_volume_root_the_sandbox_cannot_confine() {
+        for bad in ["/usr/local/fleet", "/usr", "/System/x", "/bin/vols"] {
+            assert!(
+                check_volume_root(std::path::Path::new(bad)).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        for ok in [
+            "/Users/me/.fleet/volumes",
+            "/opt/fleet",
+            "/private/var/fleet",
+        ] {
+            assert!(
+                check_volume_root(std::path::Path::new(ok)).is_ok(),
+                "{ok} must be accepted"
+            );
+        }
+    }
+
     /// Unmarked dirs (foreign / user files under the root) are never touched, and a
     /// stray file/dir under the root never registers as a marked dir for the GC gate.
     #[test]
@@ -1198,6 +1549,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut health::Health::default(),
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1212,6 +1564,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut health::Health::default(),
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1226,6 +1579,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut health::Health::default(),
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1240,6 +1594,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut health::Health::default(),
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1301,6 +1656,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1316,6 +1672,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1345,6 +1702,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1368,6 +1726,7 @@ mod tests {
                 &mut NetPolicy::new(),
                 &mut hp,
                 &no_volumes(),
+                &HostPathPolicy::default(),
             )
             .await
             .unwrap();
@@ -1431,6 +1790,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1450,6 +1810,7 @@ mod tests {
                 &mut NetPolicy::new(),
                 &mut hp,
                 &no_volumes(),
+                &HostPathPolicy::default(),
             )
             .await
             .unwrap();
@@ -1511,6 +1872,7 @@ mod tests {
             image: "web:1".into(),
             env: vec!["B=2".into(), "A=1".into()],
             mounts: vec!["/data".into()],
+            mounts_ro: Vec::new(),
             uid: Some(501),
             gpu: true,
             memory: Some(1073741824),
@@ -1552,6 +1914,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut hp,
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1584,6 +1947,7 @@ mod tests {
                 &mut NetPolicy::new(),
                 &mut hp,
                 &no_volumes(),
+                &HostPathPolicy::default(),
             )
             .await
             .unwrap();
@@ -1625,6 +1989,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut health::Health::default(),
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1659,6 +2024,7 @@ mod tests {
             &mut NetPolicy::new(),
             &mut health::Health::default(),
             &no_volumes(),
+            &HostPathPolicy::default(),
         )
         .await
         .unwrap();
@@ -1687,6 +2053,7 @@ mod tests {
                 &mut NetPolicy::new(),
                 &mut health::Health::default(),
                 &no_volumes(),
+                &HostPathPolicy::default(),
             )
             .await
             .unwrap(),
@@ -1701,6 +2068,7 @@ mod tests {
                 &mut NetPolicy::new(),
                 &mut health::Health::default(),
                 &no_volumes(),
+                &HostPathPolicy::default(),
             )
             .await
             .unwrap(),

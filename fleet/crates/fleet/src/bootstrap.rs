@@ -238,14 +238,36 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
 /// `fleet bootstrap agent --server --token --join-ticket` — pin the cluster CA, obtain this
 /// node's own certificate, then run a node agent under launchd. The same call on every
 /// machine, including the one hosting the CP.
+/// How a node is configured beyond its identity: networking mode, reconcile cadence, and
+/// what it will share. Grouped into one struct so the generated plist and the CLI stay in
+/// step as options are added — and so every one of them lands in the launchd service
+/// rather than in a hand-edit that the next re-bootstrap would silently drop.
+#[derive(Default)]
+pub struct AgentOpts<'a> {
+    /// Reconcile/heartbeat interval, seconds. `None` = the agent's own default.
+    pub resync: Option<u64>,
+    /// Paths this node permits an App's `hostPath` volume to share. Empty = share nothing.
+    pub host_path_allow: &'a [String],
+    /// Join the cross-node overlay (utun + UDP).
+    pub overlay: bool,
+    /// Cluster DNS (`ip:port`) for `*.fleet` resolution on this node.
+    pub dns: Option<&'a str>,
+}
+
 pub fn agent(
     server: &str,
     token_str: &str,
     join_ticket: &str,
     node: Option<&str>,
     advertise: &str,
-    resync: Option<u64>,
+    opts: &AgentOpts<'_>,
 ) -> Result<()> {
+    let AgentOpts {
+        resync,
+        host_path_allow,
+        overlay,
+        dns,
+    } = *opts;
     require_root()?;
     let token = Token::parse(token_str)?;
     if token.role != TokenRole::Node {
@@ -308,11 +330,21 @@ pub fn agent(
         args.push("--resync".into());
         args.push(r.to_string());
     }
+    // Networking mode belongs in the generated plist, not in a hand-edit afterwards: this
+    // command reinstalls the service on every run, so anything added to the plist by hand
+    // is silently dropped the next time a node is re-bootstrapped.
+    if overlay {
+        args.push("--overlay".into());
+    }
+    if let Some(d) = dns {
+        args.push("--dns".into());
+        args.push(d.to_string());
+    }
     // The agent authenticates exactly like the CLI: bearer token + pinned CA, from env.
     // The certificate rides along too — the agent presents it on every call, so the
     // control plane knows *which* node is talking and can hold it to acting as itself, and
     // its own /logs+/exec endpoint (mandatory mTLS, no fallback) needs it to serve at all.
-    let envs = vec![
+    let mut envs = vec![
         ("FLEET_TOKEN".to_string(), token_str.trim().to_string()),
         ("FLEET_CA".to_string(), ca.to_string_lossy().to_string()),
         (
@@ -324,6 +356,18 @@ pub fn agent(
             crate::nodecert::key_path(ETC).to_string_lossy().to_string(),
         ),
     ];
+    // What this node will let an App's `hostPath` volume share. Carried as environment
+    // rather than argv so it also reaches an in-process agent (`fleet server --agent`,
+    // which reads only the env) and so re-bootstrapping doesn't silently drop it. Empty
+    // by default: the node shares nothing until its operator says so, and the agent
+    // refuses anything not listed — which is what keeps a node's exposure independent of
+    // the control plane and of any manifest.
+    if !host_path_allow.is_empty() {
+        envs.push((
+            "FLEET_HOST_PATH_ALLOW".to_string(),
+            host_path_allow.join(":"),
+        ));
+    }
     let env = daemon_env(&envs);
     install_service(AGENT_LABEL, &plist(AGENT_LABEL, &args, &env))
 }
@@ -331,6 +375,33 @@ pub fn agent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--host-path-allow` is joined with `:` here and split on `:` by the agent
+    /// (`HostPathPolicy::new`). That encoding is the contract between the two, so pin it:
+    /// a mismatch would silently hand the node one bogus allow-list entry instead of N
+    /// real ones, and every hostPath mount would then be refused with no obvious cause.
+    #[test]
+    fn host_path_allow_round_trips_through_the_daemon_env() {
+        let entries = ["/private/var/run/tailscaled.socket", "/private/var/run"];
+        let joined = entries
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        std::env::set_var("FLEET_HOST_PATH_ALLOW", &joined);
+        let pol = fleet_agent::HostPathPolicy::new([]);
+        std::env::remove_var("FLEET_HOST_PATH_ALLOW");
+        for e in entries {
+            assert!(
+                pol.permits(std::path::Path::new(e)),
+                "{e} must survive the join/split round-trip"
+            );
+        }
+        assert!(
+            !pol.permits(std::path::Path::new("/Users")),
+            "the round-trip must not widen the list"
+        );
+    }
 
     /// launchd gives daemons no HOME, and keg/dsbx then fall back to `/tmp` for the image
     /// store and sandbox state — world-writable, wiped on reboot, and a different store
