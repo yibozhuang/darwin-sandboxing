@@ -21,8 +21,15 @@ pub const BIND_IP_VAR: &str = "DSBX_BIND_IP";
 /// via `DYLD_INSERT_LIBRARIES` into *this* user's sandbox — cross-user code injection. Here
 /// an existing file is trusted only if the current uid owns it; otherwise it is rewritten,
 /// and the write goes through an `O_EXCL` temp + rename so we never follow a planted symlink.
+/// Directory the interposer is staged in. Public because [`crate::sandbox`] must grant
+/// read on it: a confined profile denies dsbx's own state root, and dyld cannot load a
+/// library it can't read — the process then aborts before `main()`.
+pub fn stage_dir() -> PathBuf {
+    crate::state::root().join("cache")
+}
+
 fn dylib_path() -> std::io::Result<PathBuf> {
-    stage_dylib(&crate::state::root().join("cache"))
+    stage_dylib(&stage_dir())
 }
 
 /// Stage the embedded interposer into `dir` (created `0700`) and return its path. Split out
