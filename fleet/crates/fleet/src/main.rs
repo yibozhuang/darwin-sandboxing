@@ -145,6 +145,12 @@ enum Cmd {
         /// Use the in-memory mock runtime (no dsbx).
         #[arg(long)]
         mock_runtime: bool,
+        /// Permit an App's `hostPath` volume to share this path (repeatable; also
+        /// $FLEET_HOST_PATH_ALLOW, colon-separated). EMPTY BY DEFAULT — this node
+        /// shares nothing until you say so. Anything not listed is refused, so what a
+        /// node exposes never depends on the control plane or a manifest.
+        #[arg(long = "host-path-allow")]
+        host_path_allow: Vec<String>,
     },
     /// List resources of a kind (optionally one by name).
     Get { kind: String, name: Option<String> },
@@ -265,6 +271,23 @@ enum BootstrapAction {
         /// fewer requests to the control plane — worth it on power-conscious fleets.
         #[arg(long)]
         resync: Option<u64>,
+        /// Permit an App's `hostPath` volume to share this path (repeatable). EMPTY BY
+        /// DEFAULT — this node shares nothing until you say so. Written into the launchd
+        /// service's environment as `$FLEET_HOST_PATH_ALLOW`, so it survives restarts
+        /// without hand-editing the plist; anything not listed is refused by the agent.
+        #[arg(long = "host-path-allow")]
+        host_path_allow: Vec<String>,
+        /// Join the cross-node overlay (utun + UDP), as `fleet agent --overlay`. Without
+        /// it a node has per-sandbox IPs but no cross-node mesh, so Services/Ingress only
+        /// resolve node-locally. Baked into the launchd service here so it survives a
+        /// re-bootstrap — which regenerates the plist and would otherwise drop it.
+        #[arg(long)]
+        overlay: bool,
+        /// Cluster DNS (`ip:port`), as `fleet agent --dns`: installs `/etc/resolver/fleet`
+        /// so this node resolves `*.fleet`. Same reason as `--overlay` for putting it
+        /// here rather than editing the plist by hand.
+        #[arg(long)]
+        dns: Option<String>,
     },
 }
 
@@ -646,6 +669,8 @@ async fn main() -> Result<()> {
                     "local".to_string(),
                     std::time::Duration::from_secs(2),
                     hb,
+                    // In-process dev agent: honour $FLEET_HOST_PATH_ALLOW, nothing more.
+                    fleet_agent::HostPathPolicy::new([]),
                 ));
             }
             let scheme = if tls.is_some() { "https" } else { "http" };
@@ -710,6 +735,7 @@ async fn main() -> Result<()> {
             overlay,
             resync,
             mock_runtime,
+            host_path_allow,
         } => {
             let name = node.unwrap_or_else(default_node_name);
             // Point sandboxes' *.fleet lookups at the cluster DNS (root; no-op otherwise).
@@ -825,7 +851,15 @@ async fn main() -> Result<()> {
                     fleet::bootstrap::ETC.to_string(),
                 ));
             }
-            fleet_agent::run(store, rt, name, std::time::Duration::from_secs(resync), hb).await;
+            fleet_agent::run(
+                store,
+                rt,
+                name,
+                std::time::Duration::from_secs(resync),
+                hb,
+                fleet_agent::HostPathPolicy::new(host_path_allow),
+            )
+            .await;
             if dns.is_some() {
                 fleet_agent::remove_resolver(); // run() returns on SIGTERM
             }
@@ -898,6 +932,9 @@ async fn main() -> Result<()> {
                 node,
                 advertise,
                 resync,
+                host_path_allow,
+                overlay,
+                dns,
             } => {
                 let host = advertise.unwrap_or_else(default_node_name);
                 fleet::bootstrap::agent(
@@ -906,7 +943,12 @@ async fn main() -> Result<()> {
                     &join_ticket,
                     node.as_deref(),
                     &host,
-                    resync,
+                    &fleet::bootstrap::AgentOpts {
+                        resync,
+                        host_path_allow: &host_path_allow,
+                        overlay,
+                        dns: dns.as_deref(),
+                    },
                 )?;
                 println!("node agent running under launchd, joined to {server}");
                 println!(

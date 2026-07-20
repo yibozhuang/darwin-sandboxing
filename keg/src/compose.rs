@@ -83,8 +83,6 @@ pub struct Service {
     #[serde(default)]
     pub gpu: bool,
     #[serde(default)]
-    pub isolated: bool,
-    #[serde(default)]
     pub strict: bool,
     /// Auto-restart policy: no | on-failure[:N] | always | unless-stopped.
     pub restart: Option<String>,
@@ -113,7 +111,6 @@ impl Service {
             network: self.network,
             ports: self.ports.clone(),
             gpu: self.gpu,
-            isolated: self.isolated,
             strict: self.strict,
             show_procs: false,
             restart: self.restart.clone(),

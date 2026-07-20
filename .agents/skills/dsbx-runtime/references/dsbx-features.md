@@ -36,7 +36,7 @@ memory & CPU%.
 - **Isolation** — Seatbelt/SBPL (write / network / exec confinement) + UID drop + chroot. macOS
   has no namespaces, so this is *enforcement* isolation on a shared kernel (container-grade, not
   VM-grade). Reads stay open (deny-by-default reads abort a dynamically-linked binary before
-  `main()`); only partial read denial (`deny_home_reads`) is supported. GPU/Metal via `allow_gpu`.
+  `main()`); read confinement is done by denying each top-level entry outside the allowed set. GPU/Metal via `allow_gpu`.
 - **Resources** — `setrlimit` (CPU-seconds, FDs, stack) is a hard cap; memory (`phys_footprint`)
   and CPU% have no public hard cap (no cgroups) → reactive poll-and-signal soft caps.
 - **Detachment** — dsbx double-forks + `setsid` so a sandbox reparents to launchd and outlives

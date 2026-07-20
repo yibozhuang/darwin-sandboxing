@@ -118,6 +118,7 @@ impl Runtime for KegRuntime {
             let opts = RunOpts {
                 env: s.env.clone(),
                 mounts: s.mounts.clone(),
+                mounts_ro: s.mounts_ro.clone(),
                 uid: s.uid,
                 gpu: s.gpu,
                 memory: s.memory,

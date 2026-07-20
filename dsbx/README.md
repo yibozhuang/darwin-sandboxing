@@ -71,7 +71,7 @@ State lives under `$DSBX_ROOT` (default `~/.dsbx/<id>/`).
 network — all, **per-port** (`network_ports`), or denied; **per-sandbox bind address**
 (`DSBX_BIND_IP` — an injected dylib rewrites `bind(0.0.0.0)` to a given IP, so many
 co-located sandboxes share standard ports without collision); read blocking
-(`deny_read`, `deny_home_reads`, or deny-host-data + `allow_read` shares);
+(`--allow-ro`/`--allow-rw` declare the allowed set; `deny_read` narrows further);
 **GPU/Metal** access (`allow_gpu`, e.g. for MLX); **process-visibility isolation**
 (`hide_processes`); private per-sandbox `$TMPDIR` (`private_tmp`); a hardened
 `strict` bundle (hide_processes + no mach-lookup); leak-free UID/GID drop; hard

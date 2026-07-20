@@ -260,11 +260,13 @@ spec:
   placement: { gpu: "true" }  # node-label selector
   max_unavailable: 1          # rolling-update budget
   health: { port: 8080, path: /healthz, failure_threshold: 3 }
-  volumes: [{ name: data, env: DATA_DIR }]      # persistent per-replica dir; add
-                                                # `reclaim: retain` to keep the data
-                                                # after the App is deleted (default:
-                                                # delete). `fleet get volumes` lists the
-                                                # derived Volume objects + their phase.
+  volumes:                                      # what backs a volume is `source`;
+    - { name: data, env: DATA_DIR }             # omitted = fleet-managed per-replica dir
+    - { name: keep, source: { managed: { reclaim: retain } } }   # keep data on App delete
+    - { name: sock, source: { hostPath: { path: /var/run/x.sock, readOnly: true } } }
+  # A hostPath shares an existing node path: cluster-admin only, and each agent must
+  # permit it (`--host-path-allow`, empty by default). `fleet get volumes` lists the
+  # managed volumes + their phase; host paths have no lifecycle record.
 ```
 
 Then, to expose it and lock it down:

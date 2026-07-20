@@ -82,8 +82,19 @@ can't collide onto one record) with the per-replica placement as one compact
 `status.attachments` map. `spec.type` is the extension seam for future backends;
 `"local"` is the only implemented type.
 
+A mount's `source` says what backs it. `managed` (the default) is the fleet-owned dir
+above. `hostPath` shares an **existing** node path instead — a daemon socket, an
+operator-managed data dir — which fleet never creates, owns, GCs or reclaims (so it
+carries no reclaim policy and gets no `Volume` record), optionally `readOnly`. Because
+it names a location outside fleet's control it is gated on **both** sides: rejected
+from a namespace-scoped token (a tenant granting itself a node path is privilege
+escalation), and refused by the agent unless the path is on that node's own
+`--host-path-allow` list (empty by default, `..` refused outright). The node's list is
+authoritative, so what a machine exposes never depends on the control plane or a
+manifest being trustworthy.
+
 Lifecycle: App exists → `Bound`. App deleted → the object is deleted
-(`reclaim: delete`, the default) or kept as `Released` (`reclaim: retain`) until an
+(reclaim `delete`, the default) or kept as `Released` (reclaim `retain`) until an
 explicit `fleet delete volume`; recreating the App rebinds a Released volume to its
 old data. Editing a volume out of a live App's spec always Releases (a manifest edit
 never destroys data). Scale-down and reschedule never delete data.

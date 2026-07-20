@@ -15,5 +15,5 @@ through a registry.
 
 `RUN` steps are themselves jailed under dsbx (network + exec on, writes confined to
 the bundle/caches/temp). Keep build leftovers out with a `.dsbxignore` file. Deploy-
-time controls (`-v`, `--memory`, `--isolated`, `--strict`, …) are `keg run` flags.
+time controls (`-v`, `--memory`, `--strict`, …) are `keg run` flags.
 See [../README.md](../README.md) for the full instruction set.

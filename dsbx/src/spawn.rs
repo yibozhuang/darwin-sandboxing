@@ -13,14 +13,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// If `private_tmp` is set, create a fresh temp dir, point $TMPDIR at it, and add
-/// it to the writable paths. Host /tmp stays write-denied (deny-by-default), so
-/// the sandbox gets an isolated, non-colliding temp.
+/// it to the allowed set. Host /tmp stays write-denied (deny-by-default), so the
+/// sandbox gets an isolated, non-colliding temp.
 fn with_private_tmp(iso: &Isolation) -> Isolation {
     let mut iso = iso.clone();
     if iso.private_tmp {
         if let Ok(dir) = make_private_tmp_dir() {
             std::env::set_var("TMPDIR", &dir);
-            iso.allow_write.push(dir);
+            // The runtime owns this dir, so it must be part of what the sandbox may touch.
+            // Which bucket depends on the launcher's declared set — checked BEFORE we push,
+            // so adding the dir never changes the confined/unconfined determination:
+            //   * Unconfined (no set declared): reads are open and writes are authoritative,
+            //     so allow_write suffices — and using it avoids switching confinement ON.
+            //   * Confined: the dir lives under the sealed /private, so it's read- AND
+            //     write-denied unless it's a first-class grant; add it to allow_rw. Each
+            //     sandbox gets its OWN unique dir, so this shares nothing between them.
+            if iso.allow_ro.is_empty() && iso.allow_rw.is_empty() {
+                iso.allow_write.push(dir);
+            } else {
+                iso.allow_rw.push(dir);
+            }
         }
     }
     iso

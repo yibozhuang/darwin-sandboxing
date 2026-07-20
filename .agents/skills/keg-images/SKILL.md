@@ -43,7 +43,8 @@ keg push <tag> <registry>/<repo>:tag         # creds: $KEG_USER/$KEG_PASS, else 
 keg pull <ref>                               # into the store
 ```
 
-Run overrides: `-e K=V`, `-v /path[:ro]`, `--isolated`, `-p <port>`/`--network`, `--memory/--cpus`, `--gpu`.
+Run overrides: `-e K=V`, `-v /path[:ro]`, `-p <port>`/`--network`, `--memory/--cpus`, `--gpu`.
+Host data is denied by default: a container sees only its bundle, the asset cache, and `-v` shares.
 
 ## Local registry & self-contained images
 

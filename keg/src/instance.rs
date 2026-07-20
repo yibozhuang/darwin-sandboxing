@@ -63,7 +63,7 @@ fn record_path(name: &str) -> PathBuf {
 /// A container name becomes a path component: `~/.keg/containers/<name>`, its bundle dir, and
 /// the dsbx sandbox id. A `/` or `..` in it would make `create`/`remove` operate (including
 /// `remove_dir_all`) on a directory *outside* the container store — arbitrary deletion/write.
-/// So reject anything that isn't a single, safe path segment. Defense in depth: fleet already
+/// So reject anything that isn't a single, safe path segment. Defense in depth: callers may
 /// validates resource names at the apiserver, but keg is also a standalone CLI.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()

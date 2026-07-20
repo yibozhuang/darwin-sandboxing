@@ -28,9 +28,15 @@ fleet get volumes    # stateful data lifecycle: Bound / Released (retained) / Av
 ```
 
 Volume data lives at `~/.fleet/volumes/<ns>~<app>-<replica>/<name>`. Deleting an App
-reclaims it (default `reclaim: delete`); `reclaim: retain` on the mount keeps it as a
+reclaims it (default); `source: { managed: { reclaim: retain } }` keeps it as a
 `Released` Volume until `fleet delete volume <app>.<vol> -n <ns>`. `fleet get volumes`
-shows NAME / NAMESPACE / PHASE / APP. See `docs/design.md` → "Volumes (stateful Apps)".
+shows NAME / NAMESPACE / PHASE / APP.
+
+`source: { hostPath: { path: /private/var/run/x.sock, readOnly: true } }` shares an
+existing node path instead (no Volume record, no reclaim — fleet doesn't own it). It
+needs a cluster-admin token AND the agent started with `--host-path-allow <path>`
+(empty by default); otherwise the replica refuses to start and the agent logs why.
+See `docs/design.md` → "Volumes (stateful Apps)".
 
 ## No-sudo vs sudo
 

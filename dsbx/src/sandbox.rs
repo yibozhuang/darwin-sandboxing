@@ -2,9 +2,11 @@
 //! `sandbox_init`. SBPL is a Scheme-like, deny-by-default language.
 //!
 //! Trade-offs in this baseline profile (documented so they're deliberate):
-//!   * Reads stay wide-open so dynamically linked binaries can start; `deny_read`
-//!     re-denies specific subtrees on top (deny-after-allow).
-//!   * Writes are deny-by-default; only `allow_write` paths (plus /dev) open up.
+//!   * ONE filesystem model: the launcher declares the allowed set (`allow_ro`/
+//!     `allow_rw`); everything else is denied, content AND existence. The policy file
+//!     can only subtract (`deny_read`) or ask for writes inside that set
+//!     (`allow_write`) — it can never widen. Reads must start open so dyld can boot,
+//!     then every top-level root outside the minimal system set is denied.
 //!   * `mach-lookup` is allowed broadly — many libSystem services need it. This
 //!     is the weakest point; tighten later with an explicit service allowlist.
 //!   * Network and exec are denied unless explicitly allowed.
@@ -31,54 +33,79 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
         p.push_str("(allow mach-lookup)\n");
     }
 
-    // --- reads ---
-    // Reads stay open. Deny-by-default reads make dyld / libsystem_secinit abort
-    // the process at startup on modern macOS (a silent SIGABRT before main),
-    // because the dyld shared cache + secinit bootstrap need broad read access
-    // that can't be enumerated reliably. Read-confinement isn't achievable with
-    // the public sandbox, so isolation here comes from write/network/exec
-    // confinement plus UID drop and chroot.
+    // --- filesystem: ONE model ---
+    // The runtime declares the allowed set (`allow_ro`/`allow_rw`, trusted channel);
+    // everything else is denied, content AND existence. The image can only subtract
+    // (`deny_read`) or ask for writes inside that set (`allow_write`), never widen it.
+    //
+    // Reads must START open: a blanket `(deny file-read* (subpath "/"))` denies the
+    // ROOT DIRECTORY itself, so path resolution dies before main() no matter what is
+    // re-allowed underneath (verified empirically). So we open reads, then deny every
+    // top-level entry outside the minimal system set, then grant the allowed set.
+    // Confinement is opt-in BY DECLARING AN ALLOWED SET. A bare `dsbx run --policy`
+    // has no launcher above it — the policy was written by the same person running it,
+    // so it is authoritative and reads stay open. A launcher that runs policies it did
+    // not author passes --allow-ro/--allow-rw, which switches on the strict model:
+    // everything outside the declared set is denied and the policy can only narrow.
+    let confined = !iso.allow_ro.is_empty() || !iso.allow_rw.is_empty();
     p.push_str("(allow file-read*)\n");
-    // Selectively re-deny sensitive paths. Deny-after-allow: a later matching
-    // rule wins, so these block specific subtrees (e.g. ~/.ssh) while the rest of
-    // the filesystem (incl. dyld/libs) stays readable and the binary still runs.
+    if confined {
+        for root in host_roots_outside(SYSTEM_READ_ROOTS) {
+            deny_read_path(&mut p, &root);
+        }
+    }
+
+    // System subpaths inside a now-denied root (/private is denied wholesale, which is
+    // what removes the shared temp dirs) that are still needed to start.
+    if confined {
+        for sub in SYSTEM_READ_SUBPATHS {
+            allow_read_path(&mut p, sub);
+        }
+    }
+    // Traversal for the allowed set: `chdir()` into a granted directory fails when an
+    // ancestor is denied (open/read/list still work — only traversal breaks), which
+    // takes down any workload that chdirs into its volume at startup. Grant each
+    // ancestor `file-read-metadata` as a `literal` — that one directory entry, NOT a
+    // subpath — so the path can be walked while ancestors' CONTENTS stay denied.
+    for a in ancestors_of(iso.allow_ro.iter().chain(iso.allow_rw.iter())) {
+        p.push_str(&format!(
+            "(allow file-read-metadata (literal {}))\n",
+            sbpl_str(&a)
+        ));
+    }
+    // The allowed set itself. NOTE: the command's own directory is deliberately NOT
+    // auto-granted — `command` comes from the policy file, so deriving a grant from it
+    // would let the policy widen its own sandbox. A launcher running a binary from
+    // outside the granted set must grant that location explicitly.
+    for path in iso.allow_ro.iter().chain(iso.allow_rw.iter()) {
+        allow_read_path(&mut p, &canonical(path));
+    }
+    // The policy's own restrictions, LAST so they win over every grant above. A
+    // restriction is safe from any source, and a `deny_read` that a launcher's grant
+    // silently overrode would be worse than none — the caller would believe a path was
+    // protected when it wasn't.
     for path in &iso.deny_read {
-        p.push_str(&format!(
-            "(deny file-read* (subpath {}))\n",
-            sbpl_str(&canonical(path))
-        ));
-    }
-    // Block reads under $HOME (keeps system dirs readable so dyld still works).
-    if iso.deny_home_reads {
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = std::path::Path::new(&home);
-            p.push_str(&format!(
-                "(deny file-read* (subpath {}))\n",
-                sbpl_str(&canonical(home))
-            ));
-        }
-    }
-    // Deny the user-data roots wholesale (closest to "deny all host reads" while
-    // keeping /usr,/System,/Library readable so binaries still launch).
-    if iso.deny_host_reads {
-        for root in ["/Users", "/Volumes"] {
-            p.push_str(&format!("(deny file-read* (subpath {}))\n", sbpl_str(root)));
-        }
-    }
-    // Re-allow specific shared paths LAST so they win over the denies above.
-    for path in &iso.allow_read {
-        p.push_str(&format!(
-            "(allow file-read* (subpath {}))\n",
-            sbpl_str(&canonical(path))
-        ));
+        deny_read_path(&mut p, &canonical(path));
     }
 
     // --- writes (deny by default) ---
+    // `allow_rw` is the runtime's grant. The image's `allow_write` can only NARROW:
+    // a path it asks for is emitted only when it falls inside the allowed set, so a
+    // policy baked into an untrusted image can't grant itself write access.
     p.push_str("(allow file-write*\n");
     // Terminal / stdio sinks.
     p.push_str(&format!("  (subpath {})\n", sbpl_str("/dev")));
+    let rw: Vec<String> = iso.allow_rw.iter().map(|p| canonical(p)).collect();
+    for path in &rw {
+        p.push_str(&format!("  (subpath {})\n", sbpl_str(path)));
+    }
     for path in &iso.allow_write {
-        p.push_str(&format!("  (subpath {})\n", sbpl_str(&canonical(path))));
+        let c = canonical(path);
+        // Unconfined: the policy is authoritative. Confined: only where the launcher
+        // already granted write, so a policy can never widen its own sandbox.
+        if !confined || rw.iter().any(|granted| is_within(&c, granted)) {
+            p.push_str(&format!("  (subpath {})\n", sbpl_str(&c)));
+        }
     }
     p.push_str(")\n");
 
@@ -95,6 +122,27 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     // --- network ---
     if iso.allow_network {
         p.push_str("(allow network*)\n");
+        // A unix socket is a filesystem object, but `connect()` to one is a NETWORK
+        // operation — so blanket network access reaches every daemon socket on the host
+        // (verified: a sandbox that cannot stat or list the path still dials it).
+        // Bring sockets under the same allowed set as files: take them all back, then
+        // re-allow only what the launcher granted.
+        if confined {
+            p.push_str("(deny network-outbound (remote unix-socket))\n");
+            // DNS goes through mDNSResponder's socket, so name resolution — and with it
+            // every networked workload — dies without this. A system requirement, not a
+            // grant, same category as the system read roots.
+            p.push_str(&format!(
+                "(allow network-outbound (remote unix-socket (path-literal {})))\n",
+                sbpl_str(DNS_SOCKET)
+            ));
+            for path in iso.allow_ro.iter().chain(iso.allow_rw.iter()) {
+                p.push_str(&format!(
+                    "(allow network-outbound (remote unix-socket (subpath {})))\n",
+                    sbpl_str(&canonical(path))
+                ));
+            }
+        }
     } else if !iso.network_ports.is_empty() {
         // Port allow-list: deny-by-default already blocks the rest; allow outbound
         // on each listed TCP port, plus the mDNSResponder socket so DNS resolves.
@@ -103,9 +151,10 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
                 "(allow network-outbound (remote tcp \"*:{port}\"))\n"
             ));
         }
-        p.push_str(
-            "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
-        );
+        p.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal {})))\n",
+            sbpl_str(DNS_SOCKET)
+        ));
     }
 
     // --- GPU (Metal) ---
@@ -171,6 +220,113 @@ pub fn apply(profile: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// mDNSResponder's socket — how name resolution happens on macOS. Always reachable:
+/// without it DNS fails and every networked workload breaks.
+const DNS_SOCKET: &str = "/private/var/run/mDNSResponder";
+
+/// Top-level roots a dynamically linked process must read to start. Derived
+/// empirically (see `seal_host_paths`): with only these readable, shells, the base
+/// system tools, TLS clients (system trust store), `getcwd`, GPU workloads and real
+/// images all work — while `$HOME`, `/opt`, `/Library`, `/Applications` and
+/// `/Volumes` are gone, content and existence alike.
+pub const SYSTEM_READ_ROOTS: &[&str] = &["/usr", "/System", "/bin", "/sbin", "/dev"];
+
+/// Narrow carve-outs inside otherwise-denied roots. `/private` is denied wholesale —
+/// that's what removes `/private/tmp` and `/private/var/folders`, the shared scratch
+/// dirs every sandbox would otherwise see — and only these come back:
+///   * `/private/etc`        — hosts/resolv.conf/ssl
+///   * `/private/var/db`     — timezone + dyld data
+///   * `/private/var/select` — `sh` reads it at startup
+pub const SYSTEM_READ_SUBPATHS: &[&str] =
+    &["/private/etc", "/private/var/db", "/private/var/select"];
+
+/// Top-level entries that are NOT in `allowed` — the deny list that gives allowlist
+/// semantics. Computed from the REAL filesystem rather than hard-coded, so a root we
+/// have never heard of is denied by default instead of silently readable.
+///
+/// Denying `(subpath "/")` outright is NOT viable: it denies the root directory itself
+/// and path resolution dies before `main()`. Enumerating the top level avoids that.
+fn host_roots_outside(allowed: &[&str]) -> Vec<String> {
+    let allowed: Vec<String> = allowed.iter().map(|r| canonical(Path::new(r))).collect();
+    let mut out = Vec::new();
+    match std::fs::read_dir("/") {
+        Ok(entries) => {
+            for e in entries.flatten() {
+                let c = canonical(&e.path());
+                if !allowed.contains(&c) && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        // Can't enumerate the root: fall back to the known user-data roots rather than
+        // emitting nothing, which would silently leave reads wide open in confined mode.
+        // Fail closed — a missed root here is an unnoticed hole.
+        Err(_) => {
+            for r in FALLBACK_DENY_ROOTS {
+                let c = canonical(Path::new(r));
+                if !allowed.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Used only when `/` can't be enumerated (see `host_roots_outside`): the standard
+/// macOS roots that hold user or third-party data.
+const FALLBACK_DENY_ROOTS: &[&str] = &[
+    "/Users",
+    "/Volumes",
+    "/opt",
+    "/Library",
+    "/Applications",
+    "/private",
+    "/home",
+    "/cores",
+];
+
+/// Every ancestor directory of the given paths (nearest first, `/` excluded).
+fn ancestors_of<'a>(paths: impl Iterator<Item = &'a std::path::PathBuf>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in paths {
+        let c = canonical(path);
+        let mut cur = Path::new(&c).parent();
+        while let Some(a) = cur {
+            let s = a.to_string_lossy().into_owned();
+            if s.is_empty() || s == "/" {
+                break;
+            }
+            if !out.contains(&s) {
+                out.push(s);
+            }
+            cur = a.parent();
+        }
+    }
+    out
+}
+
+/// Whether `path` is `granted` or lives underneath it (both already canonical).
+fn is_within(path: &str, granted: &str) -> bool {
+    path == granted || path.starts_with(&format!("{}/", granted.trim_end_matches('/')))
+}
+
+/// Grant reads (content + metadata) of a subpath.
+fn allow_read_path(p: &mut String, path: &str) {
+    let c = sbpl_str(path);
+    p.push_str(&format!("(allow file-read* (subpath {c}))\n"));
+    p.push_str(&format!("(allow file-read-metadata (subpath {c}))\n"));
+}
+
+/// Emit a read denial for `path`: contents AND metadata. Both are required — see the
+/// note at the `deny_read` loop; metadata alone leaks existence, size and mtime, and
+/// lets a parent directory be listed.
+fn deny_read_path(p: &mut String, path: &str) {
+    let c = sbpl_str(path);
+    p.push_str(&format!("(deny file-read* (subpath {c}))\n"));
+    p.push_str(&format!("(deny file-read-metadata (subpath {c}))\n"));
 }
 
 /// Resolve symlinks so the profile matches the real path Seatbelt sees (macOS
@@ -246,20 +402,157 @@ mod tests {
         assert!(p.contains("mDNSResponder"));
     }
 
+    /// THE security model: a policy file cannot widen its own sandbox. Whatever it
+    /// declares, only the launcher's allowed set is granted.
     #[test]
-    fn deny_host_reads_then_reallow() {
+    fn policy_file_cannot_widen_the_allowed_set() {
+        let hostile = Isolation {
+            // What an untrusted policy file would declare to escape:
+            allow_write: vec!["/Users".into()],
+            // A launcher declared an allowed set, so the strict model is on.
+            allow_rw: vec!["/tmp/sandbox-own".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&hostile, Path::new("/bin/echo"));
+        assert!(
+            !p.contains(r#"  (subpath "/Users")"#),
+            "a write outside the allowed set must not be granted"
+        );
+        assert!(
+            p.contains(r#"(deny file-read* (subpath "/Users"))"#),
+            "/Users is denied by default"
+        );
+        // The same declaration INSIDE a granted set is honoured.
+        let ok = Isolation {
+            allow_write: vec!["/Users/me/work/out".into()],
+            allow_rw: vec!["/Users/me/work".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&ok, Path::new("/bin/echo"));
+        assert!(p.contains(r#"  (subpath "/Users/me/work")"#));
+    }
+
+    /// Denials cover existence, not just content: `file-read*` does NOT subsume
+    /// `file-read-metadata` here, so without the explicit rule a denied path could
+    /// still be stat'ed and its parent listed.
+    #[test]
+    fn denials_hide_existence_too() {
         let iso = Isolation {
-            deny_host_reads: true,
-            allow_read: vec!["/Users/me/project".into()],
+            allow_rw: vec!["/tmp/sandbox-own".into()],
             ..Default::default()
         };
         let p = build_profile(&iso, Path::new("/bin/echo"));
-        assert!(p.contains("(deny file-read* (subpath \"/Users\"))"));
-        assert!(p.contains("(deny file-read* (subpath \"/Volumes\"))"));
-        // re-allow must come AFTER the deny (last-match-wins)
-        let deny_at = p.find("(deny file-read* (subpath \"/Users\"))").unwrap();
-        let allow_at = p.find("project").unwrap();
-        assert!(allow_at > deny_at);
+        let meta_allow = p.find("(allow file-read-metadata)").unwrap();
+        let deny = p
+            .find(r#"(deny file-read-metadata (subpath "/Users"))"#)
+            .expect("a denied root must also deny metadata");
+        assert!(deny > meta_allow, "must follow the global metadata allow");
+    }
+
+    /// A restriction must win over every grant, whatever its source. A `deny_read` the
+    /// launcher's allowed set silently overrode would be worse than none — the caller
+    /// would believe a path was protected when it was readable.
+    #[test]
+    fn policy_restrictions_win_over_launcher_grants() {
+        let iso = Isolation {
+            deny_read: vec!["/data/secrets".into()],
+            allow_ro: vec!["/data".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        let grant = p.find(r#"(allow file-read* (subpath "/data"))"#).unwrap();
+        let deny = p
+            .find(r#"(deny file-read* (subpath "/data/secrets"))"#)
+            .unwrap();
+        assert!(deny > grant, "deny_read must be emitted after the grant");
+    }
+
+    /// `command` comes from the policy file, so deriving a grant from it would let the
+    /// policy widen its own sandbox by pointing at a binary in a sensitive directory.
+    #[test]
+    fn command_directory_is_not_auto_granted() {
+        let iso = Isolation {
+            allow_ro: vec!["/data".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/usr/bin/true"));
+        assert!(
+            !p.contains(r#"(allow file-read* (subpath "/usr/bin"))"#),
+            "the command's directory must not become an implicit grant"
+        );
+    }
+
+    /// A unix socket is a filesystem object, but `connect()` to one is a NETWORK
+    /// operation — so blanket network access would reach every daemon socket on the
+    /// host even though the sandbox can't stat or list the path. Sockets follow the
+    /// same allowed set as files; DNS is the one always-permitted exception.
+    #[test]
+    fn unix_sockets_follow_the_allowed_set() {
+        let confined = Isolation {
+            allow_network: true,
+            allow_rw: vec!["/tmp/mine".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&confined, Path::new("/bin/echo"));
+        let deny = p
+            .find("(deny network-outbound (remote unix-socket))")
+            .expect("blanket network must not reach every socket");
+        let blanket = p.find("(allow network*)").unwrap();
+        assert!(deny > blanket, "the take-back must follow (allow network*)");
+        // Granted paths, and DNS, come after the deny so they win.
+        assert!(p.rfind("/tmp/mine").unwrap() > deny);
+        assert!(
+            p.rfind(DNS_SOCKET).unwrap() > deny,
+            "DNS must stay reachable"
+        );
+
+        // Unconfined (no allowed set): standalone behaviour is untouched.
+        let open = Isolation {
+            allow_network: true,
+            ..Default::default()
+        };
+        let p = build_profile(&open, Path::new("/bin/echo"));
+        assert!(!p.contains("(deny network-outbound (remote unix-socket))"));
+    }
+
+    /// A granted path deep inside a denied root must be reachable by `chdir()`, which
+    /// needs each ANCESTOR traversable. Those allows must be `literal` (that one
+    /// directory entry) and never `subpath`, or granting `~/x` would re-open `$HOME`.
+    #[test]
+    fn ancestors_are_traversable_but_not_readable() {
+        let iso = Isolation {
+            allow_rw: vec!["/Users/me/.cache/app".into()],
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        for anc in ["/Users/me/.cache", "/Users/me"] {
+            assert!(
+                p.contains(&format!("(allow file-read-metadata (literal \"{anc}\"))")),
+                "ancestor {anc} must be traversable"
+            );
+            assert!(
+                !p.contains(&format!("(allow file-read* (subpath \"{anc}\"))")),
+                "ancestor {anc} must NOT become readable"
+            );
+        }
+        assert!(p.contains(r#"(allow file-read* (subpath "/Users/me/.cache/app"))"#));
+    }
+
+    /// The allowed set is a *permission*, so it must never be expressible in the
+    /// policy file — only through the trusted channel (CLI).
+    #[test]
+    fn allowed_set_is_not_deserializable_from_policy_toml() {
+        let toml = r#"
+            deny_read = ["/x"]
+            allow_ro = ["/Users"]
+            allow_rw = ["/Users"]
+        "#;
+        let iso: Isolation = toml::from_str(toml).expect("parses");
+        assert_eq!(iso.deny_read.len(), 1, "restrictions may be declared");
+        assert!(
+            iso.allow_ro.is_empty() && iso.allow_rw.is_empty(),
+            "a policy file must NOT be able to grant itself access"
+        );
     }
 
     #[test]
@@ -309,35 +602,5 @@ mod tests {
         let deny = p.find("(deny process-info*)").unwrap();
         let allow = p.find("(allow process-info* (target self))").unwrap();
         assert!(allow > deny);
-    }
-
-    #[test]
-    fn deny_home_reads_adds_a_read_deny() {
-        let base = build_profile(&Isolation::default(), Path::new("/bin/echo"));
-        let with = build_profile(
-            &Isolation {
-                deny_home_reads: true,
-                ..Default::default()
-            },
-            Path::new("/bin/echo"),
-        );
-        // Emits a HOME read-deny when $HOME is set (always in the test env).
-        if std::env::var_os("HOME").is_some() {
-            assert!(
-                with.matches("(deny file-read*").count() > base.matches("(deny file-read*").count()
-            );
-        }
-    }
-
-    #[test]
-    fn deny_read_and_allow_write_emit_rules() {
-        let iso = Isolation {
-            allow_write: vec!["/tmp/out".into()],
-            deny_read: vec!["/secretdir".into()],
-            ..Default::default()
-        };
-        let p = build_profile(&iso, Path::new("/bin/echo"));
-        assert!(p.contains("(allow file-write*"));
-        assert!(p.contains("(deny file-read* (subpath"));
     }
 }

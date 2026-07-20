@@ -78,8 +78,44 @@ fn handle(mut stream: TcpStream) -> std::io::Result<()> {
     if clen > 0 {
         reader.read_exact(&mut body)?;
     }
+    // Blob GETs stream from disk: a layer can be many GB, and reading it into a Vec (then
+    // copying it into the response) would need twice its size in RAM per request.
+    if method == "GET" {
+        if let Some(path) = blob_path(&target) {
+            return match std::fs::File::open(&path).and_then(|f| {
+                let len = f.metadata()?.len();
+                Ok((f, len))
+            }) {
+                Ok((mut f, len)) => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes())?;
+                    std::io::copy(&mut f, &mut stream).map(|_| ())
+                }
+                // A read error must NOT look like a successful empty body.
+                Err(e) => {
+                    eprintln!("blob open failed: {e}");
+                    stream.write_all(&resp("500 Internal Server Error", &[], b""))
+                }
+            };
+        }
+    }
     let resp = route(&method, &target, &body);
     stream.write_all(&resp)
+}
+
+/// On-disk path for a `/v2/<repo>/blobs/<digest>` target, if that is what this is.
+fn blob_path(target: &str) -> Option<std::path::PathBuf> {
+    let path = target.split_once('?').map(|(p, _)| p).unwrap_or(target);
+    let rest = path.strip_prefix("/v2/")?;
+    let i = rest.find("/blobs/")?;
+    let digest = &rest[i + "/blobs/".len()..];
+    if digest.is_empty() || digest.contains('/') {
+        return None; // an upload session (/blobs/uploads/...), not a blob fetch
+    }
+    let p = root().join("blobs").join(safe(digest));
+    p.exists().then_some(p)
 }
 
 fn resp(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -144,7 +180,8 @@ fn route(method: &str, target: &str, body: &[u8]) -> Vec<u8> {
         }
         return match method {
             "HEAD" => resp("200 OK", &[("Docker-Content-Digest", digest)], b""),
-            "GET" => resp("200 OK", &[("Docker-Content-Digest", digest)], &std::fs::read(&p).unwrap_or_default()),
+            // Signal "stream this file" rather than buffering it — see handle().
+            "GET" => Vec::new(),
             _ => resp("405 Method Not Allowed", &[], b""),
         };
     }

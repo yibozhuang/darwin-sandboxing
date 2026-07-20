@@ -135,6 +135,15 @@ fn spawn_agent(leader: &str, read_url: &str, idx: usize, resync: u64) -> JoinHan
                 "node": node, "sandbox_count": count, "sandbox_ips": ips, "ready": ready,
             }));
         });
-        fleet_agent::run(store, rt, name, Duration::from_secs(resync), hb).await;
+        fleet_agent::run(
+            store,
+            rt,
+            name,
+            Duration::from_secs(resync),
+            hb,
+            // Simulated nodes share no host paths.
+            fleet_agent::HostPathPolicy::default(),
+        )
+        .await;
     })
 }

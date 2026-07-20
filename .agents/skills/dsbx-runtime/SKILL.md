@@ -38,8 +38,18 @@ these policies from Dsbxfiles.
   `mach_timebase_info` uselessly returns 1/1 (via libc and hand-rolled extern). dsbx **calibrates
   the tick against itself** (`sys::calibrate_cpu_unit`); don't reintroduce a raw-ns comparison.
 - **Deny-by-default reads are not viable**: a dynamically-linked binary aborts before `main()`
-  (silent SIGABRT) because dyld needs broad reads. Reads stay open; isolation is write/net/exec +
-  UID + chroot. Only *partial* read denial works (`deny_home_reads`).
+  (silent SIGABRT) because dyld needs broad reads — and denying `(subpath "/")` fails the same
+  way (it denies the root dir, killing path resolution). **Read confinement works by denying each
+  top-level entry** and re-allowing the minimal system set. ONE model: `--allow-ro`/`--allow-rw`
+  (argv only) declare the allowed set; everything else is denied, content AND existence. A policy
+  file can only narrow (`deny_read`, or `allow_write` inside the set) — never widen, so a policy
+  you didn't author can't escape. Declaring a set is what switches confinement ON; a bare
+  `dsbx run --policy` stays unconfined (you wrote that policy). A read-deny must emit
+  `file-read-metadata` too — `file-read*` doesn't cover it, else existence still leaks.
+- **Unix sockets are governed by network rules, not file rules.** Verified: with the path
+  denied (stat + readdir both fail) a sandbox still dials the socket. So `allow_network`
+  alone would reach any daemon socket on the host. Sockets follow the same allowed set as
+  files; mDNSResponder is always permitted or DNS — and every networked workload — breaks.
 - **Seatbelt matches the real, symlink-resolved path** (`/tmp`→`/private/tmp`, `/var`→`/private/var`).
   Canonicalize every allow-rule and the exec literal before emitting SBPL, or exec silently fails (rc 127).
 - **`bind()` interposer** (per-sandbox IPs): call `bind()` *directly* in the replacement (not

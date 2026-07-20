@@ -58,11 +58,16 @@ pub async fn reconcile_volumes(store: &Arc<dyn Store>) -> anyhow::Result<usize> 
     // mirrors the mount and whose attachments mirror the App's placement.
     for ((ns, app), (spec, placement)) in &live {
         for m in &spec.volumes {
+            // A hostPath mount shares a node path fleet neither owns nor reclaims, so
+            // it gets no lifecycle record — there is nothing here to bind or release.
+            if m.source.host_path().is_some() {
+                continue;
+            }
             let name = volume_object_name(app, &m.name);
             let want_spec = VolumeSpec {
                 app: Some(app.clone()),
                 volume: m.name.clone(),
-                reclaim: m.reclaim.clone(),
+                reclaim: m.source.reclaim().map(String::from),
                 volume_type: Some("local".into()),
             };
             let spec_now = serde_json::to_value(&want_spec).unwrap_or_default();
@@ -130,6 +135,7 @@ pub async fn reconcile_volumes(store: &Arc<dyn Store>) -> anyhow::Result<usize> 
         let declared = live.get(&(ns.clone(), app.clone())).map(|(spec, _)| {
             spec.volumes
                 .iter()
+                .filter(|m| m.source.host_path().is_none())
                 .map(|m| m.name.as_str())
                 .collect::<BTreeSet<_>>()
         });
@@ -240,7 +246,9 @@ mod tests {
         VolumeMount {
             name: name.into(),
             env: None,
-            reclaim: reclaim.map(String::from),
+            source: fleet_api::kinds::VolumeSource::Managed {
+                reclaim: reclaim.map(String::from),
+            },
         }
     }
 
