@@ -43,7 +43,7 @@ fleet get nodes
 
 | Command | What it does |
 |---|---|
-| `fleet bootstrap server --advertise <host> [--listen 0.0.0.0:7070]` | Mint `/etc/fleet/pki` + `/etc/fleet/tokens.toml`, run the CP under launchd. Idempotent — re-running reuses the PKI/tokens, so it won't invalidate nodes. |
+| `fleet bootstrap server --advertise <host> [--listen 0.0.0.0:7070]` | Mint `/var/lib/fleet/pki` + `/var/lib/fleet/tokens.toml`, run the CP under launchd. Idempotent — re-running reuses the PKI/tokens, so it won't invalidate nodes. |
 | `fleet join-ticket --node <name> [--ttl-secs 3600]` | Mint the one-time ticket that node needs to obtain its own certificate. Admin only; print it once and hand it to that node. |
 | `fleet bootstrap agent --server <url> --token <flt_node_…> --join-ticket <fjt_…> [--node <name>]` | Pin the cluster CA, obtain this node's certificate (consuming the ticket), run a node agent under launchd. |
 | `fleet config fetch --server <url> --token <flt_admin_…>` | Verify + save this cluster's config to `~/.fleet/config.toml`. |
@@ -80,7 +80,7 @@ sudo fleet bootstrap agent --server https://alpha.local:7070 --token flt_node_<�
   -> generates a keypair on the node (the private key never leaves it)
   -> sends a CSR + the ticket; the control plane checks the ticket, signs the CSR as
      CN=<this node>, and consumes the ticket (it cannot be redeemed again)
-  -> /etc/fleet/node.crt + node.key (0600); the agent presents them on every call, and its
+  -> /var/lib/fleet/node.crt + node.key (0600); the agent presents them on every call, and its
      own /logs+/exec endpoint (which the control plane calls to serve `fleet logs`/`fleet
      exec`) is mTLS, open only to the control plane's own identity
 ```
@@ -108,7 +108,7 @@ whole picture).
 - **After renewing, the agent exits and launchd restarts it** (`KeepAlive`) — a sub-second
   gap roughly every 45 days. Its HTTPS client reads the certificate at startup and can't
   swap it while running, so the alternative is presenting a certificate already replaced.
-  Renewal runs only for the certificate the bootstrap installed at `/etc/fleet/node.crt`;
+  Renewal runs only for the certificate the bootstrap installed at `/var/lib/fleet/node.crt`;
   an externally-managed one (a different `FLEET_CLIENT_CERT`) is left to its owner, and an
   agent run outside launchd has nothing to restart it. Watch it happen:
   `log show --predicate 'process == "fleet"' | grep renew`, or `/var/log/dev.dsbx.fleet-agent.log`.
@@ -118,7 +118,7 @@ whole picture).
   than opening an unauthenticated port on the network. `fleet bootstrap agent` is what
   obtains one; there's no other supported way to run a real (networked) node.
 
-The CA private key lives only on the control plane (`/etc/fleet/pki/ca-key.pem`, 0600).
+The CA private key lives only on the control plane (`/var/lib/fleet/pki/ca-key.pem`, 0600).
 Anyone holding it can mint any identity.
 
 ### If you lose `~/.fleet/config.toml`
@@ -132,7 +132,7 @@ fleet config fetch --server https://alpha.local:7070 --token flt_admin_<…>
 Lost the token too? It's on the control plane, root-only:
 
 ```sh
-ssh admin@alpha.local 'sudo cat /etc/fleet/tokens.toml'
+ssh admin@alpha.local 'sudo cat /var/lib/fleet/tokens.toml'
 ```
 
 ## Running the cluster

@@ -841,14 +841,14 @@ async fn main() -> Result<()> {
             // installed: one pointed elsewhere is externally managed, and renewing it
             // would mean overwriting a file whose lifecycle isn't ours.
             let ours = std::env::var_os("FLEET_CLIENT_CERT").is_some_and(|p| {
-                std::path::Path::new(&p) == fleet::nodecert::cert_path(fleet::bootstrap::ETC)
+                std::path::Path::new(&p) == fleet::nodecert::cert_path(fleet::bootstrap::VAR)
             });
             if ours {
                 tokio::spawn(fleet::nodecert::renew_forever(
                     fleet::nodecert::env_agent(),
                     cli.server.clone(),
                     name.clone(),
-                    fleet::bootstrap::ETC.to_string(),
+                    fleet::bootstrap::VAR.to_string(),
                 ));
             }
             fleet_agent::run(
@@ -906,11 +906,11 @@ async fn main() -> Result<()> {
                 let t = fleet::bootstrap::server(&advertise, &listen, port)?;
                 let url = format!("https://{advertise}:{port}");
                 println!("control plane running under launchd at {url}");
-                println!("  pki    {}/pki", fleet::bootstrap::ETC);
-                println!("  state  {}", fleet::bootstrap::VAR);
+                println!("  root   {}   (0700, root-only)", fleet::bootstrap::VAR);
+                println!("  pki    {}/pki", fleet::bootstrap::VAR);
                 println!(
                     "  tokens {}/tokens.toml   (0600, root-only)\n",
-                    fleet::bootstrap::ETC
+                    fleet::bootstrap::VAR
                 );
                 println!("Join a node (including this machine) in two steps — the second");
                 println!("one's ticket is single-use and names one specific node:");
@@ -953,7 +953,7 @@ async fn main() -> Result<()> {
                 println!("node agent running under launchd, joined to {server}");
                 println!(
                     "  ca   {}/ca.pem   (pinned via the token's fingerprint)",
-                    fleet::bootstrap::ETC
+                    fleet::bootstrap::VAR
                 );
                 println!("  logs /var/log/dev.dsbx.fleet-agent.log");
             }
