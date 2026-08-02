@@ -128,7 +128,7 @@ pub fn spawn(policy: &Policy) -> Result<i32> {
     // GPU workloads: reset the Metal shader-compiler cache before launch. Metal
     // delegates compilation to the per-uid `MTLCompilerService`, which runs UNSANDBOXED
     // and owns the cache under DARWIN_USER_CACHE_DIR — so no sandbox rule governs it, and
-    // every same-uid sandbox shares one cache. Swapping the workload (e.g. a new model)
+    // every same-uid sandbox shares one cache. Swapping the workload (e.g. a different binary)
     // makes the next compile hit a stale/incompatible entry and DEADLOCK the compiler
     // (0% CPU hang; "monolithic_metal.pcm: Operation not permitted" in the EPERM variant).
     // Clearing the cache gives each GPU launch a clean compile. Nothing of value is lost:

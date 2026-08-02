@@ -337,7 +337,7 @@ fn run_direct(bundle: &Path, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Run a build step under dsbx: network + exec allowed (downloads, pip, etc.),
+/// Run a build step under dsbx: network + exec allowed (downloads, package installs, etc.),
 /// but writes confined to the bundle, the user caches, and temp — so a build
 /// script can't scribble outside its workspace.
 fn run_sandboxed(dsbx: &Path, bundle: &Path, cmd: &str) -> Result<()> {
@@ -475,7 +475,7 @@ fn copy_path(from: &Path, to: &Path) -> Result<()> {
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Preserve symlinks (e.g. python's bin/python3 -> python3.12).
+        // Preserve symlinks (e.g. a versioned tool's bin/tool -> tool-1.2).
         let meta = std::fs::symlink_metadata(from)?;
         if meta.file_type().is_symlink() {
             let target = std::fs::read_link(from)?;

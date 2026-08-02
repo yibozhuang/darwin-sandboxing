@@ -2,7 +2,7 @@
 //! `GET /bootstrap` fetch over an unverified connection, CA pinning, and the RBAC
 //! boundary a joined node actually gets.
 //!
-//! These cover the security claims the homelab install depends on, so they run without
+//! These cover the security claims a deployment depends on, so they run without
 //! root and without touching a real machine.
 
 // ureq's Error enum is large; returning it from these test closures is fine.

@@ -169,18 +169,18 @@ mod tests {
     #[test]
     fn seed_preserves_running_ip_across_restart() {
         // A fresh (post-restart) allocator would renumber survivors from the first free octet:
-        // reconciling {ledger-0, open-webui-0, registry-0} alone would give registry-0 `.4`. But
-        // registry-0 is actually bound to `.5` (something that took `.4` is now gone). Seeding
-        // from the survivors' real IPs must keep them put.
+        // reconciling {app-a-0, app-b-0, app-c-0} alone would give app-c-0 `.4`. But app-c-0 is
+        // actually bound to `.5` (something that took `.4` is now gone). Seeding from the
+        // survivors' real IPs must keep them put.
         let mut a = SandboxIp::new();
         a.set_subnet("100.64.0.0/24");
-        a.seed("ledger-0", "100.64.0.2");
-        a.seed("open-webui-0", "100.64.0.3");
-        a.seed("registry-0", "100.64.0.5");
-        a.reconcile(&set(&["ledger-0", "open-webui-0", "registry-0"]));
-        assert_eq!(a.ip("registry-0"), Some(&"100.64.0.5".to_string()));
+        a.seed("app-a-0", "100.64.0.2");
+        a.seed("app-b-0", "100.64.0.3");
+        a.seed("app-c-0", "100.64.0.5");
+        a.reconcile(&set(&["app-a-0", "app-b-0", "app-c-0"]));
+        assert_eq!(a.ip("app-c-0"), Some(&"100.64.0.5".to_string()));
         // A genuinely new sandbox still gets the lowest free octet (`.4`).
-        a.reconcile(&set(&["ledger-0", "open-webui-0", "registry-0", "new-0"]));
+        a.reconcile(&set(&["app-a-0", "app-b-0", "app-c-0", "new-0"]));
         assert_eq!(a.ip("new-0"), Some(&"100.64.0.4".to_string()));
     }
 
