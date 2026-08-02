@@ -27,7 +27,10 @@ pub use logserver::{serve_logs, NodeTls};
 pub use netpolicy::NetPolicy;
 // net still provides the *.fleet scoped-resolver install; its pf-isolation code
 // (NetManager) is retained (re-exported) for the future NetworkPolicy layer.
-pub use net::{install_resolver, remove_resolver, Assignment, NetManager, NetRef};
+pub use net::{
+    detect_primary_ipv4, install_resolver, remove_resolver, resolve_ipv4, Assignment, NetManager,
+    NetRef,
+};
 pub use remote::{register_node, RemoteStore};
 pub use sandbox_ip::SandboxIp;
 
