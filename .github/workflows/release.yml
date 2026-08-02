@@ -39,6 +39,14 @@ jobs:
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --target "$target" -p dsbx -p keg -p fleet
           done
+          # fleet-sekeyd is the Secure Enclave helper: Swift, not cargo (a persistent SE key
+          # is reachable only through CryptoKit). Build it for both arches into the same
+          # release dirs so the lipo step below packages it like the rest — without it a node
+          # cannot hold or receive Secrets. macOS runners ship the Swift toolchain.
+          xcrun swiftc -O -target arm64-apple-macos12 \
+            -o target/aarch64-apple-darwin/release/fleet-sekeyd fleet/sekeyd/sekeyd.swift
+          xcrun swiftc -O -target x86_64-apple-macos12 \
+            -o target/x86_64-apple-darwin/release/fleet-sekeyd fleet/sekeyd/sekeyd.swift
 
       - name: Assemble universal binaries + tarball
         run: |
@@ -46,7 +54,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME}"
           DIST="darwin-sandboxing-${VERSION}-macos-universal"
           mkdir -p "$DIST"
-          for bin in dsbx keg fleet; do
+          for bin in dsbx keg fleet fleet-sekeyd; do
             lipo -create -output "$DIST/$bin" \
               "target/aarch64-apple-darwin/release/$bin" \
               "target/x86_64-apple-darwin/release/$bin"
@@ -56,7 +64,7 @@ jobs:
           tar -czf "${DIST}.tar.gz" "$DIST"
           shasum -a 256 "${DIST}.tar.gz" | tee "${DIST}.tar.gz.sha256"
           echo "--- universal binaries ---"
-          lipo -info "$DIST"/{dsbx,keg,fleet}
+          lipo -info "$DIST"/{dsbx,keg,fleet,fleet-sekeyd}
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
