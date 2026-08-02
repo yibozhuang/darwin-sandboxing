@@ -400,7 +400,7 @@ mod tests {
     /// real ones, and every hostPath mount would then be refused with no obvious cause.
     #[test]
     fn host_path_allow_round_trips_through_the_daemon_env() {
-        let entries = ["/private/var/run/tailscaled.socket", "/private/var/run"];
+        let entries = ["/private/var/run/app-daemon.sock", "/private/var/run"];
         let joined = entries
             .iter()
             .map(|s| s.to_string())

@@ -222,29 +222,29 @@ mod tests {
         let dead_pid = i32::MAX as i64;
 
         // A live supervisor + a live-ish status: alive. (The agent-restart / running case.)
-        write_state(&root, "chat-0", "running", alive_pid);
+        write_state(&root, "app-0", "running", alive_pid);
         assert!(
-            is_alive_at(&root, "chat-0"),
+            is_alive_at(&root, "app-0"),
             "running + live supervisor is alive"
         );
 
         // THE REBOOT CASE: the file still says "running" but the supervisor is gone. This is
         // exactly the stale record a crash/reboot leaves behind — it must read as dead so
         // reconcile recreates the replica.
-        write_state(&root, "chat-1", "running", dead_pid);
+        write_state(&root, "app-1", "running", dead_pid);
         assert!(
-            !is_alive_at(&root, "chat-1"),
+            !is_alive_at(&root, "app-1"),
             "a 'running' record whose supervisor is gone must read as dead"
         );
 
         // created / paused with a live supervisor are alive; an exited one never is.
-        write_state(&root, "chat-2", "created", alive_pid);
-        assert!(is_alive_at(&root, "chat-2"));
-        write_state(&root, "chat-3", "paused", alive_pid);
-        assert!(is_alive_at(&root, "chat-3"));
-        write_state(&root, "chat-4", "exited", alive_pid);
+        write_state(&root, "app-2", "created", alive_pid);
+        assert!(is_alive_at(&root, "app-2"));
+        write_state(&root, "app-3", "paused", alive_pid);
+        assert!(is_alive_at(&root, "app-3"));
+        write_state(&root, "app-4", "exited", alive_pid);
         assert!(
-            !is_alive_at(&root, "chat-4"),
+            !is_alive_at(&root, "app-4"),
             "an exited sandbox is not alive"
         );
 

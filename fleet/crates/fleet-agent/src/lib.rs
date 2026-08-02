@@ -865,7 +865,7 @@ pub async fn reconcile(
             .get(app)
             .and_then(|p| p.failure_threshold)
             .unwrap_or(health::DEFAULT_THRESHOLD);
-        if !hp.is_ready(&name) && hp.failing(&name, threshold) {
+        if hp.should_restart(&name, threshold) {
             tracing::warn!(replica = %name, "health check failing; restarting");
             let _ = rt.stop(&name).await; // reconcile restarts it next pass
             actions += 1;
@@ -946,9 +946,14 @@ pub async fn run(
 
     let mut watch = store.watch("App");
     let mut tick = tokio::time::interval(resync);
+    // Delay, not the default Burst: if one reconcile blocks (a slow sandbox start can take tens of
+    // seconds), don't then fire every missed tick back-to-back. A burst of reconciles bursts health
+    // probes, which used to collapse a replica's startup grace to an instant and crash-loop it.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ip = SandboxIp::new();
     let mut pol = NetPolicy::new();
-    let mut hp = health::Health::default();
+    // Give Health the reconcile cadence so its wall-clock startup grace is `period × threshold`.
+    let mut hp = health::Health::new(resync);
     let vol_root = volume_root();
     // Refuse to reconcile if volume data would land somewhere every sandbox can read
     // — better a loud stop than silently running without the isolation we advertise.
@@ -1318,7 +1323,7 @@ mod tests {
     fn allow_list_matches_components_not_string_prefixes() {
         let p = HostPathPolicy::new(["/var/run".to_string()]);
         assert!(p.permits(std::path::Path::new("/var/run")));
-        assert!(p.permits(std::path::Path::new("/var/run/tailscaled.socket")));
+        assert!(p.permits(std::path::Path::new("/var/run/app-daemon.sock")));
         assert!(!p.permits(std::path::Path::new("/var/runner/secrets")));
         assert!(!p.permits(std::path::Path::new("/var")));
         assert!(!p.permits(std::path::Path::new("/etc/passwd")));
