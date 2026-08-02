@@ -61,6 +61,20 @@ components:
       required:
       - image
       type: object
+    ConfigSpec:
+      additionalProperties: false
+      description: |-
+        A `Config`: named data a workload reads as files, so settings live in the cluster rather than baked into an image. Projected by `VolumeSource::Config`.
+
+        Not a secret: stored in plain text, readable back through the API, and replicated to every control plane in the Raft log and its snapshots. Anything that must not be readable belongs in a `Secret` — see `docs/secrets.md`.
+      properties:
+        data:
+          additionalProperties:
+            type: string
+          default: {}
+          description: key -> value. Each key becomes a **file name** in the projected directory and each value that file's contents, so keys are validated as filenames ([`valid_config_key`]) rather than as arbitrary strings.
+          type: object
+      type: object
     IngressSpec:
       description: 'An Ingress: expose a Service to the outside world. Each node runs a TCP gateway that listens on `port` and load-balances connections across the Service''s replicas.'
       properties:
@@ -274,6 +288,39 @@ components:
         required:
         - hostPath
         type: object
+      - additionalProperties: false
+        description: |-
+          A **`Config`** projected as files — one per key in its `data` map, named by the key. Always shared **read-only**: the content belongs to the object, and a workload that could edit it would only be editing a copy the agent overwrites.
+
+          The agent rewrites the files whenever the Config changes, and that change does **not** roll the replica — content is deliberately outside the replica's config hash. A workload that needs live reload watches its own file.
+        properties:
+          config:
+            additionalProperties: false
+            properties:
+              name:
+                description: The `Config` to project, in the App's namespace. Cross-namespace references are not possible by construction, which is what keeps a tenant's Configs inside its own namespace.
+                type: string
+            required:
+            - name
+            type: object
+        required:
+        - config
+        type: object
+      - additionalProperties: false
+        description: A **`Secret`** projected as files, decrypted on the node. Like a `Config` it is shared read-only and has no reclaim policy; unlike a `Config` the control plane cannot read it, and only a node running this replica is served the ciphertext. See `docs/secrets.md`.
+        properties:
+          secret:
+            additionalProperties: false
+            properties:
+              name:
+                description: 'The `Secret` to project, in the App''s namespace — same construction as `Config`: no namespace field, so a reference cannot cross one.'
+                type: string
+            required:
+            - name
+            type: object
+        required:
+        - secret
+        type: object
     VolumeSpec:
       description: 'A Volume: the lifecycle record for persistent data. **One per (App, volume name)** — not per replica, so object count scales with apps, never sandboxes (the scale model); the per-replica detail is one compact `status.attachments` map (`{replica → node}`), like App placement. The volume controller materializes these from `AppSpec.volumes`, keeps status in sync, and on App deletion either deletes the object (reclaim `delete`) or keeps it `Released` (reclaim `retain`) until an explicit `fleet delete volume`. Node-side cleanup is level-triggered: an agent reclaims a fleet-provisioned dir backed by neither a live App nor a Volume object.'
       properties:
@@ -353,7 +400,7 @@ paths:
           description: Error
       summary: List objects of a kind, or watch changes
     parameters:
-    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, volumes, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, volumes, configs, secrets, trustees, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
       in: path
       name: plural
       required: true
@@ -426,7 +473,7 @@ paths:
           description: Error
       summary: Get one object
     parameters:
-    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, volumes, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
+    - description: 'The kind''s plural. Built-in: namespaces, nodes, apps, services, networks, networkpolicies, ingresses, volumes, configs, secrets, trustees, events, resourcedefinitions, jointickets. Plus any registered via a ResourceDefinition.'
       in: path
       name: plural
       required: true

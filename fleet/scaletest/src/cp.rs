@@ -65,6 +65,21 @@ impl Cluster {
         &self.leader
     }
 
+    /// Stop every control-plane process and delete their state, as a total loss of the
+    /// control plane would. The `Cluster` is consumed: what comes back is a different
+    /// cluster, on different ports and different directories, sharing nothing with this
+    /// one — which is the point of the restore drill.
+    pub fn destroy(mut self) {
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.children.clear();
+        let _ = std::fs::remove_dir_all(&self.base_dir);
+        // Already cleaned; stop Drop from repeating it.
+        self.base_dir = PathBuf::from("/nonexistent");
+    }
+
     /// Members agents send *read* traffic to — everyone **except the leader** when
     /// there's more than one node, so the leader is reserved for writes + heartbeats
     /// (the heavy per-reconcile app-list reads are the followers'/learners' job). With a

@@ -131,4 +131,14 @@ impl WatchEvent {
             WatchEvent::Added(o) | WatchEvent::Modified(o) | WatchEvent::Deleted(o) => o,
         }
     }
+    /// Rewrite the carried object, keeping the event kind. Exists so an egress point can
+    /// transform every object on a stream — the apiserver redacts `Secret`s this way —
+    /// without matching each variant and risking one being missed.
+    pub fn map_object(self, f: impl FnOnce(Object) -> Object) -> Self {
+        match self {
+            WatchEvent::Added(o) => WatchEvent::Added(f(o)),
+            WatchEvent::Modified(o) => WatchEvent::Modified(f(o)),
+            WatchEvent::Deleted(o) => WatchEvent::Deleted(f(o)),
+        }
+    }
 }

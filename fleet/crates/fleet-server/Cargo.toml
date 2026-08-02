@@ -30,6 +30,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "logg
 rustls-pemfile = "2"
 
 [dev-dependencies]
+p256.workspace = true
+rand_core.workspace = true
 uuid.workspace = true
 ureq.workspace = true
 tower = { version = "0.5", features = ["util"] }

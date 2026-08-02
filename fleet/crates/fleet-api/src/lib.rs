@@ -5,6 +5,7 @@
 //! or the runtime — it's the contract they all share.
 
 pub mod client;
+pub mod envelope;
 pub mod kinds;
 pub mod resource;
 pub mod store;

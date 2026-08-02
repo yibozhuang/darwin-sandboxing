@@ -15,6 +15,110 @@ pub struct Client {
     agent: ureq::Agent,
 }
 
+/// A recipient the control plane says a new Secret should be wrapped for.
+#[derive(serde::Deserialize)]
+pub struct RecipientKey {
+    pub id: String,
+    pub public_key: String,
+}
+
+/// Check the recipient set the control plane handed us, **independently**.
+///
+/// The control plane decides who a Secret is wrapped for, so a buggy or hostile one could
+/// return node keys only — the Secret would be created, look healthy, and be unrecoverable
+/// the moment those nodes are gone. That is found out during a recovery, which is the worst
+/// possible time to find it out.
+///
+/// Trustees are PUBLIC objects, so a client can check for itself: every enrolled trustee
+/// must appear, carrying exactly the key it published. A substituted key is worse than a
+/// missing one — it means something offered a key of its own — so both are refused rather
+/// than warned about.
+///
+/// The check runs in BOTH directions, and the second one is what limits a hostile control
+/// plane. Nothing about this client's own knowledge stops the control plane naming an extra
+/// recipient and getting a wrap for a key it holds — the client wraps for whatever it is
+/// handed, and that is a silent, complete read of every Secret created afterwards. So every
+/// recipient must also resolve to a PUBLIC object carrying that exact key: a `node:` to that
+/// Node's published `secrets_key`, a `trustee:` to that Trustee's `public_key`.
+///
+/// Be precise about what that buys, because both lists come from the control plane too. A
+/// CP willing to fabricate a response rather than write an object is not stopped: it can
+/// serve a `Node` that does not exist. What it cannot do is tell this request apart from an
+/// operator running `fleet get nodes` — they are the same GET — so lying consistently puts
+/// the fake key where anyone auditing will see it, and lying selectively is a guess. That
+/// is detection pressure, not enforcement.
+///
+/// What it does stop outright: a control-plane BUG that names a stale or wrong key, and
+/// anyone who is not the control plane. See `fleet/docs/secrets.md`.
+pub fn verify_recipients(
+    recipients: &[RecipientKey],
+    enrolled: &[Object],
+    nodes: &[Object],
+) -> Result<()> {
+    for t in enrolled {
+        let Ok(spec) = serde_json::from_value::<fleet_api::kinds::TrusteeSpec>(t.spec.clone())
+        else {
+            continue;
+        };
+        let id = fleet_api::kinds::trustee_id(&t.metadata.name);
+        match recipients.iter().find(|r| r.id == id) {
+            Some(r) if r.public_key == spec.public_key => {}
+            Some(_) => bail!(
+                "the control plane offered a DIFFERENT key for {id} than that trustee \
+                 published — refusing to seal. Something is substituting recipient keys."
+            ),
+            None => bail!(
+                "the control plane left trustee {id} out of the recipient set — the Secret \
+                 would be created with no recovery path, and you would find that out during \
+                 a recovery. Refusing to seal.\n\
+                 If you enrolled it moments ago, retry; otherwise investigate."
+            ),
+        }
+    }
+
+    // The converse: no recipient may be one the cluster never published.
+    for r in recipients {
+        let published = if let Some(n) = r.id.strip_prefix("node:") {
+            nodes
+                .iter()
+                .find(|o| o.metadata.name == n)
+                .and_then(|o| o.status.get("secrets_key"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        } else if let Some(t) = r.id.strip_prefix("trustee:") {
+            enrolled
+                .iter()
+                .find(|o| o.metadata.name == t)
+                .and_then(|o| {
+                    serde_json::from_value::<fleet_api::kinds::TrusteeSpec>(o.spec.clone()).ok()
+                })
+                .map(|s| s.public_key)
+        } else {
+            bail!(
+                "the control plane named recipient {} — not a node: or trustee:, so nothing \
+                 in the cluster can be checked against it. Refusing to seal.",
+                r.id
+            )
+        };
+        match published {
+            Some(k) if k == r.public_key => {}
+            Some(_) => bail!(
+                "the control plane offered a key for {} that does not match the one {} \
+                 published — refusing to seal. Something is substituting recipient keys.",
+                r.id,
+                r.id
+            ),
+            None => bail!(
+                "the control plane named recipient {}, which publishes no secrets key of \
+                 its own — so the Secret would be wrapped for a party the cluster never \
+                 announced. Refusing to seal.",
+                r.id
+            ),
+        }
+    }
+    Ok(())
+}
+
 impl Client {
     pub fn new(server: &str) -> Self {
         let c = Client {
@@ -353,6 +457,286 @@ impl Client {
     }
 
     /// Set a node's scheduling state: `unschedulable` (cordon) + `draining` (evict).
+    /// Secrets that would be left with NO live holder if `node` were drained, as
+    /// `(namespace, name)`. Computed from what the API already exposes — a Secret's
+    /// holder set is in its status, and holders are node names, not secret material.
+    pub fn secrets_losing_last_holder(&self, node: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let list: fleet_api::List = self
+            .agent
+            .get(&format!("{}/api/v1/secrets", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let nodes: fleet_api::List = self
+            .agent
+            .get(&format!("{}/api/v1/nodes", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let live: Vec<&str> = nodes
+            .items
+            .iter()
+            .filter(|n| {
+                n.status
+                    .get("ready")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .map(|n| n.metadata.name.as_str())
+            .collect();
+        Ok(list
+            .items
+            .iter()
+            .filter(|s| {
+                let holders: Vec<String> = s
+                    .status
+                    .get("holders")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let remaining = holders
+                    .iter()
+                    .filter_map(|h| h.strip_prefix("node:"))
+                    .filter(|h| *h != node && live.contains(h))
+                    .count();
+                !holders.is_empty() && remaining == 0
+            })
+            .map(|s| (s.metadata.namespace.clone(), s.metadata.name.clone()))
+            .collect())
+    }
+
+    /// Download a cluster snapshot. Cluster-admin only.
+    pub fn snapshot(&self, out: &std::path::Path) -> anyhow::Result<()> {
+        let snap: fleet_server::Snapshot = self
+            .agent
+            .get(&format!("{}/api/v1/snapshot", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let n = snap.objects.len();
+        let secrets = snap.objects.iter().filter(|o| o.kind == "Secret").count();
+        std::fs::write(out, serde_json::to_vec_pretty(&snap)?)?;
+        // 0600: it carries every namespace's objects, and Secrets in their sealed form.
+        // Inert without a node or trustee key, but not a file to leave world-readable.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o600))?;
+        println!(
+            "wrote {} ({n} objects, {secrets} secret(s)) at rv {}",
+            out.display(),
+            snap.resource_version
+        );
+        println!("\nThis is CLUSTER RESOURCES ONLY. It does NOT contain:");
+        println!("  * node-local volume DATA — that lives on each node's disk");
+        println!("  * /var/lib/fleet (the CA, its key, the tokens) — back that up separately,");
+        println!("    or restored node certificates will not validate and nothing can join");
+        println!("\nSecrets are here in sealed form. Restoring them onto NEW nodes needs a");
+        println!("trustee device; without one, only nodes that still hold a wrap can decrypt.");
+        Ok(())
+    }
+
+    /// Replay a snapshot into a cluster. Objects go through normal admission, so a
+    /// malformed snapshot cannot write anything an operator could not.
+    ///
+    /// **Trustees are skipped unless `with_trustees`.** Restore is additive, so replaying
+    /// a snapshot into a LIVE cluster would add its trustees to yours — and every Secret
+    /// created afterwards is wrapped for every trustee. A snapshot from someone else would
+    /// therefore hand its author permanent access to your future secrets, silently. That is
+    /// too sharp an edge to leave on by default: enrolling a recovery device should be a
+    /// deliberate act (`fleet trustee enroll`), not a side effect of restoring a file.
+    ///
+    /// Restoring your OWN snapshot into a rebuilt cluster is exactly when you do want them,
+    /// which is what the flag is for.
+    pub fn restore(
+        &self,
+        file: &std::path::Path,
+        dry_run: bool,
+        with_trustees: bool,
+    ) -> anyhow::Result<()> {
+        let snap: fleet_server::Snapshot = serde_json::from_slice(&std::fs::read(file)?)?;
+        if snap.version != fleet_server::SNAPSHOT_VERSION {
+            anyhow::bail!(
+                "snapshot format v{} but this build understands v{}",
+                snap.version,
+                fleet_server::SNAPSHOT_VERSION
+            );
+        }
+        // Namespaces first: everything else lands inside one, and creating an App in a
+        // namespace that doesn't exist yet would fail for a reason that has nothing to do
+        // with the App.
+        let mut objects = snap.objects;
+        objects.sort_by_key(|o| match o.kind.as_str() {
+            "Namespace" => 0,
+            "Node" => 1,
+            "Trustee" => 2,
+            _ => 3,
+        });
+        let trustees = objects.iter().filter(|o| o.kind == "Trustee").count();
+        if trustees > 0 && !with_trustees {
+            eprintln!(
+                "NOTE: skipping {trustees} Trustee(s) in this snapshot. A trustee can decrypt \n\
+                 every Secret in the cluster, and every Secret created after a restore is \n\
+                 wrapped for every trustee — so restoring one from a file you did not produce \n\
+                 would grant its author access to your future secrets.\n\
+                 Pass --with-trustees if this is your own snapshot and you intend to restore them.\n"
+            );
+        }
+        let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+        for mut o in objects {
+            if o.kind == "Trustee" && !with_trustees {
+                skipped += 1;
+                continue;
+            }
+            if dry_run {
+                println!("would restore {}/{}", o.kind, o.metadata.name);
+                ok += 1;
+                continue;
+            }
+            // The resourceVersion belongs to the OLD cluster's Raft log; carrying it over
+            // would either collide or imply a history this cluster never had.
+            o.metadata.resource_version = 0;
+            let ns = if o.metadata.namespace.is_empty() {
+                "default".to_string()
+            } else {
+                o.metadata.namespace.clone()
+            };
+            let plural = match fleet_api::resolve(&o.kind) {
+                Some(k) => k.plural,
+                None => {
+                    eprintln!("skipping unknown kind {}", o.kind);
+                    skipped += 1;
+                    continue;
+                }
+            };
+            match self
+                .agent
+                .post(&format!("{}/api/v1/{plural}/{ns}", self.base))
+                .send_json(serde_json::to_value(&o)?)
+            {
+                Ok(_) => ok += 1,
+                Err(e) => {
+                    // An object that already exists is not a failure: restore is meant to
+                    // be re-runnable after a partial one.
+                    let msg = format!("{e}");
+                    if msg.contains("409") {
+                        skipped += 1;
+                    } else {
+                        eprintln!("restoring {}/{}: {msg}", o.kind, o.metadata.name);
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        println!("restored {ok}, skipped {skipped} (already present), failed {failed}");
+        if failed > 0 {
+            anyhow::bail!("{failed} object(s) could not be restored");
+        }
+        Ok(())
+    }
+
+    /// Enroll this device as a trustee. Sends only the PUBLIC key; the control plane drives
+    /// the re-wrap of every existing Secret by asking a current holder.
+    pub fn enroll_trustee(
+        &self,
+        name: &str,
+        public_key: &[u8],
+        description: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut body = serde_json::json!({
+            "public_key": fleet_api::envelope::b64(public_key),
+        });
+        if let Some(d) = description {
+            body["description"] = serde_json::json!(d);
+        }
+        let reply: serde_json::Value = self
+            .agent
+            .post(&format!("{}/api/v1/trustees/{name}/enroll", self.base))
+            .send_json(body)
+            .map_err(nice)?
+            .into_json()?;
+        let n = reply
+            .get("secrets_rewrapped")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        println!("trustee/{name} enrolled; {n} secret(s) re-wrapped for it");
+        println!(
+            "  its private key never left this machine's Secure Enclave — losing this \
+             device loses that recovery path"
+        );
+        Ok(())
+    }
+
+    /// Create a `Secret`: seal each value locally, wrap it for the recipients the control
+    /// plane names, and upload. **The plaintext never leaves this process** — the control
+    /// plane receives ciphertext plus per-recipient wrapped keys and can read neither.
+    pub fn create_secret(
+        &self,
+        ns: &str,
+        name: &str,
+        values: Vec<(String, Vec<u8>)>,
+    ) -> anyhow::Result<()> {
+        use fleet_api::envelope;
+        let reply: serde_json::Value = self
+            .agent
+            .get(&format!(
+                "{}/api/v1/secrets/{ns}/{name}/recipients",
+                self.base
+            ))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let recipients: Vec<RecipientKey> =
+            serde_json::from_value(reply.get("recipients").cloned().unwrap_or_default())?;
+        if recipients.is_empty() {
+            anyhow::bail!(
+                "the control plane named no recipients; a Secret nobody can open is useless"
+            );
+        }
+
+        let enrolled: fleet_api::List = self
+            .agent
+            .get(&format!("{}/api/v1/trustees", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        // Nodes too: every recipient has to resolve to a key the cluster publishes, so a
+        // recipient invented for this one request has nowhere to hide.
+        let nodes: fleet_api::List = self
+            .agent
+            .get(&format!("{}/api/v1/nodes", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        verify_recipients(&recipients, &enrolled.items, &nodes.items)?;
+
+        let mut data = std::collections::BTreeMap::new();
+        for (key, value) in values {
+            let (mut sealed, dek) =
+                envelope::seal(&value).map_err(|e| anyhow::anyhow!("sealing {key}: {e}"))?;
+            for r in &recipients {
+                let pk = envelope::unb64_raw(&r.public_key)
+                    .ok_or_else(|| anyhow::anyhow!("recipient {} has a malformed key", r.id))?;
+                sealed.put_recipient(
+                    envelope::wrap_dek(&r.id, &pk, &dek)
+                        .map_err(|e| anyhow::anyhow!("wrapping for {}: {e}", r.id))?,
+                );
+            }
+            data.insert(key, sealed);
+        }
+
+        let mut obj = fleet_api::Object::new("Secret", name);
+        obj.metadata.namespace = ns.to_string();
+        obj.spec = serde_json::to_value(fleet_api::kinds::SecretSpec { data })?;
+        self.agent
+            .post(&format!("{}/api/v1/secrets/{ns}", self.base))
+            .send_json(serde_json::to_value(&obj)?)
+            .map_err(nice)?;
+        println!(
+            "secret/{name} created in {ns}, sealed for {} recipient(s)",
+            recipients.len()
+        );
+        println!("  it can never be read back through the API — keep the values wherever you keep such things");
+        Ok(())
+    }
+
     pub fn cordon(&self, node: &str, unschedulable: bool, draining: bool) -> Result<()> {
         let url = self.item_url(&Self::plural("Node")?, "default", node);
         self.update_retry(&url, |obj| {
@@ -911,6 +1295,119 @@ fn print_node_status(st: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn trustee(name: &str, key: &str) -> Object {
+        let mut o = Object::new("Trustee", name);
+        o.spec = serde_json::json!({ "public_key": key });
+        o
+    }
+    fn rk(id: &str, key: &str) -> RecipientKey {
+        RecipientKey {
+            id: id.into(),
+            public_key: key.into(),
+        }
+    }
+
+    fn node(name: &str, key: &str) -> Object {
+        let mut o = Object::new("Node", name);
+        o.status = serde_json::json!({ "secrets_key": key });
+        o
+    }
+
+    /// A Secret sealed without its trustees is created, looks healthy, and is unrecoverable
+    /// once the nodes are gone — found out during a recovery. The client verifies the
+    /// recipient set against the trustee list itself, because that is the one part it can
+    /// check without trusting whoever produced it.
+    #[test]
+    fn sealing_is_refused_if_the_recipient_set_omits_or_substitutes_a_trustee() {
+        let enrolled = vec![trustee("laptop-a", "KEY-A"), trustee("laptop-b", "KEY-B")];
+        let nodes = vec![node("n1", "NODEKEY")];
+
+        // Every trustee present with its own key: fine.
+        let good = vec![
+            rk("node:n1", "NODEKEY"),
+            rk("trustee:laptop-a", "KEY-A"),
+            rk("trustee:laptop-b", "KEY-B"),
+        ];
+        assert!(verify_recipients(&good, &enrolled, &nodes).is_ok());
+
+        // One trustee silently dropped -> no recovery path.
+        let missing = vec![rk("node:n1", "NODEKEY"), rk("trustee:laptop-a", "KEY-A")];
+        let e = verify_recipients(&missing, &enrolled, &nodes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("laptop-b"),
+            "should name the missing trustee: {e}"
+        );
+        assert!(e.contains("recovery"), "should say what is lost: {e}");
+
+        // A key substituted for a trustee's -> someone is offering a key of their own.
+        let swapped = vec![
+            rk("trustee:laptop-a", "KEY-A"),
+            rk("trustee:laptop-b", "ATTACKER-KEY"),
+        ];
+        let e = verify_recipients(&swapped, &enrolled, &nodes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("DIFFERENT key"),
+            "substitution must be called out: {e}"
+        );
+
+        // No trustees enrolled: nothing to verify, and creation must still work.
+        assert!(verify_recipients(&[rk("node:n1", "NODEKEY")], &[], &nodes).is_ok());
+    }
+
+    /// Checking only that the ENROLLED trustees are present leaves the other direction
+    /// open: the control plane appends one recipient of its own, the client wraps the data
+    /// key for it because it wraps for whatever it is handed, and every Secret created
+    /// afterwards is readable by whoever holds that key — with nothing in the API to show
+    /// for it. Every recipient must resolve to a key the cluster actually publishes.
+    #[test]
+    fn sealing_is_refused_for_a_recipient_the_cluster_never_published() {
+        let enrolled = vec![trustee("laptop-a", "KEY-A")];
+        let nodes = vec![node("n1", "NODEKEY")];
+
+        // An extra node-shaped recipient that is not a node.
+        let ghost = vec![
+            rk("node:n1", "NODEKEY"),
+            rk("trustee:laptop-a", "KEY-A"),
+            rk("node:ghost", "ATTACKER-KEY"),
+        ];
+        let e = verify_recipients(&ghost, &enrolled, &nodes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("ghost"),
+            "should name the invented recipient: {e}"
+        );
+
+        // A real node, but wrapped to a key it never published.
+        let swapped_node = vec![
+            rk("node:n1", "ATTACKER-KEY"),
+            rk("trustee:laptop-a", "KEY-A"),
+        ];
+        let e = verify_recipients(&swapped_node, &enrolled, &nodes)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("does not match"),
+            "a node key substitution must be caught too: {e}"
+        );
+
+        // An id that is neither shape has nothing to check against at all.
+        let weird = vec![rk("node:n1", "NODEKEY"), rk("wat:x", "ATTACKER-KEY")];
+        assert!(verify_recipients(&weird, &enrolled, &nodes).is_err());
+
+        // A trustee recipient that is not enrolled — the same trick on the other shape.
+        let fake_trustee = vec![
+            rk("node:n1", "NODEKEY"),
+            rk("trustee:laptop-a", "KEY-A"),
+            rk("trustee:not-enrolled", "ATTACKER-KEY"),
+        ];
+        assert!(verify_recipients(&fake_trustee, &enrolled, &nodes).is_err());
+    }
 
     #[test]
     fn parses_yaml_and_json_manifests() {

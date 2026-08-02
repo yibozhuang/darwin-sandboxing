@@ -6,6 +6,8 @@
 //! against the shared store; in P3 it becomes a remote gRPC client.
 
 use async_trait::async_trait;
+pub mod sekey;
+
 use fleet_api::kinds::AppSpec;
 use fleet_api::Store;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -318,7 +320,8 @@ struct VolumeMarker {
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct VolMark {
-    /// "delete" (default) | "retain".
+    /// "delete" (default) | "retain". A projected volume (a `Config`) records "delete":
+    /// it holds nothing that isn't rebuilt on the next reconcile.
     #[serde(default)]
     reclaim: String,
     /// Set once the agent has observed a covering Volume object for this volume. Lets
@@ -446,6 +449,7 @@ fn gc_marked_dir(
                     continue;
                 }
                 let vm = marker.volumes.get(&sname);
+                // A projection is never retained: it holds nothing that isn't rebuildable.
                 let retain = vm.is_some_and(|v| v.reclaim == "retain");
                 let confirmed = vm.is_some_and(|v| v.confirmed);
                 // Keep while a Volume object still covers this data (Bound or Released —
@@ -480,6 +484,232 @@ fn gc_marked_dir(
     reclaimed
 }
 
+/// Project a `Config` into `dir` as one file per key, and remove files whose key is gone.
+///
+/// Rewritten on every reconcile, which is what makes a Config update reach a running
+/// workload **without restarting it** — the content is deliberately not part of the
+/// replica's config hash, so nothing here rolls the sandbox.
+///
+/// Each file is written to a temp name and renamed into place. That is not only about
+/// atomicity: `rename` REPLACES the destination path rather than following it, so a
+/// symlink pre-planted at a key's name is overwritten instead of being followed to
+/// whatever it points at. Writing in place would let anything that can create a file in
+/// this directory redirect a projection onto an arbitrary path. Mode 0600, chowned to the
+/// sandbox's uid when one is set — otherwise the sandbox runs as the agent's own uid and
+/// already has access.
+/// Values are BYTES, not text. A `Config` only ever holds strings, but a `Secret` may hold
+/// a DER certificate, a keytab, or a raw key — and a UTF-8 hop here would reject exactly
+/// those while quietly accepting PEM, so the limit would go unnoticed until someone stored
+/// something binary.
+fn project_files(
+    dir: &std::path::Path,
+    data: &BTreeMap<String, Vec<u8>>,
+    uid: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    // The DIRECTORY has to be chowned too, not just the files in it. 0700 grants search
+    // only to the owner, so a root-owned 0700 dir denies traversal to a sandbox that
+    // dropped to another uid — every file inside it fails to open with EACCES no matter
+    // who owns the file. Chowning the leaf keeps the mode at 0700 (still exactly one uid)
+    // while making that uid the one that actually needs to read. Parent dirs are created
+    // 0755 by `create_dir_all`, so they stay traversable.
+    if let Some(u) = uid {
+        std::os::unix::fs::chown(dir, Some(u), None)?;
+    }
+    for (k, v) in data {
+        // Defense in depth: admission validates keys, but a key becomes a file name here
+        // and a store can be written by more than one version of this code.
+        if !fleet_api::kinds::valid_config_key(k) {
+            tracing::warn!(key = %k, "skipping key that is not a safe file name");
+            continue;
+        }
+        let tmp = dir.join(format!(".{k}.tmp"));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(v)?;
+            f.sync_all()?;
+        }
+        if let Some(u) = uid {
+            // Propagated, not ignored: a silently-failed chown leaves a 0600 file the
+            // workload cannot read, which is the same silent-EACCES failure as above.
+            // Better to block the replica with a clear error than to start it blind.
+            std::os::unix::fs::chown(&tmp, Some(u), None)?;
+        }
+        std::fs::rename(&tmp, dir.join(k))?;
+    }
+    // Drop files for keys that no longer exist, so removing a key actually removes it from
+    // the workload's view rather than leaving a stale copy.
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !data.contains_key(&name) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// Project a `Config`: text values, written by [`project_files`].
+fn project_config(
+    dir: &std::path::Path,
+    data: &BTreeMap<String, String>,
+    uid: Option<u32>,
+) -> std::io::Result<()> {
+    let bytes: BTreeMap<String, Vec<u8>> = data
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+        .collect();
+    project_files(dir, &bytes, uid)
+}
+
+/// Decrypt and project a `Secret` into `dir`, one file per key.
+///
+/// Identical on disk to a `Config` projection — same rewrite-in-place, same stale-key
+/// sweep, same temp+rename (which is what stops a planted symlink redirecting a write).
+/// What differs is that the plaintext exists only inside this function: it is decrypted
+/// from the delivered envelope and written straight out, never held in the agent's state,
+/// never logged, and never sent anywhere.
+fn project_secret(
+    dir: &std::path::Path,
+    keys: &BTreeMap<String, fleet_api::envelope::Sealed>,
+    key: &dyn crate::sekey::SecretsKey,
+    me: &str,
+    uid: Option<u32>,
+) -> anyhow::Result<()> {
+    use zeroize::Zeroize;
+    // Bytes, never a String: a secret is as likely to be a DER certificate or a raw key as
+    // it is to be text, and forcing UTF-8 here would reject those while silently accepting
+    // PEM — a limit nobody would notice until it bit them.
+    let mut plain: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (name, sealed) in keys {
+        let entry = sealed
+            .recipient(me)
+            .ok_or_else(|| anyhow::anyhow!("no wrapped key for {me} on secret key {name:?}"))?;
+        let eph = fleet_api::envelope::unb64_raw(&entry.eph_pub)
+            .ok_or_else(|| anyhow::anyhow!("malformed ephemeral key"))?;
+        // The value ends up on disk regardless (macOS has no tmpfs), but the data key and
+        // the ECDH shared secret never do — so don't leave them in freed heap either.
+        let mut shared = key.ecdh(&eph)?;
+        let mut dek = fleet_api::envelope::unwrap_dek(entry, &shared)?;
+        shared.zeroize();
+        plain.insert(name.clone(), fleet_api::envelope::open(sealed, &dek)?);
+        dek.zeroize();
+    }
+    let res = project_files(dir, &plain, uid);
+    for v in plain.values_mut() {
+        v.zeroize();
+    }
+    res?;
+    Ok(())
+}
+
+/// Where a node caches the envelopes delivered to it, so a restart can re-project without
+/// the control plane.
+///
+/// The cached file is the SEALED delivery — ciphertext plus this node's wrapped key — not
+/// the plaintext. It is exactly what the control plane already sent over the wire and is
+/// useless to anyone without this machine's Secure Enclave key, so caching it adds no
+/// exposure beyond what `/var/lib/fleet` already holds.
+/// `None` when either component could escape the cache directory.
+///
+/// Both are validated at admission, but this builds a HOST PATH from them and a store can
+/// be written by more than one version of this code — the same reason the volume loop
+/// re-checks `valid_volume_name`. `Path::join` happily accepts a component containing `/`
+/// or `..`, so `ns = "../../etc"` would land outside the volume root entirely.
+fn secret_cache_path(
+    vol_root: &std::path::Path,
+    ns: &str,
+    name: &str,
+) -> Option<std::path::PathBuf> {
+    let safe = |s: &str| {
+        !s.is_empty()
+            && !s.contains('/')
+            && !s.contains("..")
+            && !s.starts_with('.')
+            && !s.contains('~')
+    };
+    (safe(ns) && safe(name)).then(|| {
+        vol_root
+            .join(".secret-cache")
+            .join(format!("{ns}~{name}.json"))
+    })
+}
+
+/// Persist a delivery so the next reconcile can proceed without the control plane.
+fn cache_delivery(
+    vol_root: &std::path::Path,
+    ns: &str,
+    name: &str,
+    keys: &BTreeMap<String, fleet_api::envelope::Sealed>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = secret_cache_path(vol_root, ns, name) else {
+        tracing::warn!(namespace = %ns, secret = %name,
+            "refusing to cache a delivery under an unsafe name");
+        return;
+    };
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    if let Ok(bytes) = serde_json::to_vec(keys) {
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// Drop a cached delivery. Returns whether one was there.
+///
+/// Called when the control plane says the Secret is no longer this node's — the point at
+/// which a cached copy stops being resilience and starts being a secret that outlived its
+/// revocation.
+fn forget_delivery(vol_root: &std::path::Path, ns: &str, name: &str) -> bool {
+    secret_cache_path(vol_root, ns, name)
+        .map(|p| std::fs::remove_file(p).is_ok())
+        .unwrap_or(false)
+}
+
+/// Read back a cached delivery.
+fn cached_delivery(
+    vol_root: &std::path::Path,
+    ns: &str,
+    name: &str,
+) -> Option<BTreeMap<String, fleet_api::envelope::Sealed>> {
+    let bytes = std::fs::read(secret_cache_path(vol_root, ns, name)?).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether a directory holds no projected content — the difference between "the Config
+/// hasn't been delivered yet" and "it was delivered once and the object has since gone".
+fn dir_is_empty(dir: &std::path::Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut it) => it.next().is_none(),
+        Err(_) => true,
+    }
+}
+
+/// What the agent needs to serve `Secret` volumes: its own Enclave key, and a way to
+/// fetch a delivery from the control plane. Bundled so `reconcile` takes one optional
+/// argument rather than two, and so a node without a key (no Enclave, no helper) is
+/// represented by a single `None` — it simply cannot run secret-bearing workloads.
+pub struct SecretDelivery<'a> {
+    pub key: &'a dyn crate::sekey::SecretsKey,
+    pub store: &'a RemoteStore,
+    /// This node's recipient id, `node:<name>`.
+    pub me: String,
+}
+
 /// Make **this node's** running sandboxes match the replicas the scheduler placed
 /// here, and report the node's sandbox count. Idempotent. The scheduler (control
 /// plane) owns App placement + status; the agent only runs its share and owns its
@@ -494,6 +724,7 @@ pub async fn reconcile(
     hp: &mut health::Health,
     vol_root: &std::path::Path,
     host_paths: &HostPathPolicy,
+    secrets: Option<&SecretDelivery<'_>>,
 ) -> anyhow::Result<usize> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
@@ -507,8 +738,102 @@ pub async fn reconcile(
     // Whether any replica placed on THIS node declares a volume — the cheap local gate
     // that keeps the volume list + GC off nodes that host no stateful data.
     let mut node_declares_volumes = false;
-    for app in &apps.items {
-        let spec: AppSpec = serde_json::from_value(app.spec.clone()).unwrap_or_default();
+
+    // Parse each App spec ONCE: both the loop below and the Config gate need it, and at
+    // 5000 nodes a second parse of every spec per tick is not free.
+    let parsed: Vec<(&fleet_api::Object, AppSpec)> = apps
+        .items
+        .iter()
+        .map(|app| {
+            (
+                app,
+                serde_json::from_value(app.spec.clone()).unwrap_or_default(),
+            )
+        })
+        .collect();
+
+    // Configs projected by replicas placed HERE. Fetched BY NAME, never listed: a list
+    // would pull every Config in the cluster to every node on every tick (the scale
+    // model — an agent's cost must track what it runs, not the cluster's size), and it
+    // would hand each agent data from namespaces it hosts nothing for. A node with no
+    // Config volumes makes no call at all.
+    let mut wanted: BTreeSet<(String, String)> = BTreeSet::new();
+    for (app, spec) in &parsed {
+        if !app.placement().values().any(|n| n == node) {
+            continue;
+        }
+        for v in &spec.volumes {
+            if let Some(name) = v.source.config() {
+                wanted.insert((app.metadata.namespace.clone(), name.to_string()));
+            }
+        }
+    }
+    // Secrets referenced by replicas placed here, fetched by name over the delivery
+    // endpoint (which is gated on placement + this node's certificate). Same targeted
+    // shape as Configs: never a cluster-wide list.
+    let mut secret_keys: BTreeMap<(String, String), BTreeMap<String, fleet_api::envelope::Sealed>> =
+        BTreeMap::new();
+    if let Some(d) = secrets {
+        let mut want_secrets: BTreeSet<(String, String)> = BTreeSet::new();
+        for (app, spec) in &parsed {
+            if !app.placement().values().any(|n| n == node) {
+                continue;
+            }
+            for v in &spec.volumes {
+                if let Some(name) = v.source.secret() {
+                    want_secrets.insert((app.metadata.namespace.clone(), name.to_string()));
+                }
+            }
+        }
+        for (ns, name) in &want_secrets {
+            match d.store.deliver_secret(ns, name).await {
+                Ok(keys) => {
+                    // Cache the SEALED delivery so a restart while the control plane is
+                    // unreachable can still serve this secret. Without it, a CP outage
+                    // stops being "no new placements" and becomes "every rebooted node's
+                    // secret-bearing workloads stay down".
+                    cache_delivery(vol_root, ns, name, &keys);
+                    secret_keys.insert((ns.clone(), name.clone()), keys);
+                }
+                // A 404 is the control plane ANSWERING: the Secret is gone, or this node no
+                // longer runs a replica that mounts it. Either way the cache must be
+                // dropped — deleting a Secret is usually a revocation, and serving a
+                // cached copy forever would mean revocation silently did nothing. Only an
+                // unreachable control plane justifies falling back.
+                Err(fleet_api::StoreError::NotFound { .. }) => {
+                    if forget_delivery(vol_root, ns, name) {
+                        tracing::info!(namespace = %ns, secret = %name,
+                            "Secret is no longer delivered to this node; dropped the cached copy");
+                    }
+                }
+                Err(e) => match cached_delivery(vol_root, ns, name) {
+                    Some(keys) => {
+                        tracing::warn!(namespace = %ns, secret = %name, error = %e,
+                            "control plane unreachable; using the cached envelope");
+                        secret_keys.insert((ns.clone(), name.clone()), keys);
+                    }
+                    // Nothing cached either: leave the entry absent, which blocks the
+                    // replica rather than starting it without credentials.
+                    None => tracing::warn!(namespace = %ns, secret = %name,
+                        error = %e, "secret delivery failed and nothing is cached"),
+                },
+            }
+        }
+    }
+
+    let mut configs: BTreeMap<(String, String), BTreeMap<String, String>> = BTreeMap::new();
+    for (ns, name) in &wanted {
+        // A fetch that FAILS must not look like "the Config was deleted": leave it out of
+        // the map either way, and let the mount fall back to content already projected.
+        if let Ok(c) = store.get("Config", ns, name).await {
+            let spec: fleet_api::kinds::ConfigSpec =
+                serde_json::from_value(c.spec.clone()).unwrap_or_default();
+            configs.insert((ns.clone(), name.clone()), spec.data);
+        }
+    }
+
+    for (app, spec) in &parsed {
+        let spec: &AppSpec = spec;
         if let Some(h) = &spec.health {
             app_probes.insert(app.metadata.name.clone(), h.clone());
         }
@@ -574,6 +899,104 @@ pub async fn reconcile(
                         if let Some(ev) = &vol.env {
                             sb.env.push(format!("{ev}={path}"));
                         }
+                        continue;
+                    }
+                    // A projected Config: files derived from an object, rebuilt on every
+                    // reconcile so an update reaches a running workload without a restart.
+                    // Shared READ-ONLY — the agent owns this directory's content, and a
+                    // workload writing to it would only be editing a copy we overwrite.
+                    if let Some(cname) = vol.source.config() {
+                        let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
+                        match configs.get(&(sb.namespace.clone(), cname.to_string())) {
+                            Some(data) => {
+                                if let Err(e) = project_config(&dir, data, sb.uid) {
+                                    tracing::error!(app = %sb.app, replica = %replica,
+                                        config = %cname, error = %e,
+                                        "projecting Config failed; refusing to start the replica");
+                                    blocked = true;
+                                    break;
+                                }
+                            }
+                            // No Config object — it hasn't been created yet, it was
+                            // deleted, or the list call above failed. Never start a
+                            // replica against an empty directory it didn't ask for; but
+                            // never tear down a running one either, since a vanished
+                            // object is not a reason to drop content already delivered.
+                            None => {
+                                if dir_is_empty(&dir) {
+                                    tracing::error!(app = %sb.app, replica = %replica,
+                                        config = %cname,
+                                        "Config not found and nothing projected yet; \
+                                         refusing to start the replica");
+                                    blocked = true;
+                                    break;
+                                }
+                                tracing::warn!(app = %sb.app, replica = %replica,
+                                    config = %cname,
+                                    "Config not found; keeping the content already projected");
+                            }
+                        }
+                        let path = dir.to_string_lossy().into_owned();
+                        sb.mounts_ro.push(path.clone());
+                        sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
+                        if let Some(ev) = &vol.env {
+                            sb.env.push(format!("{ev}={path}"));
+                        }
+                        // Marked so the GC drops it when the App goes — without a marker
+                        // the dir would never be collected at all (unmarked dirs are
+                        // deliberately never touched).
+                        node_declares_volumes = true;
+                        vmarks.insert(
+                            vol.name.clone(),
+                            VolMark {
+                                reclaim: "delete".to_string(),
+                                confirmed: false,
+                            },
+                        );
+                        continue;
+                    }
+                    // A projected Secret: same shape as a Config, but the content is
+                    // decrypted HERE, from an envelope only this node can open. Refuses to
+                    // start rather than running a workload with no credentials — a silent
+                    // empty directory is the worst outcome for a secret.
+                    if let Some(sname) = vol.source.secret() {
+                        let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
+                        match secret_keys.get(&(sb.namespace.clone(), sname.to_string())) {
+                            Some(keys) => {
+                                let d = secrets.expect("fetched only when delivery is available");
+                                if let Err(e) = project_secret(&dir, keys, d.key, &d.me, sb.uid) {
+                                    // Never log the error's payload path or content — only
+                                    // that this replica cannot be served.
+                                    tracing::error!(app = %sb.app, replica = %replica,
+                                        secret = %sname, error = %e,
+                                        "could not decrypt Secret; refusing to start the replica");
+                                    blocked = true;
+                                    break;
+                                }
+                            }
+                            None => {
+                                tracing::error!(app = %sb.app, replica = %replica,
+                                    secret = %sname,
+                                    "Secret not delivered to this node; refusing to start \
+                                     the replica");
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        let path = dir.to_string_lossy().into_owned();
+                        sb.mounts_ro.push(path.clone());
+                        sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
+                        if let Some(ev) = &vol.env {
+                            sb.env.push(format!("{ev}={path}"));
+                        }
+                        node_declares_volumes = true;
+                        vmarks.insert(
+                            vol.name.clone(),
+                            VolMark {
+                                reclaim: "delete".to_string(),
+                                confirmed: false,
+                            },
+                        );
                         continue;
                     }
                     // Managed volume: a stable per-replica dir fleet owns and reclaims.
@@ -909,6 +1332,12 @@ pub async fn run(
     resync: std::time::Duration,
     heartbeat: Heartbeat,
     host_paths: HostPathPolicy,
+    // This node's secrets key + the client that fetches deliveries. `None` on a node that
+    // has neither, which then simply refuses to start secret-bearing replicas.
+    secrets: Option<(
+        Arc<dyn crate::sekey::SecretsKey>,
+        crate::remote::RemoteStore,
+    )>,
 ) {
     use futures::StreamExt;
 
@@ -985,6 +1414,11 @@ pub async fn run(
             _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT; shutting down agent"); break; }
             _ = term => { tracing::info!("SIGTERM; shutting down agent"); break; }
         }
+        let delivery = secrets.as_ref().map(|(k, st)| SecretDelivery {
+            key: k.as_ref(),
+            store: st,
+            me: format!("node:{node}"),
+        });
         match reconcile(
             &store,
             rt.as_ref(),
@@ -994,6 +1428,7 @@ pub async fn run(
             &mut hp,
             &vol_root,
             &host_paths,
+            delivery.as_ref(),
         )
         .await
         {
@@ -1099,6 +1534,7 @@ mod tests {
             &mut hp,
             &tmp,
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1160,15 +1596,21 @@ mod tests {
             &mut hp,
             &tmp,
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
         assert!(dir.exists(), "a Released Volume keeps its node-local data");
         assert!(
-            read_marker(&replica_dir.join(VOLUME_MARKER))
-                .unwrap()
-                .volumes["data"]
-                .confirmed,
+            matches!(
+                read_marker(&replica_dir.join(VOLUME_MARKER))
+                    .unwrap()
+                    .volumes["data"],
+                VolMark {
+                    confirmed: true,
+                    ..
+                }
+            ),
             "seeing the covering Volume object confirms the marker"
         );
 
@@ -1184,6 +1626,7 @@ mod tests {
             &mut hp,
             &tmp,
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1365,11 +1808,649 @@ mod tests {
             &mut health::Health::default(),
             &tmp,
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
         assert_eq!(rt.list().await.len(), 1, "managed volume App still starts");
         assert!(tmp.join("default~db-db-0").join("data").exists());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A Config reference resolves in the App's OWN namespace. There is no field for a
+    /// namespace, so a tenant cannot name another tenant's Config — but the lookup is
+    /// where that would actually break, so pin it there: a same-named Config in another
+    /// namespace must not be projected.
+    #[tokio::test]
+    async fn a_config_reference_never_crosses_namespaces() {
+        let tmp = std::env::temp_dir().join(format!("fleet-cfgns-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+
+        // A juicy Config in someone else's namespace, same name.
+        let mut victim = Object::new("Config", "shared").with_spec(&fleet_api::kinds::ConfigSpec {
+            data: [("k".to_string(), "OTHER-TENANT-DATA".to_string())].into(),
+        });
+        victim.metadata.namespace = "victim".into();
+        store.create(victim).await.unwrap();
+
+        // An App in `attacker` referencing that name.
+        let mut obj = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "settings".into(),
+                env: None,
+                source: fleet_api::kinds::VolumeSource::Config {
+                    name: "shared".into(),
+                },
+            }],
+            ..Default::default()
+        });
+        obj.metadata.namespace = "attacker".into();
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "web-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        reconcile(
+            &store,
+            &MockRuntime::default(),
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+            &tmp,
+            &HostPathPolicy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let dir = tmp.join("attacker~web-web-0").join("settings");
+        assert!(
+            !dir.join("k").exists(),
+            "a Config from another namespace was projected: {:?}",
+            std::fs::read_to_string(dir.join("k")).ok()
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Projection writes into a directory the agent owns, but "owns" is an assumption
+    /// worth testing: a symlink planted at a key's name must be replaced, not followed,
+    /// and the stale-key sweep must not delete through one either.
+    #[test]
+    fn projection_never_follows_a_symlink_out_of_its_directory() {
+        let base = std::env::temp_dir().join(format!("fleet-cfgsym-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("proj");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = base.join("victim");
+        std::fs::write(&victim, "ORIGINAL").unwrap();
+
+        // A symlink sitting where a key's file will be written.
+        std::os::unix::fs::symlink(&victim, dir.join("pwned")).unwrap();
+        let data: BTreeMap<String, String> = [("pwned".to_string(), "ATTACKER".to_string())].into();
+        project_config(&dir, &data, None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "ORIGINAL",
+            "rename must replace the symlink, never write through it"
+        );
+
+        // The stale sweep removes the link, not what it points at.
+        std::os::unix::fs::symlink(&victim, dir.join("stale")).unwrap();
+        project_config(&dir, &Default::default(), None).unwrap();
+        assert!(victim.exists(), "the stale sweep deleted through a symlink");
+
+        // A traversal key is refused rather than written.
+        let bad: BTreeMap<String, String> = [("../escape".to_string(), "x".to_string())].into();
+        project_config(&dir, &bad, None).unwrap();
+        assert!(
+            !base.join("escape").exists(),
+            "a '..' key escaped the directory"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A projection for a sandbox that drops to another uid must hand that uid the
+    /// DIRECTORY, not just the files. 0700 grants search only to the owner, so a
+    /// root-owned dir makes every file inside it unopenable by the workload — the chown
+    /// of the file is useless without it, and the failure is an EACCES from inside the
+    /// sandbox that looks nothing like a projection bug.
+    #[test]
+    fn a_projection_hands_the_directory_to_the_sandbox_uid() {
+        let dir = std::env::temp_dir().join(format!("fleet-cfguid-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let data: BTreeMap<String, String> = [("k".to_string(), "v".to_string())].into();
+
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let me = unsafe { libc::getuid() };
+        // Chowning to a uid we are not is root-only, and asking for our OWN uid proves
+        // nothing — `create_dir_all` already made the dir ours, so that version of this
+        // test passes just as happily with the chown deleted. Only the root arm actually
+        // covers the bug; unprivileged runs are limited to the mode invariant.
+        let target = if me == 0 { 1 } else { me };
+        project_config(&dir, &data, Some(target)).unwrap();
+        let md = std::fs::metadata(&dir).unwrap();
+        assert_eq!(
+            md.permissions().mode() & 0o777,
+            0o700,
+            "the directory must stay 0700 — ownership is what grants access, not a wider mode"
+        );
+        if me == 0 {
+            assert_eq!(
+                md.uid(),
+                target,
+                "the directory was not chowned to the sandbox uid, so that uid cannot \
+                 traverse it and every projected file is unreadable"
+            );
+            assert_eq!(std::fs::metadata(dir.join("k")).unwrap().uid(), target);
+        }
+
+        // The parent must remain traversable, or chowning the leaf buys nothing.
+        let parent = std::fs::metadata(dir.parent().unwrap()).unwrap();
+        assert!(
+            parent.permissions().mode() & 0o111 != 0,
+            "the parent directory is not traversable"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A projected Config holds nothing durable, so it must go when the App does — and
+    /// unlike a managed volume there is no `retain` that could keep it. Checks the
+    /// behaviour rather than how the marker happens to record it.
+    #[tokio::test]
+    async fn a_projected_config_dir_is_reclaimed_when_the_app_goes() {
+        let tmp = std::env::temp_dir().join(format!("fleet-cfggc-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        store
+            .create(
+                Object::new("Config", "c").with_spec(&fleet_api::kinds::ConfigSpec {
+                    data: [("k".to_string(), "v".to_string())].into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let mut obj = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "settings".into(),
+                env: None,
+                source: fleet_api::kinds::VolumeSource::Config { name: "c".into() },
+            }],
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "web-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        let rt = MockRuntime::default();
+        macro_rules! run {
+            () => {
+                reconcile(
+                    &store,
+                    &rt,
+                    "node-a",
+                    &mut SandboxIp::new(),
+                    &mut NetPolicy::new(),
+                    &mut health::Health::default(),
+                    &tmp,
+                    &HostPathPolicy::default(),
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        run!();
+        let dir = tmp.join("default~web-web-0").join("settings");
+        assert!(
+            dir.join("k").exists(),
+            "projected before the App is deleted"
+        );
+
+        store.delete("App", "default", "web").await.unwrap();
+        run!();
+        assert!(
+            !dir.exists(),
+            "a projection must be reclaimed with its App — there is no retain for one"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A node caches the SEALED envelope it was delivered, so a restart re-projects with
+    /// the control plane unreachable. Without this, a CP outage stops being "no new
+    /// placements" and becomes "every rebooted node's secret-bearing workloads stay down".
+    ///
+    /// What is cached must be the sealed form, never plaintext: it is exactly what came
+    /// over the wire and is useless without this machine's Enclave key.
+    #[test]
+    fn a_cached_delivery_survives_a_control_plane_outage() {
+        use crate::sekey::SecretsKey;
+        use fleet_api::envelope;
+        let Some(_) = crate::sekey::tests_helper_present() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("fleet-seccache-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let node = crate::sekey::EnclaveKey::load_or_create(&root.join("n.key")).unwrap();
+
+        let (mut sealed, dek) = envelope::seal(b"cached-value").unwrap();
+        sealed.put_recipient(
+            envelope::wrap_dek("node:me", &node.public_key().unwrap(), &dek).unwrap(),
+        );
+        let keys: BTreeMap<String, envelope::Sealed> = [("pw".to_string(), sealed)].into();
+
+        assert!(
+            cached_delivery(&root, "default", "db").is_none(),
+            "nothing cached before the first delivery"
+        );
+        cache_delivery(&root, "default", "db", &keys);
+
+        // What landed on disk is the SEALED envelope — the plaintext must not be there.
+        let raw = std::fs::read(secret_cache_path(&root, "default", "db").unwrap()).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("cached-value"),
+            "the cache must hold ciphertext, never plaintext"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(secret_cache_path(&root, "default", "db").unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the cache must be 0600, got {mode:o}");
+
+        // A restart reads it back and still decrypts.
+        let back = cached_delivery(&root, "default", "db").expect("cache round-trips");
+        let dir = root.join("proj");
+        project_secret(&dir, &back, &node, "node:me", None).unwrap();
+        assert_eq!(std::fs::read(dir.join("pw")).unwrap(), b"cached-value");
+
+        // Namespaces do not collide in the cache.
+        assert!(cached_delivery(&root, "other", "db").is_none());
+
+        // The path is built from store-supplied strings, so it must refuse anything that
+        // could leave the cache directory — `Path::join` accepts `/` and `..` happily.
+        for (ns, nm) in [
+            ("../../../etc", "passwd"),
+            ("a/b", "c"),
+            ("default", "../../evil"),
+            ("", "db"),
+            ("default", ""),
+            ("de~fault", "db"), // `~` is the field separator; ambiguity is its own bug
+        ] {
+            assert!(
+                secret_cache_path(&root, ns, nm).is_none(),
+                "unsafe cache path accepted: {ns:?}/{nm:?}"
+            );
+        }
+        cache_delivery(&root, "../../../etc", "passwd", &keys);
+        assert!(
+            !std::path::Path::new("/private/tmp")
+                .join("etc~passwd.json")
+                .exists(),
+            "a traversing cache write escaped"
+        );
+
+        // Revocation: when the control plane says the Secret is no longer this node's, the
+        // cached copy must go. Serving it forever would mean deleting a Secret silently
+        // did nothing on every node that already held it.
+        assert!(cached_delivery(&root, "default", "db").is_some());
+        assert!(
+            forget_delivery(&root, "default", "db"),
+            "there was one to drop"
+        );
+        assert!(
+            cached_delivery(&root, "default", "db").is_none(),
+            "a revoked Secret must not survive in the cache"
+        );
+        assert!(!forget_delivery(&root, "default", "db"), "idempotent");
+
+        // The cache sits INSIDE the volume root, so the volume GC must not mistake it for
+        // a replica's data. It carries no marker, and unmarked dirs are never touched —
+        // but that is exactly the sort of invariant worth pinning where it is relied on.
+        let marked = scan_marked_dirs(&root);
+        assert!(
+            !marked
+                .iter()
+                .any(|(d, _)| d.to_string_lossy().contains(".secret-cache")),
+            "the volume GC must never consider the secret cache reclaimable"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A secret is as likely to be a DER certificate, a keytab, or a raw key as it is to be
+    /// text. Forcing UTF-8 would accept PEM and reject those — a limit nobody notices until
+    /// it bites — so the projection is byte-oriented all the way down.
+    #[test]
+    fn a_secret_may_hold_arbitrary_bytes() {
+        use crate::sekey::SecretsKey;
+        use fleet_api::envelope;
+        let Some(_) = crate::sekey::tests_helper_present() else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("fleet-secbin-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let node = crate::sekey::EnclaveKey::load_or_create(&base.join("n.key")).unwrap();
+
+        // Every byte value, including NUL and a lone 0xFF that is not valid UTF-8.
+        let binary: Vec<u8> = (0u8..=255).collect();
+        assert!(
+            String::from_utf8(binary.clone()).is_err(),
+            "the fixture must be non-UTF-8"
+        );
+
+        let mut keys = BTreeMap::new();
+        let (mut sealed, dek) = envelope::seal(&binary).unwrap();
+        sealed.put_recipient(
+            envelope::wrap_dek("node:me", &node.public_key().unwrap(), &dek).unwrap(),
+        );
+        keys.insert("cert.der".to_string(), sealed);
+
+        let dir = base.join("proj");
+        project_secret(&dir, &keys, &node, "node:me", None).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("cert.der")).unwrap(),
+            binary,
+            "a binary secret must round-trip byte for byte"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The node half of delivery: take an envelope wrapped for THIS node, decrypt it in
+    /// the Enclave, and write the plaintext out — with the same on-disk properties a
+    /// Config projection has (0600, temp+rename, stale-key sweep).
+    #[test]
+    fn a_secret_is_decrypted_and_projected_only_for_its_own_recipient() {
+        use crate::sekey::SecretsKey;
+        use fleet_api::envelope;
+        let Some(_) = crate::sekey::tests_helper_present() else {
+            return;
+        };
+        let base = std::env::temp_dir().join(format!("fleet-secproj-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let node = crate::sekey::EnclaveKey::load_or_create(&base.join("n.key")).unwrap();
+        let other = crate::sekey::EnclaveKey::load_or_create(&base.join("o.key")).unwrap();
+
+        let mut keys = BTreeMap::new();
+        for (k, v) in [("pw", "s3cret"), ("token", "abc123")] {
+            let (mut sealed, dek) = envelope::seal(v.as_bytes()).unwrap();
+            sealed.put_recipient(
+                envelope::wrap_dek("node:me", &node.public_key().unwrap(), &dek).unwrap(),
+            );
+            keys.insert(k.to_string(), sealed);
+        }
+
+        let dir = base.join("proj");
+        project_secret(&dir, &keys, &node, "node:me", None).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("pw")).unwrap(), "s3cret");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("token")).unwrap(),
+            "abc123"
+        );
+
+        // 0600: a secret must not be world-readable even inside a root-owned dir.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("pw"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "a projected secret must be 0600, got {mode:o}");
+
+        // Another node's key cannot decrypt it, and nothing is written on failure.
+        let dir2 = base.join("proj2");
+        assert!(
+            project_secret(&dir2, &keys, &other, "node:me", None).is_err(),
+            "a node that is not the recipient must not decrypt"
+        );
+        assert!(
+            !dir2.join("pw").exists(),
+            "nothing may be written on a failed decrypt"
+        );
+
+        // A key with no wrap for us is an error, not a silently-empty file.
+        let mut orphan = BTreeMap::new();
+        let (sealed, _) = envelope::seal(b"x").unwrap();
+        orphan.insert("k".to_string(), sealed);
+        assert!(project_secret(&base.join("p3"), &orphan, &node, "node:me", None).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A Config is projected as one file per key, shared READ-ONLY, and exposed via env.
+    #[tokio::test]
+    async fn config_is_projected_as_files_and_shared_read_only() {
+        let tmp = std::env::temp_dir().join(format!("fleet-cfg-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        store
+            .create(
+                Object::new("Config", "web-settings").with_spec(&fleet_api::kinds::ConfigSpec {
+                    data: [
+                        ("greeting".to_string(), "hello".to_string()),
+                        ("port".to_string(), "8080".to_string()),
+                    ]
+                    .into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let mut obj = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "settings".into(),
+                env: Some("CONF_DIR".into()),
+                source: fleet_api::kinds::VolumeSource::Config {
+                    name: "web-settings".into(),
+                },
+            }],
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "web-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        let rt = MockRuntime::default();
+        reconcile(
+            &store,
+            &rt,
+            "node-a",
+            &mut SandboxIp::new(),
+            &mut NetPolicy::new(),
+            &mut health::Health::default(),
+            &tmp,
+            &HostPathPolicy::default(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let dir = tmp.join("default~web-web-0").join("settings");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("greeting")).unwrap(),
+            "hello"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("port")).unwrap(), "8080");
+        let started = rt.started.lock().unwrap();
+        let spec = started.iter().find(|s| s.name == "web-0").unwrap();
+        assert!(
+            spec.mounts_ro.iter().any(|m| m.ends_with("settings")),
+            "a Config is shared read-only, not rw: {:?} / {:?}",
+            spec.mounts,
+            spec.mounts_ro
+        );
+        assert!(
+            spec.mounts.iter().all(|m| !m.ends_with("settings")),
+            "must not also be shared read-write"
+        );
+        assert!(spec.env.iter().any(|e| e.starts_with("CONF_DIR=")));
+        assert!(spec
+            .env
+            .iter()
+            .any(|e| e.starts_with("FLEET_VOLUME_SETTINGS=")));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// The load-bearing property: updating a Config rewrites the files in place and does
+    /// NOT roll the replica. Content must stay outside `config_hash` — include it and
+    /// every rotation silently restarts every workload using it.
+    #[tokio::test]
+    async fn config_update_rewrites_files_without_restarting_the_replica() {
+        let tmp = std::env::temp_dir().join(format!("fleet-cfgup-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        store
+            .create(
+                Object::new("Config", "c").with_spec(&fleet_api::kinds::ConfigSpec {
+                    data: [
+                        ("k".to_string(), "v1".to_string()),
+                        ("gone".to_string(), "x".to_string()),
+                    ]
+                    .into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let mut obj = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "settings".into(),
+                env: None,
+                source: fleet_api::kinds::VolumeSource::Config { name: "c".into() },
+            }],
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "web-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        let rt = MockRuntime::default();
+        macro_rules! run {
+            () => {
+                reconcile(
+                    &store,
+                    &rt,
+                    "node-a",
+                    &mut SandboxIp::new(),
+                    &mut NetPolicy::new(),
+                    &mut health::Health::default(),
+                    &tmp,
+                    &HostPathPolicy::default(),
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        run!();
+        let hash_before = rt.running.lock().unwrap()[0].spec_hash.clone();
+        let starts_before = rt.started.lock().unwrap().len();
+
+        // Rotate: change a value and drop a key.
+        let mut c = store.get("Config", "default", "c").await.unwrap();
+        c.spec = serde_json::to_value(fleet_api::kinds::ConfigSpec {
+            data: [("k".to_string(), "v2".to_string())].into(),
+        })
+        .unwrap();
+        store.update(c).await.unwrap();
+        run!();
+
+        let dir = tmp.join("default~web-web-0").join("settings");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("k")).unwrap(),
+            "v2",
+            "the update must reach the workload's file"
+        );
+        assert!(
+            !dir.join("gone").exists(),
+            "a key removed from the Config must disappear, not linger stale"
+        );
+        assert_eq!(
+            rt.running.lock().unwrap()[0].spec_hash,
+            hash_before,
+            "config content must NOT change the replica's config hash"
+        );
+        assert_eq!(
+            rt.started.lock().unwrap().len(),
+            starts_before,
+            "the replica must not be restarted by a Config update"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A missing Config must not start a replica against an empty directory — but once
+    /// content has been delivered, a vanished object must not tear the workload down.
+    #[tokio::test]
+    async fn missing_config_blocks_first_start_then_keeps_running_on_delete() {
+        let tmp = std::env::temp_dir().join(format!("fleet-cfgmiss-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        let mut obj = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "settings".into(),
+                env: None,
+                source: fleet_api::kinds::VolumeSource::Config { name: "c".into() },
+            }],
+            ..Default::default()
+        });
+        obj.status = serde_json::json!({ "replicas": 1, "placement": { "web-0": "node-a" } });
+        store.create(obj).await.unwrap();
+
+        let rt = MockRuntime::default();
+        macro_rules! run {
+            () => {
+                reconcile(
+                    &store,
+                    &rt,
+                    "node-a",
+                    &mut SandboxIp::new(),
+                    &mut NetPolicy::new(),
+                    &mut health::Health::default(),
+                    &tmp,
+                    &HostPathPolicy::default(),
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+        }
+        run!();
+        assert!(
+            rt.list().await.is_empty(),
+            "no Config and nothing projected: the replica must not start"
+        );
+
+        // Create it -> the replica starts and content lands.
+        store
+            .create(
+                Object::new("Config", "c").with_spec(&fleet_api::kinds::ConfigSpec {
+                    data: [("k".to_string(), "v".to_string())].into(),
+                }),
+            )
+            .await
+            .unwrap();
+        run!();
+        assert!(
+            rt.list().await.iter().any(|r| r.name == "web-0"),
+            "starts once the Config exists"
+        );
+
+        // Delete it -> already-delivered content stays and the replica keeps running.
+        store.delete("Config", "default", "c").await.unwrap();
+        run!();
+        assert!(
+            rt.list().await.iter().any(|r| r.name == "web-0"),
+            "a deleted Config must not tear down a running replica"
+        );
         std::fs::remove_dir_all(&tmp).ok();
     }
 
@@ -1441,6 +2522,7 @@ mod tests {
             &mut health::Health::default(),
             &tmp,
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1462,6 +2544,7 @@ mod tests {
             &mut health::Health::default(),
             &tmp,
             &policy,
+            None,
         )
         .await
         .unwrap();
@@ -1558,6 +2641,7 @@ mod tests {
             &mut health::Health::default(),
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1573,6 +2657,7 @@ mod tests {
             &mut health::Health::default(),
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1588,6 +2673,7 @@ mod tests {
             &mut health::Health::default(),
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1603,6 +2689,7 @@ mod tests {
             &mut health::Health::default(),
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1665,6 +2752,7 @@ mod tests {
             &mut hp,
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1681,6 +2769,7 @@ mod tests {
             &mut hp,
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1711,6 +2800,7 @@ mod tests {
             &mut hp,
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1735,6 +2825,7 @@ mod tests {
                 &mut hp,
                 &no_volumes(),
                 &HostPathPolicy::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1799,6 +2890,7 @@ mod tests {
             &mut hp,
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1819,6 +2911,7 @@ mod tests {
                 &mut hp,
                 &no_volumes(),
                 &HostPathPolicy::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1923,6 +3016,7 @@ mod tests {
             &mut hp,
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1956,6 +3050,7 @@ mod tests {
                 &mut hp,
                 &no_volumes(),
                 &HostPathPolicy::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1998,6 +3093,7 @@ mod tests {
             &mut health::Health::default(),
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -2033,6 +3129,7 @@ mod tests {
             &mut health::Health::default(),
             &no_volumes(),
             &HostPathPolicy::default(),
+            None,
         )
         .await
         .unwrap();
@@ -2062,6 +3159,7 @@ mod tests {
                 &mut health::Health::default(),
                 &no_volumes(),
                 &HostPathPolicy::default(),
+                None,
             )
             .await
             .unwrap(),
@@ -2077,6 +3175,7 @@ mod tests {
                 &mut health::Health::default(),
                 &no_volumes(),
                 &HostPathPolicy::default(),
+                None,
             )
             .await
             .unwrap(),

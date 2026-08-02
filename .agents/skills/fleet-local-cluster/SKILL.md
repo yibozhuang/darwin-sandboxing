@@ -38,6 +38,24 @@ needs a cluster-admin token AND the agent started with `--host-path-allow <path>
 (empty by default); otherwise the replica refuses to start and the agent logs why.
 See `docs/design.md` → "Volumes (stateful Apps)".
 
+`source: { config: { name: web-settings } }` projects a `Config` as files (one per key),
+read-only, resolved in the App's own namespace. Updating the Config rewrites the files in
+place and does **not** restart the replica. `fleet get configs` lists them; the content is
+plain text.
+
+`source: { secret: { name: db-creds } }` is the same shape, encrypted: the control plane
+cannot read it, and only a node running the replica is served the ciphertext.
+
+```sh
+fleet trustee enroll my-laptop     # once per operator device; do at least two
+fleet secret create db-creds --from-file password=./pw   # sealed locally, never readable back
+fleet snapshot -o cluster.json     # cluster-admin only; not volume DATA, not /etc/fleet
+```
+
+Needs `fleet-sekeyd` (Swift/CryptoKit, built by `make build`) on every node that holds
+secrets — without it a node runs everything else but logs that it cannot hold or receive
+them. See `docs/secrets.md`.
+
 ## No-sudo vs sudo
 
 Without root there is **no per-sandbox overlay IP**, so an App binds the **shared host loopback** — reachable at `127.0.0.1:<port>` (one replica per port; co-located replicas on the same port collide). `sudo fleet server --agent …` gives each replica its own `100.64.x.y`, enabling many replicas, real Service endpoints, Ingress load-balancing, and `NetworkPolicy` enforcement.

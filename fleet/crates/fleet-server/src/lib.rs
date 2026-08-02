@@ -11,6 +11,7 @@ pub mod crd;
 pub mod csr;
 pub mod dns;
 pub mod events;
+pub mod holder;
 pub mod jointicket;
 pub mod liveness;
 pub mod metrics;
@@ -37,6 +38,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use fleet_api::{registry, resolve, Object, Store, StoreError};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::StreamExt;
@@ -64,6 +66,11 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
         // Static segments win over the `:plural` wildcard below (same as /kinds), so this
         // doesn't shadow a kind named "version".
         .route("/api/v1/version", get(version))
+        // Cluster backup. Server-side rather than a client loop over the kinds, because
+        // the normal read path REDACTS Secrets — a client-driven backup would silently
+        // omit exactly the thing the restore story depends on. Cluster-admin only
+        // (`is_snapshot` in `decide_as`).
+        .route("/api/v1/snapshot", get(snapshot))
         .route("/api/v1/:plural", get(list_or_watch).post(create))
         // Namespaced collection: list + create WITHIN a namespace (namespace in the path).
         // Tenants (namespace-scoped tokens) use these so access control is enforced on the
@@ -72,6 +79,22 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
         .route(
             "/api/v1/:plural/:namespace/:name",
             get(get_one).put(update).delete(delete_one),
+        )
+        // Secret DELIVERY. Deliberately its own path rather than a flag on the generic
+        // GET: the generic read redacts, and the two have completely different
+        // authorization (any reader vs. only a node running this secret's workload).
+        // Keeping them apart means a change to one cannot silently widen the other.
+        .route(
+            "/api/v1/secrets/:namespace/:name/deliver",
+            get(deliver_secret),
+        )
+        // The recipient set a client should wrap a new Secret for. The CLIENT never
+        // enumerates nodes — a namespace-scoped token cannot see them at all — so the
+        // control plane chooses and hands back {id, public_key} pairs. This is what lets a
+        // Secret be born with live node holders and no operator device online.
+        .route(
+            "/api/v1/secrets/:namespace/:name/recipients",
+            get(secret_recipients),
         )
         .layer(axum::middleware::from_fn(crate::metrics::observe))
         .with_state(ApiState { store, liveness })
@@ -244,14 +267,25 @@ impl AuthConfig {
             return AuthOutcome::Unauthorized;
         };
         let is_get = method == "GET";
-        // `…/exec` runs arbitrary commands inside a sandbox — cluster-admin only, whatever
-        // the kind's normal rules say. Checked before anything else so no role can widen
-        // its way into it (a node may write Apps, but must never exec on one).
+        // `…/exec` runs arbitrary commands inside a sandbox. The flag exists to keep a NODE
+        // out of it: a node may write Apps (it reports on them), but must never exec on one,
+        // so the `Role::Node` arm below denies it explicitly. The other roles need no special
+        // flag — a viewer's exec is a POST and falls through to Forbidden, an admin may exec
+        // anywhere, and a namespace tenant may exec only within its own namespace (the same
+        // boundary as any write it is allowed, and no wider than the code it can already run
+        // there by deploying an App). It is NOT cluster-admin-only.
         let is_exec = path.ends_with("/exec");
+        // A snapshot is EVERY object in EVERY namespace — including Secrets in their
+        // sealed form, which the normal read path redacts. Cluster-admin only, checked
+        // here so no read-flavoured rule below can reach it: `Role::Viewer if is_get` and
+        // `Role::Node if is_get` would both otherwise allow it, handing a viewer or any
+        // single node the whole cluster's object graph.
+        let is_snapshot = path == "/api/v1/snapshot";
         match &p.namespace {
             // Cluster-scoped token.
             None => match p.role {
                 Role::Admin => AuthOutcome::Allow,
+                _ if is_snapshot => AuthOutcome::Forbidden,
                 Role::Viewer if is_get => AuthOutcome::Allow,
                 Role::Viewer => AuthOutcome::Forbidden,
                 // A node agent: reads anything, writes only the kinds it reports on, and
@@ -278,6 +312,22 @@ impl AuthConfig {
             },
             // Namespace-scoped token (tenant): full access within its own namespace only.
             Some(ns) if target == Some(ns.as_str()) => AuthOutcome::Allow,
+            // ...plus the two PUBLIC KEY DIRECTORIES, read-only. Sealing a Secret means
+            // checking the recipient set the control plane offers against the keys the
+            // cluster actually published — and both of those kinds are cluster-scoped, so
+            // without this a tenant cannot create a Secret in its OWN namespace at all.
+            //
+            // It has to be these very collections rather than a purpose-built endpoint:
+            // the check is only worth anything because it reads the same objects an
+            // operator audits with `fleet get nodes` / `fleet trustee list`. A separate
+            // endpoint could be served different content by a hostile control plane, which
+            // is precisely the party being checked.
+            //
+            // Read-only, collections only, and neither carries a private key: a Trustee
+            // holds a published public key, a Node's `secrets_key` is public by nature.
+            Some(_) if is_get && matches!(path, "/api/v1/trustees" | "/api/v1/nodes") => {
+                AuthOutcome::Allow
+            }
             Some(_) => AuthOutcome::Forbidden,
         }
     }
@@ -312,6 +362,15 @@ fn target_namespace(path: &str, query: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
         .collect();
     if segs.len() >= 2 {
+        // Only NAMESPACED kinds put a namespace here. For a cluster-scoped kind the URL is
+        // `.../<plural>/<name>`, so reading segment 1 as a namespace would let a tenant
+        // authorize itself against any cluster-scoped object whose NAME happens to equal
+        // its namespace — `/api/v1/trustees/<ns>` or `/api/v1/nodes/<ns>` — which is
+        // privilege escalation, not a naming coincidence. A tenant has no business with a
+        // cluster-scoped object at all, so return None and let the tenant arm refuse.
+        if resolve(segs[0]).is_some_and(|k| !k.namespaced) {
+            return None;
+        }
         return Some(segs[1].to_string()); // .../<plural>/<namespace>[/<name>]
     }
     query
@@ -498,6 +557,34 @@ async fn refuse(
 ///
 /// So compute the age here, from the in-memory feed, at read time. Server-side, because an
 /// age is immune to client/server clock skew in a way a raw timestamp isn't.
+/// Strip a `Secret`'s sealed data before it leaves the apiserver.
+///
+/// A Secret is **write-only over the API**: even a cluster admin can create or replace one
+/// but never read it back. That is not a courtesy — the whole design rests on the control
+/// plane being unable to hand out secret material, and a read path that returns ciphertext
+/// plus wrapped keys hands an attacker with API access everything a node would get.
+///
+/// The wrapped keys are as sensitive as the ciphertext: together they are the secret to
+/// anyone who also holds a recipient's private key. So `spec` is emptied entirely, and only
+/// the key NAMES survive, in a field that is clearly not the spec.
+///
+/// Applied at EVERY egress: get, list, list-within-namespace, and the watch stream. The
+/// watch is the easy one to forget, and it streams objects continuously.
+fn redact_for_read(mut o: Object) -> Object {
+    if o.kind != "Secret" {
+        return o;
+    }
+    let keys: Vec<String> = serde_json::from_value::<fleet_api::kinds::SecretSpec>(o.spec.clone())
+        .map(|s| s.data.keys().cloned().collect())
+        .unwrap_or_default();
+    // Not left under `spec`: a client that did `get -o yaml | apply -f -` would otherwise
+    // round-trip a redacted spec straight back and destroy the secret. Keeping it out of
+    // `spec` means such a write is missing `data` entirely, which admission refuses.
+    o.spec = serde_json::json!({});
+    o.status["keys"] = serde_json::json!(keys);
+    o
+}
+
 fn with_liveness(mut o: Object, live: &liveness::Liveness) -> Object {
     if o.kind == "Node" {
         if let Some(b) = live.beat(&o.metadata.name) {
@@ -699,6 +786,15 @@ fn valid_env_name(s: &str) -> bool {
 /// optional `env` is interpolated into the sandbox environment, so it must be a plain
 /// env-var name (no `=`/newline injection).
 fn validate_spec(kind: &str, obj: &Object, tenant: bool) -> Result<(), ApiError> {
+    if kind == "Config" {
+        return validate_config(obj);
+    }
+    if kind == "Secret" {
+        return validate_secret(obj);
+    }
+    if kind == "Trustee" {
+        return validate_trustee(obj, tenant);
+    }
     if kind != "App" {
         return Ok(());
     }
@@ -738,6 +834,121 @@ fn validate_spec(kind: &str, obj: &Object, tenant: bool) -> Result<(), ApiError>
                 "spec.volumes[].source.hostPath is cluster-admin only".into(),
             )));
         }
+        // A projected Config is fetched by name in the App's own namespace, and the name
+        // reaches the agent's store lookup. Hold it to the same single-token rule as any
+        // other resource name so a crafted reference can't become a path or a traversal.
+        if let Some(name) = v.source.config() {
+            check_name("spec.volumes[].source.config.name", name)?;
+        }
+        if let Some(name) = v.source.secret() {
+            check_name("spec.volumes[].source.secret.name", name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Admission for a `Trustee`.
+///
+/// Enrolling one adds a party that can recover **every** Secret in the cluster, so this is
+/// the most consequential write in the API. Cluster-admin only — a namespace-scoped token
+/// must never be able to add a recovery-capable device, since that would let a single
+/// tenant obtain every other tenant's secrets.
+fn validate_trustee(obj: &Object, tenant: bool) -> Result<(), ApiError> {
+    if tenant {
+        return Err(err(StoreError::Invalid(
+            "Trustee is cluster-admin only: a trustee can recover every Secret in every \
+             namespace"
+                .into(),
+        )));
+    }
+    let spec: fleet_api::kinds::TrusteeSpec = serde_json::from_value(obj.spec.clone())
+        .map_err(|e| err(StoreError::Invalid(format!("invalid Trustee spec: {e}"))))?;
+    // A malformed key would produce a trustee that silently cannot decrypt anything —
+    // discovered during a recovery, which is the worst possible time.
+    let raw = fleet_api::envelope::unb64_raw(&spec.public_key).ok_or_else(|| {
+        err(StoreError::Invalid(
+            "Trustee public_key is not base64".into(),
+        ))
+    })?;
+    if raw.len() != 65 || raw[0] != 0x04 {
+        return Err(err(StoreError::Invalid(format!(
+            "Trustee public_key must be an uncompressed X9.63 P-256 point (65 bytes \
+             starting 0x04); got {} bytes",
+            raw.len()
+        ))));
+    }
+    Ok(())
+}
+
+/// Admission for a `Secret`. Same file-name rule as a `Config` — its keys become files on
+/// the node — but the size cap applies to the SEALED form, since that is what lands in the
+/// Raft log (ciphertext plus one wrapped key per recipient).
+fn validate_secret(obj: &Object) -> Result<(), ApiError> {
+    let spec: fleet_api::kinds::SecretSpec = serde_json::from_value(obj.spec.clone())
+        .map_err(|e| err(StoreError::Invalid(format!("invalid Secret spec: {e}"))))?;
+    if spec.data.is_empty() {
+        // Refusing this is what makes the redacted read shape safe: a client doing
+        // `get -o yaml | apply -f -` sends back a spec with no data, and that must be an
+        // error rather than a silent wipe.
+        return Err(err(StoreError::Invalid(
+            "Secret spec.data is empty — a Secret is write-only, so a spec read back from \
+             the API cannot be re-applied; supply the sealed values"
+                .into(),
+        )));
+    }
+    for (k, sealed) in &spec.data {
+        if !fleet_api::kinds::valid_config_key(k) {
+            return Err(err(StoreError::Invalid(format!(
+                "invalid Secret key {k:?}: it becomes a file name — letters, digits, \
+                 '-', '_', '.' only, and may not start with '.' or '-'"
+            ))));
+        }
+        if sealed.ciphertext.is_empty() {
+            return Err(err(StoreError::Invalid(format!(
+                "Secret key {k:?} has no ciphertext — values must be sealed by the client, \
+                 never sent in plain text"
+            ))));
+        }
+        // Two entries for one recipient makes "which wrap is current?" ambiguous, and the
+        // holder controller and `fleet drain` both count recipients — a repeat would
+        // report redundancy that does not exist.
+        if sealed.has_duplicate_recipients() {
+            return Err(err(StoreError::Invalid(format!(
+                "Secret key {k:?} lists a recipient more than once"
+            ))));
+        }
+    }
+    let total = serde_json::to_vec(&spec).map(|v| v.len()).unwrap_or(0);
+    if total > fleet_api::kinds::CONFIG_MAX_BYTES {
+        return Err(err(StoreError::Invalid(format!(
+            "Secret is {total} bytes sealed; the limit is {}",
+            fleet_api::kinds::CONFIG_MAX_BYTES
+        ))));
+    }
+    Ok(())
+}
+
+/// Admission for a `Config`: its keys become file names and its size lands in the Raft
+/// log, so both are bounded here rather than on the node.
+fn validate_config(obj: &Object) -> Result<(), ApiError> {
+    let spec: fleet_api::kinds::ConfigSpec = serde_json::from_value(obj.spec.clone())
+        .map_err(|e| err(StoreError::Invalid(format!("invalid Config spec: {e}"))))?;
+    let mut total = 0usize;
+    for (k, v) in &spec.data {
+        if !fleet_api::kinds::valid_config_key(k) {
+            return Err(err(StoreError::Invalid(format!(
+                "invalid Config key {k:?}: it becomes a file name — letters, digits, \
+                 '-', '_', '.' only, and may not start with '.' or '-'"
+            ))));
+        }
+        total += k.len() + v.len();
+    }
+    if total > fleet_api::kinds::CONFIG_MAX_BYTES {
+        return Err(err(StoreError::Invalid(format!(
+            "Config is {total} bytes; the limit is {} — Configs are replicated to every \
+             control plane in the Raft log and its snapshots",
+            fleet_api::kinds::CONFIG_MAX_BYTES
+        ))));
     }
     Ok(())
 }
@@ -758,10 +969,12 @@ async fn list_or_watch(
 ) -> Result<axum::response::Response, ApiError> {
     let kind = kind_of(&plural)?;
     if q.watch {
-        let stream = st
-            .store
-            .watch(&kind)
-            .map(|ev| Ok::<Event, Infallible>(Event::default().json_data(&ev).unwrap_or_default()));
+        // Redact here too: a watch streams whole objects, and it is the path most easily
+        // forgotten when adding a kind whose contents must not leave the control plane.
+        let stream = st.store.watch(&kind).map(|ev| {
+            let ev = ev.map_object(redact_for_read);
+            Ok::<Event, Infallible>(Event::default().json_data(&ev).unwrap_or_default())
+        });
         return Ok(Sse::new(stream).into_response());
     }
     let mut list = st
@@ -772,7 +985,7 @@ async fn list_or_watch(
     list.items = list
         .items
         .into_iter()
-        .map(|o| with_liveness(o, &st.liveness))
+        .map(|o| redact_for_read(with_liveness(o, &st.liveness)))
         .collect();
     Ok(Json(list).into_response())
 }
@@ -780,6 +993,7 @@ async fn list_or_watch(
 async fn create(
     State(st): State<ApiState>,
     Path(plural): Path<String>,
+    Query(q): Query<ListQuery>,
     tenant: Option<axum::extract::Extension<TenantScoped>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -787,6 +1001,17 @@ async fn create(
     // The URL is authoritative for the kind; clients can't mismatch it.
     obj.kind = kind;
     obj.api_version = "core/v1".into();
+    // The RBAC layer authorized this write against the namespace it derived from the URL —
+    // for a bare collection POST that is the `?namespace=` query. The STORED namespace must
+    // therefore be that same one, never whatever the body claims. Trusting the body would let
+    // a tenant authorized for its own namespace (`?namespace=mine`, which is what the layer
+    // checked) set `metadata.namespace` to another and write across the tenant boundary — a
+    // 201 into someone else's namespace. When there is no query namespace the caller is
+    // cluster-wide (a tenant is refused there, so only an admin reaches it) and the body is
+    // trusted, which is also how a cluster-scoped kind with no namespace is created.
+    if let Some(ns) = q.namespace {
+        obj.metadata.namespace = ns;
+    }
     check_name("metadata.name", &obj.metadata.name)?;
     if !obj.metadata.namespace.is_empty() {
         check_name("metadata.namespace", &obj.metadata.namespace)?;
@@ -806,7 +1031,7 @@ async fn list_ns(
     list.items = list
         .items
         .into_iter()
-        .map(|o| with_liveness(o, &st.liveness))
+        .map(|o| redact_for_read(with_liveness(o, &st.liveness)))
         .collect();
     Ok(Json(list))
 }
@@ -838,7 +1063,230 @@ async fn get_one(
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
     let obj = st.store.get(&kind, &namespace, &name).await.map_err(err)?;
-    Ok(Json(with_liveness(obj, &st.liveness)))
+    Ok(Json(redact_for_read(with_liveness(obj, &st.liveness))))
+}
+
+/// A cluster backup: every object of every kind, in a form `fleet restore` can replay.
+///
+/// **What this is not:** it holds *cluster resources* — Apps, Services, Volumes' lifecycle
+/// records, Configs, Secrets, Trustees. It does NOT hold the node-local volume DATA those
+/// records describe (that lives on each node's disk), nor the control plane's own
+/// `/var/lib/fleet` (the CA, its key, and the minted tokens). Restoring this alone gives
+/// you a cluster that knows what should run, with empty volumes and, unless `/var/lib/fleet`
+/// was
+/// preserved too, no CA for existing node certificates to validate against.
+///
+/// Objects are exported RAW — Secrets keep their ciphertext and wrapped keys, which the
+/// normal read path strips. That is what makes the backup restorable, and it is safe
+/// precisely because the sealed form is inert: opening it needs a node's or a trustee's
+/// private key, neither of which is here. Guard it like a backup, not like a keyring.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    /// Format version, so a future change can be detected rather than mis-parsed.
+    pub version: u32,
+    /// The cluster's `resourceVersion` when the export finished. Objects are read kind by
+    /// kind, so a snapshot of a CHANGING cluster is not a single point in time — this is
+    /// a marker for what it roughly corresponds to, not a consistency guarantee.
+    pub resource_version: u64,
+    pub objects: Vec<Object>,
+}
+
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+async fn snapshot(State(st): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
+    let mut objects = Vec::new();
+    let mut resource_version = 0u64;
+    for kind in registry() {
+        let list = st.store.list(&kind.kind, None).await.map_err(err)?;
+        resource_version = resource_version.max(list.resource_version);
+        // Two kinds are deliberately NOT desired state:
+        //
+        //   Event      — an audit stream: high-churn, unbounded, swept on a timer.
+        //                Restoring yesterday's events would be noise.
+        //   JoinTicket — a live, single-use credential. Redemption IS the delete, so
+        //                including one would let a restore RESURRECT a ticket that was
+        //                already consumed; anyone still holding that ticket value could
+        //                redeem it again and obtain a certificate for that node name.
+        //                Tickets are cheap to re-mint and are meant to be short-lived, so
+        //                there is nothing to preserve and a real replay risk in trying.
+        if matches!(kind.kind.as_str(), "Event" | "JoinTicket") {
+            continue;
+        }
+        objects.extend(list.items);
+    }
+    Ok(Json(Snapshot {
+        version: SNAPSHOT_VERSION,
+        resource_version,
+        objects,
+    }))
+}
+
+/// A recipient a client should wrap a new Secret for.
+#[derive(serde::Serialize)]
+struct RecipientKey {
+    /// The canonical recipient id (`node:<name>`), bound into the key derivation — so it
+    /// must be exactly what the recipient presents when unwrapping.
+    id: String,
+    /// X9.63 uncompressed P-256 public key, base64.
+    public_key: String,
+}
+
+/// Choose who a new `Secret` should be wrapped for.
+///
+/// NOTE: this discloses node NAMES to anyone who may write a Secret, including a
+/// namespace-scoped tenant that otherwise cannot list nodes. The id must be the
+/// recipient's real id because it is bound into the KDF, so the disclosure is inherent to
+/// the scheme rather than incidental. It is cluster topology, not secret material.
+async fn secret_recipients(
+    State(st): State<ApiState>,
+    Path((_namespace, name)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let want = crate::holder::replication();
+    let nodes = st.store.list("Node", None).await.map_err(err)?;
+    let mut eligible: Vec<RecipientKey> = nodes
+        .items
+        .iter()
+        // Liveness from the HEARTBEAT tracker, not from `status.ready`. The stored flag is
+        // reconciled by a leader-gated controller on a tick, so it lags — and after a
+        // RESTORE every node object from the old cluster arrives reading `ready: true` with
+        // the key it published back then. Seeding a Secret from those is not a cosmetic
+        // error: the wraps are for keys no live machine holds, so the secret is born with
+        // fewer real holders than it appears to have, possibly none. The holder controller
+        // cannot repair that, because repairing means asking a LIVE holder to re-wrap and
+        // there is none — leaving the secret trustee-only, discovered during a recovery.
+        // `reconcile_holders` already gates on `live.fresh`; this is the same rule.
+        //
+        // Deliberately `live.fresh` and NOT `scheduler::is_live`, which additionally
+        // accepts a fresh `status.heartbeat` to cover the registration→first-heartbeat gap.
+        // That fallback reads a STORED field, so it is exactly what a restored — or
+        // crafted — snapshot can set: stamp `heartbeat` at now and ghost nodes look live.
+        // The in-memory tracker cannot be written through the API at all, which is the
+        // property that matters when the output is who can decrypt a secret. Do not
+        // "unify" these two for consistency; the difference is the point. The cost is that
+        // a just-registered node is not seedable for one heartbeat period (≤5s).
+        .filter(|n| {
+            st.liveness
+                .fresh(&n.metadata.name, crate::scheduler::LEASE_TIMEOUT_SECS)
+        })
+        .filter_map(|n| {
+            let k = n.status.get("secrets_key")?.as_str()?;
+            // Reject anything that isn't a well-formed P-256 point rather than passing it
+            // to the client to fail on — a node with a junk key is not a usable recipient.
+            let raw = fleet_api::envelope::unb64_raw(k)?;
+            (raw.len() == 65 && raw[0] == 0x04).then(|| RecipientKey {
+                id: crate::holder::node_id(&n.metadata.name),
+                public_key: k.to_string(),
+            })
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Err(err(StoreError::Invalid(
+            "no node can hold a Secret yet: none has published a secrets key (is \
+             fleet-sekeyd installed on the agents?)"
+                .into(),
+        )));
+    }
+    // Seed different secrets from different nodes, so a few machines don't end up holding
+    // everything — the same rotation the holder controller uses.
+    let offset = crate::holder::stable_offset_pub(&name, eligible.len());
+    eligible.rotate_left(offset);
+    eligible.truncate(want);
+
+    // EVERY trustee, always — not a sample. A trustee is the recovery path, and one that
+    // held only some secrets would be a recovery path with holes in it, discovered exactly
+    // when it is needed. Unlike nodes this is unbounded in principle, but trustees are
+    // operator devices: a handful, not a fleet.
+    let trustees = st.store.list("Trustee", None).await.map_err(err)?;
+    for t in &trustees.items {
+        let Ok(spec) = serde_json::from_value::<fleet_api::kinds::TrusteeSpec>(t.spec.clone())
+        else {
+            continue;
+        };
+        if let Some(raw) = fleet_api::envelope::unb64_raw(&spec.public_key) {
+            if raw.len() == 65 && raw[0] == 0x04 {
+                eligible.push(RecipientKey {
+                    id: fleet_api::kinds::trustee_id(&t.metadata.name),
+                    public_key: spec.public_key,
+                });
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({ "recipients": eligible })))
+}
+
+/// What a node receives for one secret: the shared ciphertext plus ITS OWN wrapped key.
+/// Never another recipient's wrap — a node has no use for one, and handing it over would
+/// widen the blast radius of a single compromised node for no benefit.
+#[derive(serde::Serialize)]
+struct Delivery {
+    keys: BTreeMap<String, fleet_api::envelope::Sealed>,
+}
+
+/// Serve a `Secret` to a node that is actually running a replica which mounts it.
+///
+/// Two gates, both load-bearing:
+///   * **identity comes from the client certificate**, never the URL or a header, so a
+///     node cannot ask for another node's delivery;
+///   * **placement is checked against the store**, so holding a wrapped key is not by
+///     itself enough to be served the ciphertext. That separation is what lets a node be a
+///     *holder* (able to re-wrap for others) without being a *reader*.
+async fn deliver_secret(
+    State(st): State<ApiState>,
+    Path((namespace, name)): Path<(String, String)>,
+    peer: Option<axum::extract::Extension<crate::peercert::PeerIdentity>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Some(axum::extract::Extension(crate::peercert::PeerIdentity(node))) = peer else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "secret delivery requires a node client certificate"
+            })),
+        ));
+    };
+    if !node_runs_secret(&st.store, &namespace, &name, &node).await {
+        // Same body as a missing secret: whether a secret EXISTS is itself information a
+        // node with no claim to it should not learn.
+        return Err(err(StoreError::NotFound {
+            kind: "Secret".into(),
+            namespace: namespace.clone(),
+            name: name.clone(),
+        }));
+    }
+    let obj = st
+        .store
+        .get("Secret", &namespace, &name)
+        .await
+        .map_err(err)?;
+    let spec: fleet_api::kinds::SecretSpec = serde_json::from_value(obj.spec)
+        .map_err(|e| err(StoreError::Invalid(format!("unreadable Secret: {e}"))))?;
+    let me = crate::holder::node_id(&node);
+    let mut keys = BTreeMap::new();
+    for (k, sealed) in spec.data {
+        // Strip every other recipient's wrap, keeping only this node's.
+        let mine = sealed.recipient(&me).cloned();
+        keys.insert(
+            k,
+            fleet_api::envelope::Sealed {
+                ciphertext: sealed.ciphertext,
+                nonce: sealed.nonce,
+                recipients: mine.into_iter().collect(),
+            },
+        );
+    }
+    Ok(Json(Delivery { keys }))
+}
+
+/// Whether `node` runs a replica of some App in `namespace` that mounts secret `name`.
+async fn node_runs_secret(store: &Arc<dyn Store>, namespace: &str, name: &str, node: &str) -> bool {
+    let Ok(apps) = store.list("App", Some(namespace)).await else {
+        return false;
+    };
+    apps.items.iter().any(|app| {
+        let spec: fleet_api::kinds::AppSpec =
+            serde_json::from_value(app.spec.clone()).unwrap_or_default();
+        spec.volumes.iter().any(|v| v.source.secret() == Some(name))
+            && app.placement().values().any(|n| n == node)
+    })
 }
 
 async fn update(
@@ -885,6 +1333,835 @@ mod tests {
 
     fn app() -> Router {
         router(Arc::new(MemoryStore::new()))
+    }
+
+    /// A `Secret` is write-only over the API. This walks EVERY read path and asserts the
+    /// sealed material never appears — the ciphertext and, just as importantly, the
+    /// wrapped keys, which together are the secret to anyone holding a recipient key.
+    ///
+    /// The watch stream is the one most easily forgotten, so it is checked explicitly.
+    #[tokio::test]
+    async fn no_read_path_returns_a_secrets_sealed_data() {
+        use fleet_api::envelope;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+
+        // A real sealed secret, wrapped for a recipient.
+        let (mut sealed, dek) = envelope::seal(b"TOP-SECRET-VALUE").unwrap();
+        let peer = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+        let pubk = peer.public_key().to_sec1_bytes().to_vec();
+        sealed.put_recipient(envelope::wrap_dek("node:a", &pubk, &dek).unwrap());
+        let ct = sealed.ciphertext.clone();
+        let wrapped = sealed.recipients[0].wrapped_dek.clone();
+
+        let mut obj = Object::new("Secret", "creds");
+        obj.spec = serde_json::to_value(fleet_api::kinds::SecretSpec {
+            data: [("password".to_string(), sealed)].into(),
+        })
+        .unwrap();
+        store.create(obj).await.unwrap();
+
+        let app = router(store.clone());
+        let leaks = |body: &str| {
+            body.contains(&ct) || body.contains(&wrapped) || body.contains("TOP-SECRET-VALUE")
+        };
+
+        for path in [
+            "/api/v1/secrets",
+            "/api/v1/secrets/default",
+            "/api/v1/secrets/default/creds",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{path}");
+            let body =
+                String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                    .unwrap();
+            assert!(!leaks(&body), "{path} leaked sealed material: {body}");
+            // ... but the key NAMES are still visible, so the object stays useful.
+            assert!(
+                body.contains("password"),
+                "{path} should still list the keys"
+            );
+        }
+
+        // The watch stream: subscribe, then mutate so an event is emitted.
+        let mut stream = store.watch("Secret");
+        let mut o2 = store.get("Secret", "default", "creds").await.unwrap();
+        o2.status = serde_json::json!({ "touched": true });
+        store.update(o2).await.unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("a watch event")
+            .expect("some event");
+        let redacted = ev.map_object(redact_for_read);
+        let body = serde_json::to_string(&redacted).unwrap();
+        assert!(
+            !leaks(&body),
+            "the watch stream leaked sealed material: {body}"
+        );
+    }
+
+    /// The redacted read shape must not be re-appliable: `get -o yaml | apply -f -` sends
+    /// back a spec with no data, and silently wiping the secret would be the worst
+    /// outcome of a harmless-looking command.
+    #[test]
+    fn a_redacted_secret_cannot_be_applied_back() {
+        let mut o = Object::new("Secret", "creds");
+        o.spec = serde_json::json!({});
+        assert!(validate_spec("Secret", &o, false).is_err());
+        o.spec = serde_json::json!({ "data": {} });
+        assert!(validate_spec("Secret", &o, false).is_err());
+    }
+
+    /// A value must arrive already sealed. Accepting plaintext would put it in the Raft
+    /// log in the clear — the one thing this design exists to prevent.
+    #[test]
+    fn a_secret_must_arrive_sealed() {
+        let mut o = Object::new("Secret", "creds");
+        o.spec = serde_json::json!({
+            "data": { "pw": { "ciphertext": "", "nonce": "abc", "recipients": [] } }
+        });
+        assert!(
+            validate_spec("Secret", &o, false).is_err(),
+            "empty ciphertext refused"
+        );
+        o.spec = serde_json::json!({
+            "data": { "../escape": { "ciphertext": "eA==", "nonce": "abc", "recipients": [] } }
+        });
+        assert!(
+            validate_spec("Secret", &o, false).is_err(),
+            "traversal key refused"
+        );
+        o.spec = serde_json::json!({
+            "data": { "pw": { "ciphertext": "eA==", "nonce": "abc", "recipients": [] } }
+        });
+        assert!(validate_spec("Secret", &o, false).is_ok());
+    }
+
+    /// Delivery is gated on PLACEMENT and on the certificate-proven node identity. A node
+    /// that doesn't run the workload gets nothing even though it can reach the endpoint —
+    /// which is what separates being a holder from being a reader.
+    #[tokio::test]
+    async fn delivery_requires_running_the_workload() {
+        use fleet_api::envelope;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (mut sealed, dek) = envelope::seal(b"PGPASSWORD").unwrap();
+        for id in ["node:runner", "node:holder"] {
+            let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+            sealed.put_recipient(
+                envelope::wrap_dek(id, &k.public_key().to_sec1_bytes(), &dek).unwrap(),
+            );
+        }
+        let ct = sealed.ciphertext.clone();
+        let mut sec = Object::new("Secret", "db");
+        sec.spec = serde_json::to_value(fleet_api::kinds::SecretSpec {
+            data: [("pw".to_string(), sealed)].into(),
+        })
+        .unwrap();
+        store.create(sec).await.unwrap();
+
+        let mut app_obj = Object::new("App", "web").with_spec(&fleet_api::kinds::AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "creds".into(),
+                env: None,
+                source: fleet_api::kinds::VolumeSource::Secret { name: "db".into() },
+            }],
+            ..Default::default()
+        });
+        app_obj.status = serde_json::json!({ "placement": { "web-0": "runner" } });
+        store.create(app_obj).await.unwrap();
+
+        let call = |as_node: Option<&str>| {
+            let app = router(store.clone());
+            let node = as_node.map(String::from);
+            async move {
+                let mut r = Request::builder()
+                    .uri("/api/v1/secrets/default/db/deliver")
+                    .body(Body::empty())
+                    .unwrap();
+                if let Some(n) = node {
+                    r.extensions_mut().insert(crate::peercert::PeerIdentity(n));
+                }
+                let res = app.oneshot(r).await.unwrap();
+                let st = res.status();
+                let b =
+                    String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+                        .unwrap();
+                (st, b)
+            }
+        };
+
+        let (st, body) = call(Some("runner")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            body.contains(&ct),
+            "the running node must receive the ciphertext"
+        );
+        assert!(
+            !body.contains("node:holder"),
+            "another recipient's wrap must never be handed over: {body}"
+        );
+
+        let (st, body) = call(Some("holder")).await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "a mere holder must not be served"
+        );
+        assert!(!body.contains(&ct));
+        assert_eq!(call(Some("stranger")).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            call(None).await.0,
+            StatusCode::UNAUTHORIZED,
+            "delivery must require a proven node identity, never a URL claim"
+        );
+
+        // "A holder is not a reader" rests on TWO gates, and only one of them is here. A
+        // holder owns an Enclave key that opens this secret's data key, so the sole reason
+        // it does not have the plaintext is that no read path hands it the ciphertext —
+        // and `Role::Node if is_get` lets a node call the generic reads. That leg is
+        // `redact_for_read`, pinned by `no_read_path_returns_a_secrets_sealed_data`. If
+        // redaction ever became conditional, a holder would become a reader and every
+        // assertion in THIS test would still pass.
+    }
+
+    /// The delivery route has a shape the namespace parser predates (five segments). A
+    /// mis-parse would authorize a tenant against the wrong namespace.
+    #[test]
+    fn the_deliver_route_is_namespace_scoped_for_tenants() {
+        assert_eq!(
+            target_namespace("/api/v1/secrets/team-a/db/deliver", None).as_deref(),
+            Some("team-a")
+        );
+        let cfg = AuthConfig::new(["admin".to_string()], []).with_ns_token("team-a", "t-a");
+        let peer: Option<&str> = None;
+        assert_eq!(
+            cfg.decide_as(
+                "/api/v1/secrets/team-a/db/deliver",
+                "GET",
+                Some("t-a"),
+                Some("team-a"),
+                peer
+            ),
+            AuthOutcome::Allow
+        );
+        assert_eq!(
+            cfg.decide_as(
+                "/api/v1/secrets/team-b/db/deliver",
+                "GET",
+                Some("t-a"),
+                Some("team-b"),
+                peer
+            ),
+            AuthOutcome::Forbidden
+        );
+    }
+
+    /// Passing the auth layer is not enough: delivery also demands a certificate-proven
+    /// node identity, so a tenant token alone gets nothing even in its own namespace.
+    #[tokio::test]
+    async fn a_tenant_token_alone_cannot_take_delivery() {
+        use fleet_api::envelope;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (mut sealed, dek) = envelope::seal(b"v").unwrap();
+        let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+        sealed.put_recipient(
+            envelope::wrap_dek("node:a", &k.public_key().to_sec1_bytes(), &dek).unwrap(),
+        );
+        let mut sec = Object::new("Secret", "db");
+        sec.spec = serde_json::to_value(fleet_api::kinds::SecretSpec {
+            data: [("k".to_string(), sealed)].into(),
+        })
+        .unwrap();
+        store.create(sec).await.unwrap();
+        let res = router(store)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets/default/db/deliver")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The control plane names the recipients (the client cannot see nodes), and the seed
+    /// set is bounded by the replication factor rather than being every node — which is
+    /// what keeps a Secret's size independent of cluster size.
+    #[tokio::test]
+    async fn the_control_plane_names_a_bounded_recipient_set() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let live = liveness::Liveness::default();
+        for i in 0..10 {
+            let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+            let mut n = Object::new("Node", &format!("n{i}"));
+            n.status = serde_json::json!({
+                "ready": true,
+                "secrets_key": fleet_api::envelope::b64(&k.public_key().to_sec1_bytes()),
+            });
+            store.create(n).await.unwrap();
+            live.record(&format!("n{i}"), 0, Default::default(), Default::default());
+        }
+        let mut bare = Object::new("Node", "no-key");
+        bare.status = serde_json::json!({ "ready": true });
+        store.create(bare).await.unwrap();
+        live.record("no-key", 0, Default::default(), Default::default());
+        let mut junk = Object::new("Node", "junk");
+        junk.status = serde_json::json!({ "ready": true, "secrets_key": "bm90LWEta2V5" });
+        store.create(junk).await.unwrap();
+        live.record("junk", 0, Default::default(), Default::default());
+
+        let fetch = |name: &str| {
+            let app = router_with(store.clone(), live.clone());
+            let uri = format!("/api/v1/secrets/default/{name}/recipients");
+            async move {
+                let res = app
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+                v["recipients"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| {
+                        (
+                            r["id"].as_str().unwrap().to_string(),
+                            r["public_key"].as_str().unwrap().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let rs = fetch("db").await;
+        assert_eq!(
+            rs.len(),
+            crate::holder::DEFAULT_REPLICATION,
+            "the seed set must be bounded by the replication factor, not the cluster size"
+        );
+        for (id, key) in &rs {
+            assert!(id.starts_with("node:"));
+            assert!(
+                !id.contains("no-key"),
+                "a node with no key is not a recipient"
+            );
+            assert!(
+                !id.contains("junk"),
+                "a node with a malformed key is not a recipient"
+            );
+            assert_eq!(fleet_api::envelope::unb64_raw(key).unwrap().len(), 65);
+        }
+        assert_ne!(rs, fetch("api").await, "every secret seeded the same nodes");
+
+        // A node object that SAYS it is ready but has no heartbeat must not be seeded.
+        // This is what a restore leaves behind: the old cluster's nodes, `ready: true`,
+        // carrying keys no live machine holds. Sealing to those produces a Secret with
+        // fewer real holders than it appears to have — possibly none — and the holder
+        // controller cannot repair it, because repairing means asking a LIVE holder to
+        // re-wrap and there is none.
+        let ghosts: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        for i in 0..10 {
+            let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+            let mut n = Object::new("Node", &format!("ghost{i}"));
+            n.status = serde_json::json!({
+                "ready": true,
+                "secrets_key": fleet_api::envelope::b64(&k.public_key().to_sec1_bytes()),
+            });
+            ghosts.create(n).await.unwrap();
+        }
+        let res = router_with(ghosts, liveness::Liveness::default())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets/default/db/recipients")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            res.status(),
+            StatusCode::OK,
+            "sealed a Secret to nodes that only CLAIM to be ready — no heartbeat, no wrap"
+        );
+    }
+
+    /// A cluster smaller than the replication factor must degrade to "every node holds
+    /// it", not error and not return fewer recipients than exist.
+    #[tokio::test]
+    async fn a_cluster_smaller_than_the_replication_factor_uses_every_node() {
+        for n in 1..=3usize {
+            let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+            let live = liveness::Liveness::default();
+            for i in 0..n {
+                let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+                let mut node = Object::new("Node", &format!("n{i}"));
+                node.status = serde_json::json!({
+                    "ready": true,
+                    "secrets_key": fleet_api::envelope::b64(&k.public_key().to_sec1_bytes()),
+                });
+                store.create(node).await.unwrap();
+                live.record(&format!("n{i}"), 0, Default::default(), Default::default());
+            }
+            let res = router_with(store, live)
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/secrets/default/db/recipients")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{n} node(s) must still work");
+            let b = res.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            let got = v["recipients"].as_array().unwrap().len();
+            assert_eq!(
+                got,
+                n.min(crate::holder::DEFAULT_REPLICATION),
+                "with {n} eligible node(s) every one of them should be a recipient"
+            );
+        }
+    }
+
+    /// A cluster where no agent has published a secrets key cannot hold Secrets. Say so,
+    /// rather than returning an empty set that would produce a Secret nobody can open.
+    #[tokio::test]
+    async fn creating_a_secret_with_no_capable_node_is_refused() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let mut n = Object::new("Node", "n1");
+        n.status = serde_json::json!({ "ready": true });
+        store.create(n).await.unwrap();
+        let res = router(store)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets/default/db/recipients")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let b = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+        assert!(
+            b.contains("fleet-sekeyd"),
+            "the error should point at the cause: {b}"
+        );
+    }
+
+    /// A snapshot is every object in every namespace, Secrets included in their sealed
+    /// form. The generic read rules would have allowed it to a viewer AND to any single
+    /// node (`Role::Viewer if is_get`, `Role::Node if is_get`), so the gate is explicit —
+    /// pin it, because it is one `if` away from being wrong again.
+    #[test]
+    fn only_a_cluster_admin_can_take_a_snapshot() {
+        let cfg = AuthConfig::new(["admin".to_string()], ["viewer".to_string()])
+            .with_node_token("flt_node_x")
+            .with_ns_token("team-a", "tenant");
+        let none: Option<&str> = None;
+        let d = |tok: &str| cfg.decide_as("/api/v1/snapshot", "GET", Some(tok), None, none);
+
+        assert_eq!(d("admin"), AuthOutcome::Allow);
+        assert_eq!(d("viewer"), AuthOutcome::Forbidden, "a viewer must not");
+        assert_eq!(d("flt_node_x"), AuthOutcome::Forbidden, "a node must not");
+        assert_eq!(d("tenant"), AuthOutcome::Forbidden, "a tenant must not");
+        assert_eq!(
+            cfg.decide_as("/api/v1/snapshot", "GET", None, None, none),
+            AuthOutcome::Unauthorized
+        );
+        // The viewer's normal read access is untouched.
+        assert_eq!(
+            cfg.decide_as("/api/v1/apps", "GET", Some("viewer"), None, none),
+            AuthOutcome::Allow
+        );
+    }
+
+    /// A snapshot must carry Secrets in the form that can actually be restored — the read
+    /// path redacts them, so a client-driven backup would have silently lost exactly the
+    /// data the restore story depends on.
+    #[tokio::test]
+    async fn a_snapshot_keeps_sealed_secrets_that_reads_would_strip() {
+        use fleet_api::envelope;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let (mut sealed, dek) = envelope::seal(b"restore-me").unwrap();
+        let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+        sealed.put_recipient(
+            envelope::wrap_dek("node:a", &k.public_key().to_sec1_bytes(), &dek).unwrap(),
+        );
+        let ct = sealed.ciphertext.clone();
+        let mut sec = Object::new("Secret", "creds");
+        sec.spec = serde_json::to_value(fleet_api::kinds::SecretSpec {
+            data: [("pw".to_string(), sealed)].into(),
+        })
+        .unwrap();
+        store.create(sec).await.unwrap();
+        store
+            .create(
+                Object::new("App", "web").with_spec(&fleet_api::kinds::AppSpec {
+                    image: "web:1".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let store2 = store.clone();
+        let app = router(store);
+        // The normal read strips it ...
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets/default/creds")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let read = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+        assert!(!read.contains(&ct), "the read path must still redact");
+
+        // ... while the snapshot keeps it.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let snap: Snapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snap.version, SNAPSHOT_VERSION);
+        let secret = snap
+            .objects
+            .iter()
+            .find(|o| o.kind == "Secret")
+            .expect("the snapshot must contain the Secret");
+        assert!(
+            serde_json::to_string(&secret.spec).unwrap().contains(&ct),
+            "a snapshot without the sealed data cannot restore anything"
+        );
+        assert!(snap.objects.iter().any(|o| o.kind == "App"));
+        assert!(
+            !snap.objects.iter().any(|o| o.kind == "Event"),
+            "events are an audit stream, not desired state"
+        );
+
+        // A join ticket is a single-use credential whose redemption IS its deletion.
+        // Carrying one in a backup would let a restore resurrect a consumed ticket, so
+        // anyone still holding its value could redeem it again for a node certificate.
+        let mut ticket = Object::new("JoinTicket", "some-node");
+        ticket.spec = serde_json::json!({ "secret_hash": "deadbeef", "expires_at": u64::MAX });
+        store2.create(ticket).await.unwrap();
+        let res = router(store2)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let snap: Snapshot = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !snap.objects.iter().any(|o| o.kind == "JoinTicket"),
+            "a snapshot must not carry live join tickets"
+        );
+    }
+
+    /// **Privilege escalation regression.** A cluster-scoped object's URL is
+    /// `/api/v1/<plural>/<name>` — there is no namespace in it. Reading segment 1 as one
+    /// meant a tenant scoped to namespace `X` was authorized against *any* cluster-scoped
+    /// object named `X`: `/api/v1/trustees/X` (a trustee decrypts every Secret in every
+    /// namespace), `/api/v1/nodes/X` (publish a secrets key and future Secrets get wrapped
+    /// to it), `/api/v1/namespaces/X`.
+    ///
+    /// The name matching the namespace is a coincidence an attacker chooses, not a
+    /// coincidence that protects anyone.
+    #[test]
+    fn a_tenant_cannot_reach_a_cluster_scoped_object_named_after_its_namespace() {
+        // The parser must not invent a namespace for a cluster-scoped kind ...
+        for p in [
+            "/api/v1/trustees/team-a",
+            "/api/v1/trustees/team-a/enroll",
+            "/api/v1/nodes/team-a",
+            "/api/v1/namespaces/team-a",
+        ] {
+            assert_eq!(
+                target_namespace(p, None),
+                None,
+                "{p} has no namespace in it — segment 1 is the object NAME"
+            );
+        }
+        // ... while namespaced kinds are unaffected.
+        assert_eq!(
+            target_namespace("/api/v1/apps/team-a/web", None).as_deref(),
+            Some("team-a")
+        );
+        assert_eq!(
+            target_namespace("/api/v1/secrets/team-a/db/deliver", None).as_deref(),
+            Some("team-a")
+        );
+
+        // And the decision that rests on it: a tenant is refused, an admin is not.
+        let cfg = AuthConfig::new(["admin".to_string()], []).with_ns_token("team-a", "t-a");
+        let peer: Option<&str> = None;
+        for (path, method) in [
+            ("/api/v1/trustees/team-a/enroll", "POST"),
+            ("/api/v1/trustees/team-a", "PUT"),
+            ("/api/v1/nodes/team-a", "PUT"),
+        ] {
+            let target = target_namespace(path, None);
+            assert_eq!(
+                cfg.decide_as(path, method, Some("t-a"), target.as_deref(), peer),
+                AuthOutcome::Forbidden,
+                "a tenant must not reach {method} {path}"
+            );
+            assert_eq!(
+                cfg.decide_as(path, method, Some("admin"), target.as_deref(), peer),
+                AuthOutcome::Allow,
+                "a cluster admin still may"
+            );
+        }
+    }
+
+    /// Sealing a Secret requires checking the offered recipients against the keys the
+    /// cluster published, and both directories are cluster-scoped — so a tenant needs to
+    /// READ them or it cannot create a Secret in its own namespace. The allowance must not
+    /// leak past that: reads only, those two collections only.
+    #[test]
+    fn a_tenant_may_read_the_public_key_directories_but_nothing_more() {
+        let cfg = AuthConfig::new(["admin".to_string()], []).with_ns_token("team-a", "t-a");
+        let peer: Option<&str> = None;
+        let decide = |path: &str, method: &str| {
+            let target = target_namespace(path, None);
+            cfg.decide_as(path, method, Some("t-a"), target.as_deref(), peer)
+        };
+        for path in ["/api/v1/trustees", "/api/v1/nodes"] {
+            assert_eq!(
+                decide(path, "GET"),
+                AuthOutcome::Allow,
+                "a tenant must be able to verify recipients against {path}"
+            );
+            // Reading the directory is not writing to it.
+            for m in ["POST", "PUT", "DELETE", "PATCH"] {
+                assert_eq!(
+                    decide(path, m),
+                    AuthOutcome::Forbidden,
+                    "a tenant must not {m} {path}"
+                );
+            }
+        }
+        // The allowance is those collections, not everything cluster-scoped, and not
+        // individual objects under them.
+        for path in [
+            "/api/v1/nodes/node-a",
+            "/api/v1/trustees/laptop-a",
+            "/api/v1/namespaces",
+            "/api/v1/snapshot",
+            "/api/v1/apps",
+        ] {
+            assert_eq!(
+                decide(path, "GET"),
+                AuthOutcome::Forbidden,
+                "the key-directory allowance must not extend to {path}"
+            );
+        }
+    }
+
+    /// A trustee can recover EVERY Secret in EVERY namespace, so enrolling one is the most
+    /// consequential write in the API. A namespace-scoped token must never manage to do it
+    /// — that would hand one tenant every other tenant's secrets.
+    #[test]
+    fn a_tenant_can_never_enroll_a_trustee() {
+        let good = fleet_api::envelope::b64(
+            &p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng)
+                .public_key()
+                .to_sec1_bytes(),
+        );
+        let mut o = Object::new("Trustee", "laptop");
+        o.spec = serde_json::json!({ "public_key": good });
+        assert!(
+            validate_spec("Trustee", &o, false).is_ok(),
+            "a cluster admin may"
+        );
+        assert!(
+            validate_spec("Trustee", &o, true).is_err(),
+            "a namespace-scoped token may NOT"
+        );
+    }
+
+    /// A malformed key produces a trustee that silently cannot decrypt anything —
+    /// discovered during a recovery, which is the worst possible moment to find out.
+    #[test]
+    fn a_trustee_key_must_be_a_real_p256_point() {
+        let mk = |k: serde_json::Value| {
+            let mut o = Object::new("Trustee", "laptop");
+            o.spec = serde_json::json!({ "public_key": k });
+            validate_spec("Trustee", &o, false)
+        };
+        assert!(mk(serde_json::json!("not base64!!")).is_err());
+        assert!(mk(serde_json::json!("c2hvcnQ=")).is_err(), "too short");
+        // 65 bytes but not an uncompressed point (wrong leading tag).
+        let mut bad = vec![0x02u8; 65];
+        bad[0] = 0x02;
+        assert!(mk(serde_json::json!(fleet_api::envelope::b64(&bad))).is_err());
+        let good = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng)
+            .public_key()
+            .to_sec1_bytes()
+            .to_vec();
+        assert!(mk(serde_json::json!(fleet_api::envelope::b64(&good))).is_ok());
+    }
+
+    /// Every trustee must be a recipient of every new Secret — a trustee holding only
+    /// some is a recovery path with holes, found during a recovery. Nodes stay bounded by
+    /// the replication factor; trustees do not.
+    #[tokio::test]
+    async fn every_trustee_joins_the_recipient_set() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let live = liveness::Liveness::default();
+        for i in 0..8 {
+            let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+            let mut n = Object::new("Node", &format!("n{i}"));
+            n.status = serde_json::json!({
+                "ready": true,
+                "secrets_key": fleet_api::envelope::b64(&k.public_key().to_sec1_bytes()),
+            });
+            store.create(n).await.unwrap();
+            live.record(&format!("n{i}"), 0, Default::default(), Default::default());
+        }
+        for who in ["laptop", "backup-laptop"] {
+            let k = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+            let mut t = Object::new("Trustee", who);
+            t.spec = serde_json::json!({
+                "public_key": fleet_api::envelope::b64(&k.public_key().to_sec1_bytes()),
+            });
+            store.create(t).await.unwrap();
+        }
+
+        let res = router_with(store, live)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/secrets/default/db/recipients")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let b = res.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let ids: Vec<&str> = v["recipients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+
+        let trustees: Vec<&&str> = ids.iter().filter(|i| i.starts_with("trustee:")).collect();
+        assert_eq!(trustees.len(), 2, "every trustee must be included: {ids:?}");
+        assert!(ids.contains(&"trustee:laptop"));
+        assert!(ids.contains(&"trustee:backup-laptop"));
+        let nodes = ids.iter().filter(|i| i.starts_with("node:")).count();
+        assert_eq!(
+            nodes,
+            crate::holder::DEFAULT_REPLICATION,
+            "nodes stay bounded by the replication factor"
+        );
+    }
+
+    /// A Config key becomes a FILE NAME in a directory the agent creates and mounts, so
+    /// admission holds it to the same traversal rules as any other path component.
+    #[test]
+    fn config_keys_are_validated_as_file_names() {
+        let mk = |k: &str| {
+            let mut o = Object::new("Config", "c");
+            o.spec = serde_json::json!({ "data": { k: "v" } });
+            validate_spec("Config", &o, false)
+        };
+        for bad in [
+            "../escape",
+            "a/b",
+            ".hidden",
+            "-leading",
+            "",
+            "sp ace",
+            "semi;colon",
+        ] {
+            assert!(mk(bad).is_err(), "key {bad:?} must be rejected");
+        }
+        for ok in ["app.conf", "PORT", "a-b_c.2"] {
+            assert!(mk(ok).is_ok(), "key {ok:?} must be accepted");
+        }
+    }
+
+    /// Configs ride in the Raft log and every snapshot, replicated to every control
+    /// plane. Without a cap one object could bloat the log cluster-wide, and the symptom
+    /// (slow Raft) would point nowhere near the cause.
+    #[test]
+    fn oversized_config_is_refused() {
+        let mut o = Object::new("Config", "c");
+        o.spec = serde_json::json!({
+            "data": { "big": "x".repeat(fleet_api::kinds::CONFIG_MAX_BYTES + 1) }
+        });
+        assert!(validate_spec("Config", &o, false).is_err());
+
+        let mut ok = Object::new("Config", "c");
+        ok.spec = serde_json::json!({ "data": { "small": "x".repeat(1024) } });
+        assert!(validate_spec("Config", &ok, false).is_ok());
+    }
+
+    /// A projected Config is looked up by name on the node; a crafted reference must not
+    /// be able to become a path or a traversal.
+    #[test]
+    fn config_volume_reference_is_name_checked() {
+        let mk = |name: &str| {
+            let mut o = Object::new("App", "web");
+            o.spec = serde_json::json!({
+                "image": "web:1",
+                "volumes": [ { "name": "settings", "source": { "config": { "name": name } } } ]
+            });
+            validate_spec("App", &o, false)
+        };
+        assert!(mk("../../etc/shadow").is_err());
+        assert!(mk("a/b").is_err());
+        assert!(mk("web-settings").is_ok());
+    }
+
+    /// Unlike hostPath, a Config projection is namespace-local by construction, so a
+    /// tenant may use one — that is the whole point of having Configs.
+    #[test]
+    fn config_volume_is_allowed_for_a_tenant() {
+        let mut o = Object::new("App", "web");
+        o.spec = serde_json::json!({
+            "image": "web:1",
+            "volumes": [ { "name": "settings", "source": { "config": { "name": "c" } } } ]
+        });
+        assert!(
+            validate_spec("App", &o, true).is_ok(),
+            "tenants may project Configs"
+        );
+        // ... while a hostPath from a tenant stays refused.
+        let mut hp = Object::new("App", "web");
+        hp.spec = serde_json::json!({
+            "image": "web:1",
+            "volumes": [ { "name": "s", "source": { "hostPath": { "path": "/private/var/run" } } } ]
+        });
+        assert!(validate_spec("App", &hp, true).is_err());
     }
 
     #[test]
@@ -1149,6 +2426,54 @@ mod tests {
         assert_eq!(plural_of("/api/v1/apps"), Some("apps"));
         assert_eq!(plural_of("/api/v1/apps/default/web"), Some("apps"));
         assert_eq!(plural_of("/healthz"), None);
+    }
+
+    /// The RBAC layer authorizes a bare collection POST against the `?namespace=` query, so
+    /// the object must be STORED in that namespace — not in whatever `metadata.namespace` the
+    /// body carries. Otherwise a tenant authorized for its own namespace writes into another's
+    /// with a mismatched body. Runs through the real auth middleware + handler.
+    #[tokio::test]
+    async fn a_tenant_cannot_write_across_namespaces_via_a_mismatched_body() {
+        use tower::ServiceExt;
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let cfg = AuthConfig::new(["admin".to_string()], []).with_ns_token("team-a", "a-tok");
+        let make_app = || {
+            router_with(store.clone(), liveness::Liveness::default()).layer(
+                axum::middleware::from_fn_with_state(std::sync::Arc::new(cfg.clone()), auth),
+            )
+        };
+        let post = |uri: &str, tok: &str, body: serde_json::Value| {
+            let app = make_app();
+            let uri = uri.to_string();
+            let tok = tok.to_string();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {tok}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        // Authorized for team-a (via query), body claims team-b: must NOT land in team-b.
+        let body = serde_json::json!({
+            "metadata": {"namespace": "team-b", "name": "pwned"},
+            "spec": {"data": {"k": "v"}}
+        });
+        let _ = post("/api/v1/configs?namespace=team-a", "a-tok", body).await;
+        assert!(
+            store.get("Config", "team-b", "pwned").await.is_err(),
+            "a team-a tenant wrote a Config into team-b"
+        );
+        // It lands in the authorized namespace instead — the write still succeeds, just where
+        // the token is allowed.
+        assert!(
+            store.get("Config", "team-a", "pwned").await.is_ok(),
+            "the write should be stored in the authorized namespace"
+        );
     }
 
     #[test]

@@ -7,12 +7,28 @@ CARGO ?= cargo
 .DEFAULT_GOAL := build
 
 .PHONY: build
-build: ## Debug build
+build: ## Debug build (incl. the Secure Enclave helper)
 	$(CARGO) build --workspace
+	$(MAKE) sekeyd PROFILE=debug
 
 .PHONY: release
-release: ## Optimized build
+release: ## Optimized build (incl. the Secure Enclave helper)
 	$(CARGO) build --workspace --release
+	$(MAKE) sekeyd PROFILE=release
+
+# fleet-sekeyd is Swift, not Rust: a persistent Secure Enclave key is reachable only
+# through CryptoKit. Isolating it in its own binary is what keeps `fleet` pure Rust —
+# see fleet/docs/secrets.md for why no Rust-only path exists.
+PROFILE ?= debug
+.PHONY: sekeyd
+sekeyd: ## Build the Secure Enclave helper (needs swiftc; skipped with a note if absent)
+	@if command -v swiftc >/dev/null 2>&1; then \
+		mkdir -p target/$(PROFILE); \
+		swiftc -O -o target/$(PROFILE)/fleet-sekeyd fleet/sekeyd/sekeyd.swift && \
+		echo "built target/$(PROFILE)/fleet-sekeyd"; \
+	else \
+		echo "swiftc not found — skipping fleet-sekeyd; Secret delivery will not work"; \
+	fi
 
 .PHONY: test
 test: ## Run unit tests

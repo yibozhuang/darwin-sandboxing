@@ -88,7 +88,7 @@ async fn register_node_creates_and_updates_node() {
 
     // first registration creates the Node
     let b = base.clone();
-    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.1").unwrap())
+    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.1", None).unwrap())
         .await
         .unwrap();
     let n = store.get("Node", "default", "node-a").await.unwrap();
@@ -99,7 +99,7 @@ async fn register_node_creates_and_updates_node() {
     cordoned.spec = serde_json::json!({ "unschedulable": true });
     store.update(cordoned).await.unwrap();
     let b = base.clone();
-    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.9").unwrap())
+    tokio::task::spawn_blocking(move || register_node(&b, "node-a", "10.0.0.9", None).unwrap())
         .await
         .unwrap();
     let after = store.get("Node", "default", "node-a").await.unwrap();
