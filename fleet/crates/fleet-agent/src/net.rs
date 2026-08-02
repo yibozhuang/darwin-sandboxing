@@ -210,9 +210,47 @@ fn host_octet(ip: &str) -> Option<u8> {
     ip.rsplit('.').next()?.parse().ok()
 }
 
+/// This node's primary IPv4: the local address it uses to reach `reference` ("host:port").
+///
+/// Connecting a UDP socket sends no packets — it only fixes the default destination — so this is a
+/// cheap, side-effect-free way to ask the kernel which interface (and current-lease IP) faces the
+/// cluster, correct even on a multi-homed host. Returns `None` if `reference` can't be resolved or
+/// the picked address is loopback/unspecified.
+///
+/// This is what lets a node **self-heal after its DHCP lease changes** (e.g. across a reboot):
+/// re-detected at startup, so the overlay endpoint and resolver always reflect the current IP
+/// instead of a value baked into a launchd plist.
+pub fn detect_primary_ipv4(reference: &str) -> Option<String> {
+    use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+    let dest = reference.to_socket_addrs().ok()?.find(|a| a.is_ipv4())?;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect(dest).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip.to_string()),
+        _ => None,
+    }
+}
+
+/// Resolve `host` (an IP or a hostname) to a concrete IPv4 string. An IP passes through; a name is
+/// resolved via the system resolver (incl. mDNS `.local`). `None` if it doesn't resolve to IPv4.
+pub fn resolve_ipv4(host: &str) -> Option<String> {
+    use std::net::ToSocketAddrs;
+    // ToSocketAddrs needs a port; any works, we only read the IP back.
+    format!("{host}:0")
+        .to_socket_addrs()
+        .ok()?
+        .find(|a| a.is_ipv4())
+        .map(|a| a.ip().to_string())
+}
+
 /// Install a macOS scoped resolver so `*.fleet` lookups (from the host and its
-/// shared-network sandboxes) go to the cluster DNS at `dns_addr` ("ip:port"). Root;
+/// shared-network sandboxes) go to the cluster DNS at `dns_addr` ("host:port"). Root;
 /// a no-op otherwise.
+///
+/// `host` may be a hostname, not just an IP: the resolver file itself requires an IP, so a name is
+/// resolved here at install time. Passing the DNS node's hostname (rather than its IP) is what
+/// keeps this pointing at the right node across a DHCP change — the agent re-resolves it on each
+/// start.
 pub fn install_resolver(dns_addr: &str) {
     if !keg::network::is_root() {
         tracing::warn!(
@@ -220,7 +258,14 @@ pub fn install_resolver(dns_addr: &str) {
         );
         return;
     }
-    let Some((ip, port)) = dns_addr.rsplit_once(':') else {
+    let Some((host, port)) = dns_addr.rsplit_once(':') else {
+        return;
+    };
+    let Some(ip) = resolve_ipv4(host) else {
+        tracing::warn!(
+            dns = dns_addr,
+            "cluster DNS host did not resolve; skipping resolver"
+        );
         return;
     };
     let _ = std::fs::create_dir_all("/etc/resolver");
@@ -232,6 +277,7 @@ pub fn install_resolver(dns_addr: &str) {
     {
         tracing::info!(
             dns = dns_addr,
+            resolved = %ip,
             "installed /etc/resolver/fleet (*.fleet -> cluster DNS)"
         );
     }
@@ -287,6 +333,24 @@ mod tests {
         assert_eq!(net24_of("127.30.5.42"), "127.30.5.0/24");
         assert_eq!(host_octet("127.30.5.42"), Some(42));
         assert_eq!(host_octet("garbage"), None);
+    }
+
+    #[test]
+    fn resolve_ipv4_passes_through_a_literal_and_rejects_garbage() {
+        assert_eq!(resolve_ipv4("192.168.1.9").as_deref(), Some("192.168.1.9"));
+        assert_eq!(resolve_ipv4("127.0.0.1").as_deref(), Some("127.0.0.1"));
+        assert_eq!(resolve_ipv4("definitely not a host"), None);
+    }
+
+    #[test]
+    fn detect_primary_ipv4_finds_a_non_loopback_address() {
+        // Reference a routable address (no packets are sent — UDP connect only fixes the dest).
+        // On any machine with a real interface this returns that interface's current IP; skip
+        // gracefully in a network-less sandbox rather than asserting an environment.
+        if let Some(ip) = detect_primary_ipv4("192.0.2.1:9") {
+            let parsed: std::net::Ipv4Addr = ip.parse().expect("returns a valid IPv4");
+            assert!(!parsed.is_loopback() && !parsed.is_unspecified());
+        }
     }
 
     fn nref(name: &str, k: u8) -> NetRef {

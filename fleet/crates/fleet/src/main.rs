@@ -127,12 +127,16 @@ enum Cmd {
         /// This node's name (default: the machine hostname).
         #[arg(long)]
         node: Option<String>,
-        /// This node's reachable IP for overlay peering. The control plane reaches the
-        /// log endpoint by the node's *name* (its certificate's only valid host), not this.
+        /// This node's reachable IP for overlay peering. `auto` detects the interface facing
+        /// the control plane at startup; a hostname is resolved; a literal IP is used as-is.
+        /// Prefer `auto` so a DHCP change (e.g. across a reboot) self-heals instead of leaving a
+        /// stale IP here. The control plane reaches the log endpoint by the node's *name* (its
+        /// certificate's only valid host), not this.
         #[arg(long, default_value = "127.0.0.1")]
         advertise: String,
-        /// Cluster DNS ("ip:port"); installs /etc/resolver/fleet so this node's
-        /// sandboxes resolve *.fleet (root).
+        /// Cluster DNS ("host:port"); installs /etc/resolver/fleet so this node's sandboxes
+        /// resolve *.fleet (root). `host` may be a hostname — resolved at startup, so pointing it
+        /// at the DNS node's name keeps it valid when that node's IP changes.
         #[arg(long)]
         dns: Option<String>,
         /// Join the cross-node overlay (utun + UDP); needs root. Uses --advertise as
@@ -361,6 +365,41 @@ fn default_node_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("node-{}", std::process::id()))
+}
+
+/// Bare `host:port` from a server URL (`https://host:port/…`), for use as a reachability probe.
+fn server_authority(server_url: &str) -> Option<String> {
+    let rest = server_url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(server_url);
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    (!authority.is_empty()).then(|| authority.to_string())
+}
+
+/// Turn a `--advertise` value into a concrete IP for the overlay endpoint. A literal IPv4 is
+/// authoritative; `"auto"` detects the local IP facing the control plane; anything else is treated
+/// as a hostname and resolved. Falls back to the value verbatim if detection fails, so a
+/// misconfigured node fails loudly at peering rather than silently here.
+fn resolve_advertise(advertise: &str, server_url: &str) -> String {
+    if advertise.parse::<std::net::Ipv4Addr>().is_ok() {
+        return advertise.to_string();
+    }
+    let detected = if advertise == "auto" {
+        // Probe the interface facing the control plane first (correct on a multi-homed host).
+        // But on the node that IS the control plane, its own name resolves to loopback and that
+        // probe yields nothing — so fall back to the default-route interface via a reserved,
+        // off-link address (RFC 5737; no packets are sent, it only selects the route).
+        server_authority(server_url)
+            .and_then(|r| fleet_agent::detect_primary_ipv4(&r))
+            .or_else(|| fleet_agent::detect_primary_ipv4("192.0.2.1:9"))
+    } else {
+        fleet_agent::resolve_ipv4(advertise)
+    };
+    detected.unwrap_or_else(|| {
+        eprintln!("warning: could not resolve --advertise {advertise:?}; using it verbatim");
+        advertise.to_string()
+    })
 }
 
 #[tokio::main]
@@ -738,7 +777,14 @@ async fn main() -> Result<()> {
             host_path_allow,
         } => {
             let name = node.unwrap_or_else(default_node_name);
+            // Resolve --advertise to this node's current IP, so a DHCP change (e.g. across a
+            // reboot) self-heals instead of leaving a stale IP baked in the launchd plist:
+            // "auto" detects the interface facing the control plane, a hostname is resolved, a
+            // literal IP is kept as-is. The overlay endpoint must be an IP — peers parse it as a
+            // SocketAddr — so this always yields a concrete address.
+            let advertise = resolve_advertise(&advertise, &cli.server);
             // Point sandboxes' *.fleet lookups at the cluster DNS (root; no-op otherwise).
+            // install_resolver resolves a hostname target itself, so --dns may name the DNS node.
             if let Some(d) = &dns {
                 fleet_agent::install_resolver(d);
             }
@@ -1059,4 +1105,32 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_authority_strips_scheme_and_path() {
+        assert_eq!(
+            server_authority("https://node-a.local:7070/x").as_deref(),
+            Some("node-a.local:7070")
+        );
+        assert_eq!(
+            server_authority("http://10.0.0.1:8080").as_deref(),
+            Some("10.0.0.1:8080")
+        );
+        assert_eq!(server_authority("host:1").as_deref(), Some("host:1"));
+        assert_eq!(server_authority(""), None);
+    }
+
+    #[test]
+    fn resolve_advertise_keeps_a_literal_ip() {
+        // A literal IPv4 is authoritative — passes through unchanged, no lookup, no auto-detect.
+        assert_eq!(
+            resolve_advertise("192.168.1.5", "https://cp.local:7070"),
+            "192.168.1.5"
+        );
+    }
 }
