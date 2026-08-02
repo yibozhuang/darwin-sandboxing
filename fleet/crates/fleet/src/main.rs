@@ -156,6 +156,44 @@ enum Cmd {
         #[arg(long = "host-path-allow")]
         host_path_allow: Vec<String>,
     },
+    /// Create a Secret: values are sealed on THIS machine and uploaded encrypted.
+    ///
+    /// The control plane stores ciphertext it cannot read, and a Secret can never be read
+    /// back through the API — not even by a cluster admin.
+    Secret {
+        #[command(subcommand)]
+        action: SecretAction,
+    },
+    /// Manage trustees: operator devices that can recover Secrets.
+    Trustee {
+        #[command(subcommand)]
+        action: TrusteeAction,
+    },
+    /// Back up every cluster resource to a file. Cluster-admin only.
+    ///
+    /// Cluster RESOURCES only: not node-local volume data, and not the control plane's
+    /// `/var/lib/fleet` (CA + tokens) — back that up separately or a restore cannot
+    /// authenticate anything.
+    Snapshot {
+        /// Where to write it (0600).
+        #[arg(short, long, default_value = "fleet-snapshot.json")]
+        out: std::path::PathBuf,
+    },
+    /// Replay a snapshot into a cluster. Re-runnable: objects that already exist are
+    /// skipped rather than failing the restore.
+    Restore {
+        #[arg(short, long)]
+        file: std::path::PathBuf,
+        /// Print what would be restored and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also restore Trustees. OFF by default: a trustee can decrypt every Secret, and
+        /// every Secret created after a restore is wrapped for every trustee — so
+        /// restoring one from a snapshot you did not produce would hand its author access
+        /// to your future secrets. Use this only for your own snapshot.
+        #[arg(long)]
+        with_trustees: bool,
+    },
     /// List resources of a kind (optionally one by name).
     Get { kind: String, name: Option<String> },
     /// Create or update resources from a YAML/JSON manifest.
@@ -194,7 +232,12 @@ enum Cmd {
     /// Make a cordoned/draining node schedulable again.
     Uncordon { node: String },
     /// Cordon a node and evict its replicas (reschedule them elsewhere).
-    Drain { node: String },
+    Drain {
+        node: String,
+        /// Drain even if this node holds the last live copy of a Secret.
+        #[arg(long)]
+        force: bool,
+    },
     /// Mint a one-time ticket authorizing a node to obtain its own certificate — run this
     /// before `fleet bootstrap agent` on that node. Cluster-admin only.
     JoinTicket {
@@ -292,6 +335,39 @@ enum BootstrapAction {
         /// here rather than editing the plist by hand.
         #[arg(long)]
         dns: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrusteeAction {
+    /// Enroll THIS machine as a trustee: generate a Secure Enclave key here, publish only
+    /// its public half, and re-wrap every existing Secret for it.
+    ///
+    /// A trustee can recover every Secret in the cluster, so enroll only devices you would
+    /// trust with all of them — and enroll at least two, in different places: adding one
+    /// later needs an existing holder online, and losing every trustee AND every node
+    /// makes the secrets unrecoverable.
+    Enroll {
+        /// Name for this device in the cluster (e.g. `laptop-a`).
+        name: String,
+        /// A note for whoever runs a recovery months from now: which machine, whose, where.
+        #[arg(long)]
+        description: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretAction {
+    /// Seal values and create the Secret.
+    Create {
+        name: String,
+        /// `KEY=VALUE`, repeatable. Beware shell history for real credentials — prefer
+        /// `--from-file`.
+        #[arg(long = "from-literal")]
+        from_literal: Vec<String>,
+        /// `KEY=PATH`, repeatable: the file's contents become the value.
+        #[arg(long = "from-file")]
+        from_file: Vec<String>,
     },
 }
 
@@ -515,6 +591,9 @@ async fn main() -> Result<()> {
             // The same node token is what we present when proxying logs/exec to the
             // loopback-only in-process dev agent (see fleet_server::proxy's module docs).
             let node_token_for_proxy = node_tokens.first().cloned();
+            // Separate copies for the holder controller: it dials nodes exactly as the
+            // logs/exec proxy does, but lives inside the leader-gated supervisor below.
+            let holder_node_token = node_token_for_proxy.clone();
             // This control plane's own identity, for a node's mTLS-only endpoint. Needs
             // the CA (to trust the node's certificate) plus our own client cert/key.
             let client_tls_for_proxy = match (&ca, &tls_client_cert, &tls_client_key) {
@@ -525,6 +604,7 @@ async fn main() -> Result<()> {
                 }),
                 _ => None,
             };
+            let holder_client_tls = client_tls_for_proxy.clone();
             // --join implies raft (you can only join a consensus group).
             let raft = raft || join.is_some();
             let mut raft_router = None;
@@ -609,6 +689,20 @@ async fn main() -> Result<()> {
                                     store.clone(),
                                     secs(5),
                                 )));
+                                // Keeps each Secret wrapped for enough live nodes that a
+                                // reader can always be served. Leader-gated like the rest:
+                                // re-wrapping from several control planes at once would
+                                // just contend on the same objects.
+                                running.push(tokio::spawn(fleet_server::holder::run(
+                                    fleet_server::proxy::ProxyState {
+                                        store: store.clone(),
+                                        node_token: holder_node_token.clone(),
+                                        client_tls: holder_client_tls.clone(),
+                                        liveness: liveness.clone(),
+                                    },
+                                    liveness.clone(),
+                                    secs(10),
+                                )));
                                 running.push(tokio::spawn(fleet_server::namespace::run(
                                     store.clone(),
                                     secs(10),
@@ -666,8 +760,15 @@ async fn main() -> Result<()> {
                 let log_port =
                     // In-process dev agent: same machine, no network hop, no cert needed
                     // (see serve_logs docs).
-                    fleet_agent::serve_logs(dsbx_root, "local".to_string(), sandbox_count, None)
-                        .await?;
+                    fleet_agent::serve_logs(
+                        dsbx_root,
+                        "local".to_string(),
+                        sandbox_count,
+                        None,
+                        None,
+                        Some(store.clone()),
+                    )
+                    .await?;
                 let address = format!("http://127.0.0.1:{log_port}");
                 // Upsert the node so a restart refreshes the log-server address (the port
                 // is ephemeral; a stale one from a previous run breaks `fleet logs`).
@@ -710,6 +811,7 @@ async fn main() -> Result<()> {
                     hb,
                     // In-process dev agent: honour $FLEET_HOST_PATH_ALLOW, nothing more.
                     fleet_agent::HostPathPolicy::new([]),
+                    None,
                 ));
             }
             let scheme = if tls.is_some() { "https" } else { "http" };
@@ -722,12 +824,14 @@ async fn main() -> Result<()> {
                         store: store.clone(),
                         node_token: node_token_for_proxy.clone(),
                         client_tls: client_tls_for_proxy.clone(),
+                        liveness: liveness.clone(),
                     },
                 )),
                 None => fleet_server::proxy::router(fleet_server::proxy::ProxyState {
                     store: store.clone(),
                     node_token: node_token_for_proxy.clone(),
                     client_tls: client_tls_for_proxy.clone(),
+                    liveness: liveness.clone(),
                 }),
             });
             if let Some(ca_path) = &ca {
@@ -831,11 +935,32 @@ async fn main() -> Result<()> {
                      joining. There is no unauthenticated fallback for a networked node."
                 ),
             };
+            // This node's secrets key, for serving `/rewrap`. A node without one (no
+            // Secure Enclave, or `fleet-sekeyd` not installed) still runs everything else;
+            // it just can't hold or re-wrap secrets, which is better than refusing to start.
+            let secrets_key: Option<std::sync::Arc<dyn fleet_agent::sekey::SecretsKey>> =
+                match fleet_agent::sekey::EnclaveKey::load_or_create(
+                    &fleet_agent::sekey::default_key_path(),
+                ) {
+                    Ok(k) => Some(std::sync::Arc::new(k)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no secrets key on this node — it cannot \
+                             hold or receive Secrets (is fleet-sekeyd installed?)");
+                        None
+                    }
+                };
             let port = fleet_agent::serve_logs(
                 dsbx_root,
                 name.clone(),
                 sandbox_count.clone(),
                 Some(node_tls),
+                secrets_key.clone(),
+                // So `/rewrap` can check that a target key was actually published by a
+                // Node or Trustee, rather than trusting whatever the caller supplies.
+                Some(
+                    std::sync::Arc::new(fleet_agent::RemoteStore::new(&cli.server))
+                        as std::sync::Arc<dyn fleet_api::Store>,
+                ),
             )
             .await?;
             // Advertise the log endpoint by this node's *name*, not `--advertise`: the
@@ -845,7 +970,15 @@ async fn main() -> Result<()> {
             // verification. So the node must be reachable from the control plane by its
             // name; name it by an IP if its hostname doesn't resolve there. (`--advertise`
             // stays the node's reachable IP for overlay peering, a separate concern.)
-            fleet_agent::register_node(&cli.server, &name, &format!("https://{name}:{port}"))?;
+            fleet_agent::register_node(
+                &cli.server,
+                &name,
+                &format!("https://{name}:{port}"),
+                secrets_key
+                    .as_ref()
+                    .and_then(|k| k.public_key().ok())
+                    .as_deref(),
+            )?;
             let store: Arc<dyn fleet_api::Store> =
                 Arc::new(fleet_agent::RemoteStore::new(&cli.server));
             // Run ingress gateways (north-south TCP proxy per Ingress).
@@ -904,6 +1037,9 @@ async fn main() -> Result<()> {
                 std::time::Duration::from_secs(resync),
                 hb,
                 fleet_agent::HostPathPolicy::new(host_path_allow),
+                secrets_key
+                    .clone()
+                    .map(|k| (k, fleet_agent::RemoteStore::new(&cli.server))),
             )
             .await;
             if dns.is_some() {
@@ -911,6 +1047,63 @@ async fn main() -> Result<()> {
             }
         }
         // Client commands (synchronous REST over the apiserver).
+        Cmd::Secret { action } => match action {
+            SecretAction::Create {
+                name,
+                from_literal,
+                from_file,
+            } => {
+                let mut values: Vec<(String, Vec<u8>)> = Vec::new();
+                for kv in from_literal {
+                    let (k, v) = kv.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("--from-literal wants KEY=VALUE, got {kv:?}")
+                    })?;
+                    values.push((k.to_string(), v.as_bytes().to_vec()));
+                }
+                for kp in from_file {
+                    let (k, p) = kp
+                        .split_once('=')
+                        .ok_or_else(|| anyhow::anyhow!("--from-file wants KEY=PATH, got {kp:?}"))?;
+                    values.push((k.to_string(), std::fs::read(p)?));
+                }
+                if values.is_empty() {
+                    anyhow::bail!(
+                        "no values: pass --from-literal KEY=VALUE or --from-file KEY=PATH"
+                    );
+                }
+                Client::new(&cli.server).create_secret(&cli.namespace, &name, values)?;
+            }
+        },
+        Cmd::Trustee { action } => match action {
+            TrusteeAction::Enroll { name, description } => {
+                // The key is generated HERE and stays in this machine's Secure Enclave;
+                // only the public half is ever sent. That is what makes a trustee a
+                // device rather than a credential someone could copy.
+                let dir = fleet_agent::sekey::default_key_path()
+                    .parent()
+                    .unwrap_or(std::path::Path::new("/var/lib/fleet"))
+                    .join("trustee");
+                let key = fleet_agent::sekey::EnclaveKey::load_or_create(
+                    &dir.join(format!("{name}.key")),
+                )
+                .context(
+                    "generating this device's Secure Enclave key (is fleet-sekeyd installed?)",
+                )?;
+                let pubk = {
+                    use fleet_agent::sekey::SecretsKey;
+                    key.public_key()?
+                };
+                println!("enrolling {name}: re-wrapping every Secret for it — this is one");
+                println!("Enclave operation per secret (~4.4ms each), so it can take minutes.");
+                Client::new(&cli.server).enroll_trustee(&name, &pubk, description.as_deref())?;
+            }
+        },
+        Cmd::Snapshot { out } => Client::new(&cli.server).snapshot(&out)?,
+        Cmd::Restore {
+            file,
+            dry_run,
+            with_trustees,
+        } => Client::new(&cli.server).restore(&file, dry_run, with_trustees)?,
         Cmd::Get { kind, name } => {
             Client::new(&cli.server).get(&kind, name.as_deref(), &cli.namespace)?
         }
@@ -1077,8 +1270,36 @@ async fn main() -> Result<()> {
             Client::new(&cli.server).cordon(&node, false, false)?;
             println!("node/{node} uncordoned");
         }
-        Cmd::Drain { node } => {
-            Client::new(&cli.server).cordon(&node, true, true)?;
+        Cmd::Drain { node, force } => {
+            // Draining is the realistic way to lose every holder of a Secret: an operator
+            // decommissioning machines faster than the holder controller can re-seed. A
+            // Secret with no live holder left is recoverable only from a trustee, so say
+            // so before it happens rather than after.
+            let c = Client::new(&cli.server);
+            let risky = c.secrets_losing_last_holder(&node)?;
+            if !risky.is_empty() && !force {
+                eprintln!(
+                    "refusing to drain node/{node}: it holds the last live copy of {} secret(s):",
+                    risky.len()
+                );
+                for (ns, name) in &risky {
+                    eprintln!("  {ns}/{name}");
+                }
+                eprintln!(
+                    "\nAnother node must hold them first — the holder controller re-seeds \
+                     automatically, so retrying shortly usually suffices. Losing the last \
+                     holder leaves the secret recoverable only from a trustee.\n\
+                     Use --force to drain anyway."
+                );
+                std::process::exit(1);
+            }
+            if !risky.is_empty() {
+                eprintln!(
+                    "WARNING: draining anyway; {} secret(s) will have no live holder",
+                    risky.len()
+                );
+            }
+            c.cordon(&node, true, true)?;
             println!("node/{node} draining (replicas rescheduling elsewhere)");
         }
         Cmd::JoinTicket { node, ttl_secs } => {

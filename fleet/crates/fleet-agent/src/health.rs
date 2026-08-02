@@ -244,14 +244,28 @@ mod tests {
         );
 
         drop(listener);
-        let dead = Probe {
-            port,
-            path: None,
-            failure_threshold: None,
-        };
+        // The freed ephemeral port can be handed straight to another test running in
+        // parallel, which would make this probe legitimately succeed. That is a race in
+        // the test, not a bug in `probe`, so retry with a fresh port rather than either
+        // failing spuriously or weakening the assertion to "eventually false".
+        let mut down = false;
+        for _ in 0..10 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let free = l.local_addr().unwrap().port();
+            drop(l);
+            let dead = Probe {
+                port: free,
+                path: None,
+                failure_threshold: None,
+            };
+            if !probe("127.0.0.1", &dead, Duration::from_millis(500)).await {
+                down = true;
+                break;
+            }
+        }
         assert!(
-            !probe("127.0.0.1", &dead, Duration::from_millis(500)).await,
-            "nothing listening"
+            down,
+            "probe must report a port with nothing listening as down"
         );
     }
 }

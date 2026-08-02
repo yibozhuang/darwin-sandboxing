@@ -151,6 +151,10 @@ async fn run(args: Args) -> Result<()> {
     ops_scale(&cp, &args).await?;
     ops_churn(&cp, &mut fleet, &args).await?;
 
+    // -- phase 5: disaster recovery ------------------------------------------------
+    let cluster = phase_restore_drill(&bin, cluster, &mut fleet, &args).await?;
+    let cp = cluster.leader().to_string();
+
     // -- report --------------------------------------------------------------------
     hr("summary");
     client::snapshot(&cp).await;
@@ -160,6 +164,96 @@ async fn run(args: Args) -> Result<()> {
     );
     drop(cluster); // stops the control-plane processes
     Ok(())
+}
+
+/// **Disaster recovery**: snapshot the cluster, destroy every control plane, stand up a
+/// brand-new one on different ports and directories, restore, and confirm the agents
+/// reconnect and the scheduler resumes.
+///
+/// This is the phase that proves the claim in `docs/secrets.md`: a snapshot is portable
+/// across a total control-plane rebuild. It matters that the new cluster shares *nothing*
+/// with the old — no ports, no data dirs, no Raft membership — because the risk being
+/// tested is exactly that something in a snapshot is bound to the cluster that produced it.
+async fn phase_restore_drill(
+    bin: &std::path::Path,
+    old: cp::Cluster,
+    fleet: &mut sim::Fleet,
+    args: &Args,
+) -> Result<cp::Cluster> {
+    hr("phase 5: disaster recovery (snapshot -> destroy -> restore)");
+    let old_cp = old.leader().to_string();
+
+    let t = Instant::now();
+    let snapshot = client::take_snapshot(&old_cp)?;
+    let before = client::census(&snapshot)?;
+    println!(
+        "snapshot: {} bytes, {:?} in {:?}",
+        snapshot.len(),
+        before,
+        t.elapsed()
+    );
+    anyhow::ensure!(
+        before.get("App").copied().unwrap_or(0) >= args.apps,
+        "the snapshot is missing Apps; there is nothing to prove by restoring it"
+    );
+
+    // Total loss of the control plane. Agents keep running — they are what the restored
+    // cluster has to re-adopt.
+    println!(
+        "destroying the control plane ({} members)...",
+        args.cp_nodes
+    );
+    old.destroy();
+
+    let t = Instant::now();
+    let fresh = cp::Cluster::start(bin, args.cp_nodes, args.cp_learners).await?;
+    let new_cp = fresh.leader().to_string();
+    anyhow::ensure!(
+        new_cp != old_cp,
+        "the drill is meaningless if the new cluster reuses the old address"
+    );
+    println!(
+        "fresh control plane at {new_cp} (was {old_cp}) in {:?}",
+        t.elapsed()
+    );
+
+    let t = Instant::now();
+    let (ok, skipped) = client::restore_snapshot(&new_cp, &snapshot)?;
+    println!(
+        "restored {ok} objects ({skipped} already present) in {:?}",
+        t.elapsed()
+    );
+
+    // Every kind must come back, not merely the same total: a count alone would hide a
+    // whole kind vanishing while another gained objects.
+    let after = client::live_census(&new_cp)?;
+    for (kind, n) in &before {
+        let got = after.get(kind).copied().unwrap_or(0);
+        anyhow::ensure!(
+            got >= *n,
+            "kind {kind}: {n} objects before, {got} after the restore"
+        );
+    }
+    println!("census matches: {after:?}");
+
+    // The agents are still running against the OLD address; point them at the new one and
+    // confirm the cluster re-forms — nodes re-register, and the scheduler places again.
+    fleet.repoint(&new_cp, fresh.read_urls()).await;
+    let ready = client::wait_ready_nodes(&new_cp, args.nodes, Duration::from_secs(180)).await;
+    println!("{ready}/{} agents re-registered", args.nodes);
+    anyhow::ensure!(
+        ready >= args.nodes * 99 / 100,
+        "agents did not re-register with the restored control plane"
+    );
+
+    let want = args.apps as u32 * args.replicas;
+    let placed = client::wait_placed(&new_cp, want, Duration::from_secs(400)).await;
+    println!("{placed}/{want} replicas placed again in {:?}", t.elapsed());
+    anyhow::ensure!(
+        placed >= want,
+        "the restored control plane did not resume scheduling"
+    );
+    Ok(fresh)
 }
 
 /// Drain a fraction of nodes and verify their replicas reschedule elsewhere.

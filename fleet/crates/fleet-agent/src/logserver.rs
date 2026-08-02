@@ -40,6 +40,12 @@ struct LogState {
     dsbx_root: PathBuf,
     node: String,
     sandbox_count: Arc<AtomicU64>,
+    /// This node's secrets key, for `/rewrap`. `None` on a node without one (no Secure
+    /// Enclave, or the helper missing) — such a node simply cannot act as a holder.
+    secrets_key: Option<Arc<dyn crate::sekey::SecretsKey>>,
+    /// The cluster store, used to check that a `/rewrap` target is a PUBLISHED recipient.
+    /// `None` means the node cannot check, and therefore refuses to re-wrap at all.
+    store: Option<Arc<dyn fleet_api::Store>>,
 }
 
 /// This node's certificate material — required to serve `/logs`+`/exec` at all outside
@@ -86,6 +92,141 @@ async fn require_cp_identity(
     }
 }
 
+/// Ask this node to re-wrap a data key it already holds, for another recipient.
+#[derive(serde::Deserialize)]
+struct RewrapRequest {
+    /// THIS node's existing wrap of the data key.
+    mine: fleet_api::envelope::Recipient,
+    /// Who the new wrap is for (`node:<name>` / `trustee:<name>`).
+    target_id: String,
+    /// The target's public key, X9.63 uncompressed, base64.
+    target_pub: String,
+}
+
+/// The reply carries **only** the new recipient entry.
+///
+/// It must never include the ciphertext, and there is nothing here to make that a
+/// judgement call: this type has one field. A holder that is not also a reader can
+/// therefore re-wrap without ever being handed the content — the separation the whole
+/// holder/reader distinction depends on (docs/secrets.md).
+#[derive(serde::Serialize)]
+struct RewrapReply {
+    recipient: fleet_api::envelope::Recipient,
+}
+
+/// Whether `target_pub` is a key that `target_id` actually published.
+///
+/// Both halves matter: the key must appear in the cluster AND under the id being claimed,
+/// so an attacker cannot present a legitimate node's *name* with a key of its own.
+async fn target_is_published(
+    store: &dyn fleet_api::Store,
+    target_id: &str,
+    target_pub: &[u8],
+) -> bool {
+    let matches = |published: Option<&str>| {
+        published
+            .and_then(fleet_api::envelope::unb64_raw)
+            .is_some_and(|k| k == target_pub)
+    };
+    if let Some(node) = target_id.strip_prefix("node:") {
+        return match store.get("Node", "default", node).await {
+            Ok(o) => matches(o.status.get("secrets_key").and_then(|v| v.as_str())),
+            Err(_) => false,
+        };
+    }
+    if let Some(name) = target_id.strip_prefix("trustee:") {
+        return match store.get("Trustee", "", name).await {
+            Ok(o) => serde_json::from_value::<fleet_api::kinds::TrusteeSpec>(o.spec)
+                .ok()
+                .is_some_and(|s| matches(Some(&s.public_key))),
+            Err(_) => false,
+        };
+    }
+    false
+}
+
+async fn rewrap(
+    State(st): State<LogState>,
+    Json(req): Json<RewrapRequest>,
+) -> axum::response::Response {
+    let Some(key) = st.secrets_key.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this node has no secrets key, so it cannot re-wrap",
+        )
+            .into_response();
+    };
+    let target_pub = match fleet_api::envelope::unb64_raw(&req.target_pub) {
+        Some(p) => p,
+        None => return (StatusCode::BAD_REQUEST, "target_pub is not base64").into_response(),
+    };
+    let eph_pub = match fleet_api::envelope::unb64_raw(&req.mine.eph_pub) {
+        Some(p) => p,
+        None => return (StatusCode::BAD_REQUEST, "mine.eph_pub is not base64").into_response(),
+    };
+    // THE key check. Without it this endpoint is a decryption oracle: whoever can call it
+    // supplies any public key, gets the data key wrapped to it, and — since the control
+    // plane also stores the ciphertext — reads the secret outright. No workload scheduled,
+    // no object written, nothing to notice.
+    //
+    // So only re-wrap for a key some recipient actually PUBLISHED: a Node's
+    // `status.secrets_key` or a Trustee's `spec.public_key`.
+    //
+    // BE PRECISE ABOUT WHAT THIS BUYS. The lookup goes through this agent's store, which is
+    // the control plane — so a COMPROMISED control plane is not held by it at all: it can
+    // answer this one query with a Node it never wrote, collect the re-wrap, and leave no
+    // object behind. It can also tell exactly which query to lie to, since the agent's
+    // verification GET follows the CP's own /rewrap call. A node has no view of cluster
+    // state independent of the control plane, so nothing checkable here can fix that; it
+    // would take signed objects or a quorum read the node could verify itself.
+    //
+    // What the check does stop is the oracle for anyone who is NOT the control plane but
+    // can reach this endpoint, and control-plane BUGS that would otherwise hand out a wrap
+    // for an arbitrary key. Both are worth stopping. See fleet/docs/secrets.md.
+    match &st.store {
+        Some(store) => {
+            if !target_is_published(store.as_ref(), &req.target_id, &target_pub).await {
+                tracing::warn!(target = %req.target_id,
+                    "refusing to re-wrap for a key no Node or Trustee has published");
+                return (
+                    StatusCode::FORBIDDEN,
+                    "target is not a published Node or Trustee key",
+                )
+                    .into_response();
+            }
+        }
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cannot verify the re-wrap target without cluster state",
+            )
+                .into_response()
+        }
+    }
+    // Unwrap in the Enclave, then immediately re-wrap. The data key exists only inside
+    // this function; it is never written, logged, or returned.
+    let shared = match key.ecdh(&eph_pub) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "rewrap: ECDH failed");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "ecdh failed").into_response();
+        }
+    };
+    let dek = match fleet_api::envelope::unwrap_dek(&req.mine, &shared) {
+        Ok(d) => d,
+        // Do not distinguish "not my wrap" from "malformed": both mean this node cannot
+        // serve the request, and saying which would confirm what it does hold.
+        Err(_) => return (StatusCode::FORBIDDEN, "cannot unwrap that key").into_response(),
+    };
+    match fleet_api::envelope::wrap_dek(&req.target_id, &target_pub, &dek) {
+        Ok(recipient) => Json(RewrapReply { recipient }).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "rewrap: wrapping for the target failed");
+            (StatusCode::BAD_REQUEST, "cannot wrap for that target").into_response()
+        }
+    }
+}
+
 /// Start the agent's endpoint on an ephemeral port; returns the bound port.
 ///
 /// `tls: None` is only for the loopback-only in-process dev agent (see the module docs) —
@@ -96,16 +237,25 @@ pub async fn serve_logs(
     node: String,
     sandbox_count: Arc<AtomicU64>,
     tls: Option<NodeTls>,
+    secrets_key: Option<Arc<dyn crate::sekey::SecretsKey>>,
+    store: Option<Arc<dyn fleet_api::Store>>,
 ) -> std::io::Result<u16> {
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
         .route("/logs/:name", get(read_log))
         .route("/exec/:name", post(exec))
+        // Re-wrap a data key for another recipient. This is how a new node (or a new
+        // trustee) obtains a secret without anything in the control plane ever being able
+        // to read it: a current holder unwraps in its own Enclave and re-wraps for the
+        // target, and the control plane only relays opaque blobs.
+        .route("/rewrap", post(rewrap))
         .with_state(LogState {
             dsbx_root,
             node,
             sandbox_count,
+            secrets_key,
+            store,
         });
 
     if tls.is_some() {
@@ -188,6 +338,189 @@ async fn exec(
 
 #[cfg(test)]
 mod tests {
+
+    /// `/rewrap` must not be a decryption oracle.
+    ///
+    /// Without a check on the target, whoever can call this endpoint supplies any public
+    /// key, receives the data key wrapped to it, and — since the control plane also stores
+    /// the ciphertext — reads the secret outright. No workload scheduled, no object
+    /// written, nothing to notice. That would make "the control plane cannot read a
+    /// Secret" false, so the refusal is the property, not the convenience.
+    #[tokio::test]
+    async fn rewrap_refuses_a_key_nobody_published() {
+        use crate::sekey::SecretsKey;
+        use fleet_api::envelope;
+        let Some(_) = crate::sekey::tests_helper_present() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("fleet-oracle-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let holder = crate::sekey::EnclaveKey::load_or_create(&dir.join("h.key")).unwrap();
+
+        let (mut sealed, dek) = envelope::seal(b"the-content").unwrap();
+        sealed.put_recipient(
+            envelope::wrap_dek("node:holder", &holder.public_key().unwrap(), &dek).unwrap(),
+        );
+        let mine = sealed.recipient("node:holder").unwrap().clone();
+
+        // A key the attacker generated. Nothing in the cluster has published it.
+        let attacker = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng);
+        let attacker_pub = attacker.public_key().to_sec1_bytes().to_vec();
+
+        let store: Arc<dyn fleet_api::Store> = Arc::new(fleet_api::MemoryStore::new());
+        let st = LogState {
+            dsbx_root: dir.clone(),
+            node: "holder".into(),
+            sandbox_count: Arc::new(AtomicU64::new(0)),
+            secrets_key: Some(Arc::new(holder)),
+            store: Some(store.clone()),
+        };
+        let ask = |id: &str, pk: &[u8]| {
+            let st = st.clone();
+            let (id, pk, mine) = (id.to_string(), pk.to_vec(), mine.clone());
+            async move {
+                rewrap(
+                    axum::extract::State(st),
+                    axum::Json(RewrapRequest {
+                        mine,
+                        target_id: id,
+                        target_pub: envelope::b64(&pk),
+                    }),
+                )
+                .await
+                .status()
+            }
+        };
+
+        assert_eq!(
+            ask("node:evil", &attacker_pub).await,
+            StatusCode::FORBIDDEN,
+            "an unpublished key must be refused"
+        );
+        // ... and claiming a REAL node's name with the attacker's key must fail too.
+        let mut real = fleet_api::Object::new("Node", "real");
+        let realkey = p256::ecdh::EphemeralSecret::random(&mut rand_core::OsRng)
+            .public_key()
+            .to_sec1_bytes()
+            .to_vec();
+        real.status = serde_json::json!({ "secrets_key": envelope::b64(&realkey) });
+        store.create(real).await.unwrap();
+        assert_eq!(
+            ask("node:real", &attacker_pub).await,
+            StatusCode::FORBIDDEN,
+            "a real node's NAME with someone else's key must be refused"
+        );
+        // The genuine pairing is accepted.
+        assert_eq!(ask("node:real", &realkey).await, StatusCode::OK);
+
+        // A node with no way to check cluster state refuses rather than guessing.
+        let blind = LogState { store: None, ..st };
+        assert_eq!(
+            rewrap(
+                axum::extract::State(blind),
+                axum::Json(RewrapRequest {
+                    mine,
+                    target_id: "node:real".into(),
+                    target_pub: envelope::b64(&realkey),
+                }),
+            )
+            .await
+            .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unable to verify must mean refuse, not allow"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The end-to-end holder handoff, and the property that makes a holder safe: it
+    /// re-wraps a data key for a new recipient **without ever being given the ciphertext**.
+    /// The reply type has exactly one field for that reason.
+    #[tokio::test]
+    async fn a_holder_rewraps_for_a_new_recipient_without_seeing_the_content() {
+        use crate::sekey::SecretsKey;
+        use fleet_api::envelope;
+        let Some(_) = crate::sekey::tests_helper_present() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("fleet-rewrap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let holder = crate::sekey::EnclaveKey::load_or_create(&dir.join("holder.key")).unwrap();
+        let newcomer = crate::sekey::EnclaveKey::load_or_create(&dir.join("new.key")).unwrap();
+
+        // A secret sealed and wrapped for the holder only.
+        let (mut sealed, dek) = envelope::seal(b"the-content").unwrap();
+        sealed.put_recipient(
+            envelope::wrap_dek("node:holder", &holder.public_key().unwrap(), &dek).unwrap(),
+        );
+        let mine = sealed.recipient("node:holder").unwrap().clone();
+
+        // The newcomer has PUBLISHED its key as a Node — without that, re-wrapping for it
+        // is refused (see `target_is_published`).
+        let store: Arc<dyn fleet_api::Store> = Arc::new(fleet_api::MemoryStore::new());
+        let mut n = fleet_api::Object::new("Node", "new");
+        n.status = serde_json::json!({
+            "secrets_key": envelope::b64(&newcomer.public_key().unwrap()),
+        });
+        store.create(n).await.unwrap();
+
+        let st = LogState {
+            dsbx_root: dir.clone(),
+            node: "holder".into(),
+            sandbox_count: Arc::new(AtomicU64::new(0)),
+            secrets_key: Some(Arc::new(holder)),
+            store: Some(store.clone()),
+        };
+        let res = rewrap(
+            axum::extract::State(st.clone()),
+            axum::Json(RewrapRequest {
+                mine: mine.clone(),
+                target_id: "node:new".into(),
+                target_pub: envelope::b64(&newcomer.public_key().unwrap()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body_s = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            !body_s.contains(&sealed.ciphertext),
+            "a rewrap reply must never carry the ciphertext: {body_s}"
+        );
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let new_entry: envelope::Recipient =
+            serde_json::from_value(reply["recipient"].clone()).unwrap();
+
+        // The newcomer can now open the secret with its own key.
+        let eph = envelope::unb64_raw(&new_entry.eph_pub).unwrap();
+        let got = envelope::unwrap_dek(&new_entry, &newcomer.ecdh(&eph).unwrap()).unwrap();
+        assert_eq!(got, dek, "the re-wrapped key must open the same secret");
+        assert_eq!(envelope::open(&sealed, &got).unwrap(), b"the-content");
+
+        // A node that is NOT a holder cannot re-wrap: its Enclave derives a different
+        // shared secret, so the unwrap fails and the request is refused.
+        let outsider = crate::sekey::EnclaveKey::load_or_create(&dir.join("out.key")).unwrap();
+        let st2 = LogState {
+            secrets_key: Some(Arc::new(outsider)),
+            ..st
+        };
+        let res = rewrap(
+            axum::extract::State(st2),
+            axum::Json(RewrapRequest {
+                mine,
+                target_id: "node:new".into(),
+                target_pub: envelope::b64(&newcomer.public_key().unwrap()),
+            }),
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "a non-holder must not be able to re-wrap"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
     use super::*;
 
     #[test]

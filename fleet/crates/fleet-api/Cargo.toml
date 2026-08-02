@@ -16,3 +16,13 @@ uuid.workspace = true
 ureq.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pemfile = "2"
+aes-gcm.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+p256.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+p256.workspace = true
+rand_core.workspace = true

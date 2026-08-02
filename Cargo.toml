@@ -37,6 +37,20 @@ serde_norway = "0.9"
 schemars = "0.8"
 openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 
+# Secret envelope encryption (fleet/docs/secrets.md). RustCrypto, pure Rust: AES-256-GCM
+# for content and key wrapping, HKDF-SHA256 to derive a wrapping key from an ECDH shared
+# secret, and P-256 for the EPHEMERAL half of each wrap. A recipient's own half is its
+# node/trustee key, which lives in the Secure Enclave and never touches this code.
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+# Already vendored via aes-gcm/p256; used explicitly to wipe data keys and ECDH shared
+# secrets, which — unlike a secret's value — never touch disk and so should not be left
+# lying in freed heap.
+zeroize = { version = "1", features = ["derive"] }
+
 fleet-api = { path = "fleet/crates/fleet-api" }
 fleet-server = { path = "fleet/crates/fleet-server" }
 fleet-agent = { path = "fleet/crates/fleet-agent" }
