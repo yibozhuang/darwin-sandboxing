@@ -54,6 +54,75 @@ pub struct ProxyState {
     /// the CP has no CA key to have been issued one from (e.g. an externally-managed PKI)
     /// — proxying then only reaches nodes still advertising `http://`.
     pub client_tls: Option<ClientTls>,
+    /// Node liveness, so trustee enrolment only asks a node that is actually up to
+    /// re-wrap. Defaults to an empty tracker, which simply makes every node look down.
+    #[allow(clippy::struct_field_names)]
+    pub liveness: crate::liveness::Liveness,
+}
+
+/// Enroll an operator device as a `Trustee` and re-wrap every Secret for it.
+///
+/// Lives here rather than beside the other Secret routes because it needs to REACH NODES —
+/// the control plane cannot re-wrap anything itself, so enrollment is driven by asking a
+/// current holder to do it. Cluster-admin only (enforced by `validate_trustee` on the
+/// object write below).
+async fn enroll_trustee(
+    State(st): State<ProxyState>,
+    Path(name): Path<String>,
+    tenant: Option<axum::extract::Extension<crate::TenantScoped>>,
+    Json(body): Json<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Defence in depth. The auth layer already refuses a tenant here, but this handler
+    // writes the Trustee STRAIGHT TO THE STORE — it never passes through `validate_spec`,
+    // so `validate_trustee`'s cluster-admin gate does not protect it. A single change to
+    // path parsing upstream would otherwise be enough to hand a tenant every secret in the
+    // cluster, so the most consequential write in the API checks for itself.
+    if tenant.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            "enrolling a trustee is cluster-admin only: a trustee can recover every Secret \
+             in every namespace",
+        )
+            .into_response();
+    }
+    let Some(pk_b64) = body.get("public_key").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, "public_key is required").into_response();
+    };
+    let Some(pk) = fleet_api::envelope::unb64_raw(pk_b64) else {
+        return (StatusCode::BAD_REQUEST, "public_key is not base64").into_response();
+    };
+    if pk.len() != 65 || pk[0] != 0x04 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "public_key must be an uncompressed X9.63 P-256 point",
+        )
+            .into_response();
+    }
+    // Re-wrap FIRST, then record the trustee. A Trustee object that exists but holds
+    // nothing is worse than no trustee at all: it reads as recovery coverage that isn't
+    // there, and you'd discover the gap during a recovery.
+    let count = match crate::holder::enroll_trustee(&st, &st.liveness, &name, &pk).await {
+        Ok(n) => n,
+        Err(e) => return (StatusCode::CONFLICT, format!("{e:#}")).into_response(),
+    };
+    let mut obj = fleet_api::Object::new("Trustee", &name);
+    obj.spec = match serde_json::to_value(fleet_api::kinds::TrusteeSpec {
+        public_key: pk_b64.to_string(),
+        description: body
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    }) {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    // Replace an existing enrolment of the same name (a re-keyed laptop).
+    let _ = st.store.delete("Trustee", "", &name).await;
+    match st.store.create(obj).await {
+        Ok(_) => Json(serde_json::json!({ "secrets_rewrapped": count })).into_response(),
+        Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+    }
 }
 
 /// Routes for the logs/exec subresources, to merge into the apiserver.
@@ -61,6 +130,7 @@ pub fn router(state: ProxyState) -> Router {
     Router::new()
         .route("/api/v1/apps/:ns/:name/logs", get(logs))
         .route("/api/v1/apps/:ns/:name/exec", post(exec))
+        .route("/api/v1/trustees/:name/enroll", post(enroll_trustee))
         .with_state(state)
 }
 
@@ -102,6 +172,17 @@ fn is_loopback_http(addr: &str) -> bool {
 }
 
 /// A node's advertised endpoint address, validated to a scheme the control plane will dial.
+/// [`node_address`], for the holder controller — same restriction on what the control
+/// plane will dial, so a re-wrap can't be pointed at an arbitrary host.
+pub async fn node_address_pub(st: &ProxyState, node: &str) -> Result<String, Err> {
+    node_address(st, node).await
+}
+
+/// [`agent`], for the holder controller.
+pub fn agent_pub(st: &ProxyState, addr: &str) -> ureq::Agent {
+    agent(st, addr)
+}
+
 async fn node_address(st: &ProxyState, node: &str) -> Result<String, Err> {
     let n: Object = st
         .store
@@ -250,6 +331,7 @@ mod tests {
             store,
             node_token: None,
             client_tls: None,
+            liveness: crate::liveness::Liveness::default(),
         }
     }
 

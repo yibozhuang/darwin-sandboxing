@@ -67,6 +67,40 @@ impl Fleet {
         }
     }
 
+    /// Point every agent at a DIFFERENT control plane and restart them there.
+    ///
+    /// For the disaster-recovery drill: the control plane the agents were talking to no
+    /// longer exists, so they are stopped and restarted against the restored one. A real
+    /// node would be repointed by its launchd plist (`--server`) and restarted; this is
+    /// the in-process equivalent, and it exercises the same path — re-register, then
+    /// reconcile against a cluster that has their Apps but has never seen them.
+    pub async fn repoint(&mut self, leader: &str, reads: &[String]) {
+        let n = self.handles.len();
+        for h in self.handles.iter_mut() {
+            if let Some(handle) = h.take() {
+                handle.abort();
+            }
+        }
+        self.handles.clear();
+        self.leader = leader.to_string();
+        self.reads = reads.to_vec();
+
+        let mut regs = Vec::new();
+        for j in 0..n {
+            let (l, name) = (self.leader.clone(), node_name(j));
+            regs.push(tokio::task::spawn_blocking(move || {
+                register_retry(&l, &name)
+            }));
+        }
+        for r in regs {
+            let _ = r.await;
+        }
+        for j in 0..n {
+            let h = spawn_agent(&self.leader, &self.read_url(j), j, self.resync);
+            self.handles.push(Some(h));
+        }
+    }
+
     /// Stop the first `n` agents (simulate node failures) — they stop heartbeating.
     pub fn kill(&mut self, n: usize) {
         for h in self.handles.iter_mut().take(n) {
@@ -103,7 +137,7 @@ impl Fleet {
 /// ramp doesn't silently drop it.
 fn register_retry(leader: &str, name: &str) {
     for attempt in 0..5 {
-        if register_node(leader, name, "127.0.0.1").is_ok() {
+        if register_node(leader, name, "127.0.0.1", None).is_ok() {
             return;
         }
         std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
@@ -143,6 +177,10 @@ fn spawn_agent(leader: &str, read_url: &str, idx: usize, resync: u64) -> JoinHan
             hb,
             // Simulated nodes share no host paths.
             fleet_agent::HostPathPolicy::default(),
+            // ... and hold no secrets: the scale test exercises placement and reconcile
+            // volume, not the Secure Enclave (there is one SEP per machine, and these are
+            // thousands of agents in one process).
+            None,
         )
         .await;
     })

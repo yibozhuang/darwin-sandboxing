@@ -16,6 +16,7 @@ fn schemas() -> Value {
     gen.subschema_for::<fleet_api::kinds::ServiceSpec>();
     gen.subschema_for::<fleet_api::kinds::IngressSpec>();
     gen.subschema_for::<fleet_api::kinds::VolumeSpec>();
+    gen.subschema_for::<fleet_api::kinds::ConfigSpec>();
     gen.subschema_for::<fleet_api::kinds::NetworkPolicySpec>();
     serde_json::to_value(gen.definitions()).unwrap()
 }

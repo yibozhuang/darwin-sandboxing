@@ -38,7 +38,7 @@ cross-reference each other).
 
 - Workspace members: `dsbx`, `keg`, `fleet/crates/{fleet-api,fleet-server,fleet-agent,fleet}`, `fleet/scaletest`, `fleet/examples/09-custom-resource/controller`.
 - `fleet/crates/fleet` is the single `fleet` binary (server / agent / client — one binary, mode by flag). It's HTTP/REST + SSE (axum server, ureq client) — **not gRPC**.
-- Docs: `fleet/docs/{design.md,networking.md,api.md,cli.md,roadmap.md,openapi.yaml}`. Examples: `fleet/examples/` (00–10 + `up.sh`/`down.sh`).
+- Docs: `fleet/docs/{design.md,networking.md,secrets.md,api.md,cli.md,roadmap.md,openapi.yaml}`. Examples: `fleet/examples/` (00–10 + `up.sh`/`down.sh`).
 
 ## Build / test / lint
 
@@ -59,10 +59,32 @@ root (`make verify-root`); fleet tests don't.
 
 ## Hard rules / conventions
 
-- **Pure Rust, avoid shell-out.** The one deliberate exception: the fleet agent `fork+exec`s
-  the `dsbx` binary (dsbx double-forks so sandboxes outlive the agent). Don't "fix" this
-  into an in-process merge — it's intentional.
+- **Pure Rust for our own logic** — the tools' behaviour lives in Rust, not in scripts.
+  Shelling out to a **platform tool macOS exposes no stable API for** is normal and already
+  widespread: `pfctl`, `ifconfig`, `dscl`, `launchctl`, `hostname`, `lipo`. Two deliberate
+  `fork+exec`s of our own binaries:
+    * the fleet agent execs **`dsbx`** (which double-forks, so sandboxes outlive the agent) —
+      don't "fix" this into an in-process merge;
+    * the agent execs **`fleet-sekeyd`**, a small CryptoKit helper, as a long-lived
+      co-process over a pipe. A persistent Secure Enclave key is reachable *only* through
+      CryptoKit (Swift): Security.framework cannot export an SE key, keychain persistence
+      needs a restricted entitlement, and CryptoKit's own path is private SPI underneath.
+      Keeping it a separate binary is what keeps `fleet` itself pure Rust. It must stay
+      **persistent** — spawn-per-operation doubles ECDH from 4.5ms to 9ms.
+      See `fleet/docs/secrets.md`.
 - **No credentials in code, ever.** Never log or commit them.
+- **This repo knows nothing about who deploys it.** Comments, docs, tests and examples
+  describe the *system*, never a particular installation. Concretely, don't write:
+    * a **specific deployment** — "the deployment", a 3-node cluster, real node names
+      (`node-a`, `node-b`), a person's name, a tailnet, an IP or hostname you saw in use;
+    * a **specific workload** — Python, HuggingFace, MLX, Open WebUI, Postgres — where the
+      point is generic. Say "a workload that resolves its cwd at startup", not "MLX".
+  Use neutral placeholders: `node-a`, `laptop-a`, `web:1`, `app-000`.
+  The same rule as the layering one below: a lower layer must not assume its caller. A
+  comment that names one deployment is stale the moment there are two, and it reads as
+  though the code only works for that one.
+- **Layering**: `dsbx` comments never mention `keg`/`fleet`; `keg` comments never mention
+  `fleet`. Each layer is usable without the ones above it, and its comments should show that.
 - Match the surrounding code's style, comment density, and idioms. DO NOT commit / push code without asking.
 
 ## fleet architecture (the essentials)
@@ -118,6 +140,11 @@ pf enforcement (the networking examples note where).
   is `None` for a component ending in `..`, so the walk-up skips it and `a/nope/../../x`
   becomes `a/nope/x` — a *different* location that still compares as inside `a`. Reject `..`
   on the way in; don't try to detect it afterwards.
+- **Secure Enclave** keys are *not* keychain items: generation hands back an opaque blob you
+  store yourself (`dataRepresentation`), the SEP keeps the key, and reload costs 0.19ms — so a
+  root launchd daemon needs no keychain access at all (verified as root). The SEP is a single
+  coprocessor: P-256 ECDH is **4.4ms and does not parallelize** (8 threads = same throughput,
+  ~228 ops/s), so treat it as a serialized per-machine resource. See `fleet/docs/secrets.md`.
 - A **unix socket is reached by a *network* rule, not a file rule**: a sandbox that can
   neither stat nor list a socket path can still `connect()` to it, so blanket network
   access would reach every daemon socket on the host. dsbx brings sockets under the same

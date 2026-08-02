@@ -78,6 +78,7 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 - [docs/cli.md](docs/cli.md) — CLI reference (every command + flags)
 - [docs/api.md](docs/api.md) — REST API surface (resource model, verbs, watch)
 - [docs/networking.md](docs/networking.md) — networking model (per-sandbox IPs, overlay, discovery, policy, ingress)
+- [docs/secrets.md](docs/secrets.md) — Config & Secret: the envelope model, why the control plane can't read a secret, and what that does/doesn't protect
 - [docs/roadmap.md](docs/roadmap.md) — open follow-ups + decided-against
 - [docs/openapi.yaml](docs/openapi.yaml) — OpenAPI 3.1 spec for the REST API
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 /// A node whose heartbeat is older than this (seconds) is treated as dead, and its
 /// replicas are rescheduled onto live nodes.
-const LEASE_TIMEOUT_SECS: u64 = 15;
+pub const LEASE_TIMEOUT_SECS: u64 = 15;
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()

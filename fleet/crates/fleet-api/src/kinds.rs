@@ -43,6 +43,11 @@ fn builtins() -> Vec<KindInfo> {
         k("NetworkPolicy", "networkpolicies", true),
         k("Ingress", "ingresses", true),
         k("Volume", "volumes", true),
+        k("Config", "configs", true),
+        k("Secret", "secrets", true),
+        // Cluster-scoped, like Node: a trustee is an operator DEVICE, not a workload, and
+        // it holds every Secret in every namespace — so it cannot belong to one.
+        k("Trustee", "trustees", false),
         k("Event", "events", true),
         k("ResourceDefinition", "resourcedefinitions", false),
         // Per-node, single-use join tickets (see fleet_server::jointicket). Registered so
@@ -201,6 +206,28 @@ pub enum VolumeSource {
         )]
         read_only: bool,
     },
+    /// A **`Config`** projected as files — one per key in its `data` map, named by the
+    /// key. Always shared **read-only**: the content belongs to the object, and a
+    /// workload that could edit it would only be editing a copy the agent overwrites.
+    ///
+    /// The agent rewrites the files whenever the Config changes, and that change does
+    /// **not** roll the replica — content is deliberately outside the replica's config
+    /// hash. A workload that needs live reload watches its own file.
+    Config {
+        /// The `Config` to project, in the App's namespace. Cross-namespace references
+        /// are not possible by construction, which is what keeps a tenant's Configs
+        /// inside its own namespace.
+        name: String,
+    },
+    /// A **`Secret`** projected as files, decrypted on the node. Like a `Config` it is
+    /// shared read-only and has no reclaim policy; unlike a `Config` the control plane
+    /// cannot read it, and only a node running this replica is served the ciphertext.
+    /// See `docs/secrets.md`.
+    Secret {
+        /// The `Secret` to project, in the App's namespace — same construction as
+        /// `Config`: no namespace field, so a reference cannot cross one.
+        name: String,
+    },
 }
 
 impl Default for VolumeSource {
@@ -233,6 +260,26 @@ impl VolumeSource {
             VolumeSource::Managed { reclaim } => reclaim.as_deref(),
             _ => None,
         }
+    }
+    /// The `Config` this source projects, if it projects one.
+    pub fn config(&self) -> Option<&str> {
+        match self {
+            VolumeSource::Config { name } => Some(name),
+            _ => None,
+        }
+    }
+    /// The `Secret` this source projects, if it projects one.
+    pub fn secret(&self) -> Option<&str> {
+        match self {
+            VolumeSource::Secret { name } => Some(name),
+            _ => None,
+        }
+    }
+    /// Whether fleet owns durable data here. False for a host path (someone else's
+    /// directory) and for a projection like `Config` (derived from an object, rebuilt on
+    /// demand) — neither gets a `Volume` lifecycle record.
+    pub fn is_managed_data(&self) -> bool {
+        matches!(self, VolumeSource::Managed { .. })
     }
 }
 
@@ -302,6 +349,88 @@ pub fn valid_volume_name(s: &str) -> bool {
         && !s.starts_with('-')
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// A `Config`: named data a workload reads as files, so settings live in the cluster
+/// rather than baked into an image. Projected by `VolumeSource::Config`.
+///
+/// Not a secret: stored in plain text, readable back through the API, and replicated to
+/// every control plane in the Raft log and its snapshots. Anything that must not be
+/// readable belongs in a `Secret` — see `docs/secrets.md`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSpec {
+    /// key -> value. Each key becomes a **file name** in the projected directory and
+    /// each value that file's contents, so keys are validated as filenames
+    /// ([`valid_config_key`]) rather than as arbitrary strings.
+    #[serde(default)]
+    pub data: std::collections::BTreeMap<String, String>,
+}
+
+/// A `Secret`: named data a workload reads as files, **encrypted so the control plane
+/// cannot read it**. Same mount shape as a `Config`; everything else differs.
+///
+/// The spec holds only ciphertext and per-recipient wrapped keys ([`envelope::Sealed`]).
+/// A `GET` never returns them — the apiserver redacts the spec — so a secret is
+/// write-only over the API even for a cluster admin. See `docs/secrets.md`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretSpec {
+    /// key -> sealed value. One file per key, exactly like a `Config`; each value is
+    /// sealed independently so a single key can be rotated without re-wrapping the rest.
+    #[serde(default)]
+    pub data: std::collections::BTreeMap<String, crate::envelope::Sealed>,
+}
+
+/// A `Trustee`: an enrolled operator device (a laptop) that can recover Secrets.
+///
+/// A trustee holds a wrapped copy of **every** Secret, which is what makes it the recovery
+/// path when every node holding one is gone — the case where a cluster is rebuilt from a
+/// snapshot onto fresh hardware. It never joins the cluster, never runs workloads, and
+/// never appears in `fleet get nodes`.
+///
+/// Only the PUBLIC half is ever stored here. The private key is generated on the device
+/// and stays in its Secure Enclave, so this object is not sensitive — but the set of
+/// trustees is exactly the set of parties that can recover everything, so who is in it
+/// matters a great deal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TrusteeSpec {
+    /// X9.63 uncompressed P-256 public key, base64 — what Secrets are wrapped to.
+    pub public_key: String,
+    /// Free-form note (which laptop, whose, where it lives). Recovery is a human
+    /// procedure; the operator running it months later needs to know which device to find.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The recipient id for a trustee — the counterpart of `node:<name>`.
+pub fn trustee_id(name: &str) -> String {
+    format!("trustee:{name}")
+}
+
+/// The most a single `Config` may carry, in bytes of keys + values.
+///
+/// Configs live in the Raft log and in every snapshot, replicated to every control
+/// plane — the scale model's "desired state is small and low-churn". Without a cap, one
+/// object could bloat the log for the whole cluster, and the failure would show up as
+/// slow Raft rather than as anything pointing back here. 256 KiB is far above real
+/// config and far below a problem.
+pub const CONFIG_MAX_BYTES: usize = 256 * 1024;
+
+/// Whether a `Config` key is safe as a file name. It becomes a path component in a
+/// directory the agent creates and mounts, so the traversal rules from
+/// [`valid_volume_name`] apply — no `/`, no `..`, nothing hidden. A leading `.` is
+/// refused too: a dotfile is easy to miss when eyeballing a mounted directory, and
+/// `.`/`..` themselves are not names at all.
+pub fn valid_config_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && !s.starts_with('.')
+        && !s.starts_with('-')
+        && !s.contains('/')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The Volume object's name for an (app, volume) pair. **Injective**: because a volume

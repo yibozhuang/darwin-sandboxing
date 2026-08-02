@@ -6,6 +6,7 @@
 #![allow(clippy::result_large_err)]
 
 use anyhow::{Context, Result};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 /// One shared HTTP agent for all the tool's admin operations (deploy/scale/drain/metrics),
@@ -112,6 +113,72 @@ pub async fn wait_placed(cp: &str, want: u32, timeout: Duration) -> u32 {
     )
     .await;
     read_metric(cp, "fleet_replicas_ready", None) as u32
+}
+
+/// Take a cluster backup (`GET /api/v1/snapshot`) and return the raw bytes.
+pub fn take_snapshot(cp: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    agent()
+        .get(&format!("{cp}/api/v1/snapshot"))
+        .call()
+        .context("GET /api/v1/snapshot")?
+        .into_reader()
+        .read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// A quick census of what a snapshot holds, so a restore can be checked object by object
+/// rather than on a single count that could hide a whole kind going missing.
+pub fn census(snapshot: &[u8]) -> Result<std::collections::BTreeMap<String, usize>> {
+    let v: serde_json::Value = serde_json::from_slice(snapshot)?;
+    let mut out = std::collections::BTreeMap::new();
+    for o in v["objects"].as_array().cloned().unwrap_or_default() {
+        if let Some(k) = o["kind"].as_str() {
+            *out.entry(k.to_string()).or_insert(0) += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The same census taken from a LIVE cluster, for comparing against a snapshot's.
+pub fn live_census(cp: &str) -> Result<std::collections::BTreeMap<String, usize>> {
+    census(&take_snapshot(cp)?)
+}
+
+/// Replay a snapshot into a cluster, exactly as `fleet restore` does: namespaces and
+/// nodes first, resourceVersion stripped, already-present objects skipped.
+pub fn restore_snapshot(cp: &str, snapshot: &[u8]) -> Result<(usize, usize)> {
+    let a = agent();
+    let v: serde_json::Value = serde_json::from_slice(snapshot)?;
+    let mut objs = v["objects"].as_array().cloned().unwrap_or_default();
+    objs.sort_by_key(|o| match o["kind"].as_str().unwrap_or("") {
+        "Namespace" => 0,
+        "Node" => 1,
+        "Trustee" => 2,
+        _ => 3,
+    });
+    let (mut ok, mut skipped) = (0usize, 0usize);
+    for mut o in objs {
+        let kind = o["kind"].as_str().unwrap_or_default().to_string();
+        let Some(info) = fleet_api::resolve(&kind) else {
+            continue;
+        };
+        let ns = o["metadata"]["namespace"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string();
+        // The old cluster's Raft index means nothing here.
+        o["metadata"]["resource_version"] = serde_json::json!(0);
+        match a
+            .post(&format!("{cp}/api/v1/{}/{ns}", info.plural))
+            .send_json(o)
+        {
+            Ok(_) => ok += 1,
+            Err(_) => skipped += 1,
+        }
+    }
+    Ok((ok, skipped))
 }
 
 /// Create `n` Apps, each with `replicas` (a port so a Service is created too).

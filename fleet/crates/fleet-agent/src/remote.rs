@@ -9,6 +9,7 @@ use fleet_api::client::build_agent;
 use fleet_api::resource::WatchEvent;
 use fleet_api::store::{Result as StoreResult, WatchStream};
 use fleet_api::{resolve, List, Object, Store, StoreError};
+use std::collections::BTreeMap;
 use std::io::BufRead;
 
 pub struct RemoteStore {
@@ -35,6 +36,32 @@ impl RemoteStore {
         let mut s = Self::new(server);
         s.poll_only = true;
         s
+    }
+
+    /// Fetch a `Secret` delivery for THIS node.
+    ///
+    /// A bespoke call rather than a `Store::get`, because the generic read redacts a
+    /// Secret to nothing — that redaction is the point, and the delivery path is gated
+    /// on placement plus this node's client certificate instead. See
+    /// `fleet_server::deliver_secret`.
+    pub async fn deliver_secret(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> StoreResult<BTreeMap<String, fleet_api::envelope::Sealed>> {
+        let (base, ns, name) = (self.base.clone(), namespace.to_string(), name.to_string());
+        let agent = self.agent.clone();
+        block(move || {
+            let body: serde_json::Value = agent
+                .get(&format!("{base}/api/v1/secrets/{ns}/{name}/deliver"))
+                .call()
+                .map_err(map_err)?
+                .into_json()
+                .map_err(|e| StoreError::Invalid(e.to_string()))?;
+            serde_json::from_value(body.get("keys").cloned().unwrap_or_default())
+                .map_err(|e| StoreError::Invalid(e.to_string()))
+        })
+        .await
     }
 
     /// A poll-only store over a caller-provided (shared) HTTP agent — lets many agents
@@ -205,7 +232,12 @@ impl Store for RemoteStore {
 /// real: a missing `memory_bytes` makes the scheduler treat the node as having
 /// *infinite* RAM (`unwrap_or(u64::MAX)`), so memory requests are silently ignored and
 /// replicas pile onto a node until it OOMs.
-pub fn register_node(server: &str, name: &str, address: &str) -> anyhow::Result<()> {
+pub fn register_node(
+    server: &str,
+    name: &str,
+    address: &str,
+    secrets_key: Option<&[u8]>,
+) -> anyhow::Result<()> {
     let base = server.trim_end_matches('/');
     let agent = build_agent();
     let cores = std::thread::available_parallelism()
@@ -230,6 +262,11 @@ pub fn register_node(server: &str, name: &str, address: &str) -> anyhow::Result<
         "os_build": hw.os_build,
         "kernel_version": hw.kernel_version,
         "arch": hw.arch,
+        // This node's PUBLIC secrets key, so the control plane can pick it as a Secret
+        // holder and clients can wrap for it. Public by nature — the private half never
+        // leaves the Secure Enclave. Absent on a node without one, which simply makes it
+        // ineligible to hold Secrets.
+        "secrets_key": secrets_key.map(fleet_api::envelope::b64),
         "ready": true,
         "sandbox_count": 0,
         "heartbeat": crate::now_secs(),

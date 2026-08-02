@@ -264,10 +264,41 @@ spec:
     - { name: data, env: DATA_DIR }             # omitted = fleet-managed per-replica dir
     - { name: keep, source: { managed: { reclaim: retain } } }   # keep data on App delete
     - { name: sock, source: { hostPath: { path: /var/run/x.sock, readOnly: true } } }
+    - { name: settings, source: { config: { name: web-settings } } }   # files from a Config
   # A hostPath shares an existing node path: cluster-admin only, and each agent must
   # permit it (`--host-path-allow`, empty by default). `fleet get volumes` lists the
-  # managed volumes + their phase; host paths have no lifecycle record.
+  # managed volumes + their phase; host paths and Config projections have no lifecycle
+  # record — neither holds data fleet owns.
 ```
+
+### Config
+
+Named data a workload reads as **files**, so settings aren't baked into an image. Each key
+becomes a file; the value is its contents.
+
+```yaml
+kind: Config
+metadata: { name: web-settings }
+spec:
+  data:
+    greeting: "hello"
+    app.conf: |
+      mode = production
+```
+
+Mount it with `source: { config: { name: … } }`. The directory is shared **read-only**, its
+path is exposed as `$FLEET_VOLUME_<NAME>` (plus `env:` if set), and the reference resolves
+in the **App's own namespace** — there is no field for another one, so a Config never
+crosses a namespace boundary.
+
+**Updating a Config does not restart the workload.** The agent rewrites the files in place,
+removing files whose key is gone; a workload that needs live reload watches its own file.
+Keys are validated as file names, and a Config is capped at 256 KiB because it lives in the
+Raft log and every snapshot.
+
+Config is **plain text**, readable back through the API, and replicated to every control
+plane. Anything that must not be readable belongs in a `Secret` — see
+[secrets.md](secrets.md).
 
 Then, to expose it and lock it down:
 

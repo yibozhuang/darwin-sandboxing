@@ -58,9 +58,10 @@ pub async fn reconcile_volumes(store: &Arc<dyn Store>) -> anyhow::Result<usize> 
     // mirrors the mount and whose attachments mirror the App's placement.
     for ((ns, app), (spec, placement)) in &live {
         for m in &spec.volumes {
-            // A hostPath mount shares a node path fleet neither owns nor reclaims, so
-            // it gets no lifecycle record — there is nothing here to bind or release.
-            if m.source.host_path().is_some() {
+            // Only fleet-managed data gets a lifecycle record. A hostPath is someone
+            // else's directory and a Config projection is derived from an object and
+            // rebuilt on demand — neither has anything to bind, release or reclaim.
+            if !m.source.is_managed_data() {
                 continue;
             }
             let name = volume_object_name(app, &m.name);
@@ -135,7 +136,7 @@ pub async fn reconcile_volumes(store: &Arc<dyn Store>) -> anyhow::Result<usize> 
         let declared = live.get(&(ns.clone(), app.clone())).map(|(spec, _)| {
             spec.volumes
                 .iter()
-                .filter(|m| m.source.host_path().is_none())
+                .filter(|m| m.source.is_managed_data())
                 .map(|m| m.name.as_str())
                 .collect::<BTreeSet<_>>()
         });

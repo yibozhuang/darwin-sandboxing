@@ -24,7 +24,7 @@ async fn serves_sandbox_logs_and_node_metrics() {
     std::fs::write(dir.join("web-0").join("stdout.log"), "hello from web-0\n").unwrap();
 
     let count = Arc::new(AtomicU64::new(3));
-    let port = fleet_agent::serve_logs(dir.clone(), "node-a".into(), count, None)
+    let port = fleet_agent::serve_logs(dir.clone(), "node-a".into(), count, None, None, None)
         .await
         .unwrap();
     let base = format!("http://127.0.0.1:{port}");
@@ -95,6 +95,8 @@ async fn requires_the_control_planes_identity_over_mtls_for_logs_and_exec() {
             key: node_key,
             ca: pki.join("ca.pem"),
         }),
+        None,
+        None,
     )
     .await
     .unwrap();
