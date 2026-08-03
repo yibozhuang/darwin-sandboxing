@@ -2,8 +2,18 @@
 name = "fleet-server"
 version.workspace = true
 edition.workspace = true
+build = "build.rs"
+
+[features]
+default = ["ui"]
+# Embed the built dashboard (fleet/ui/dist) in the binary, so the control plane serves
+# it same-origin with no separate deployment. `build.rs` creates a placeholder page when
+# the SPA hasn't been built, so this stays on by default and `cargo build`/`cargo test`
+# never need a node toolchain — only `make ui` does. Turn it off for a headless server.
+ui = []
 
 [dependencies]
+include_dir = "0.7"
 fleet-api.workspace = true
 tokio.workspace = true
 axum.workspace = true

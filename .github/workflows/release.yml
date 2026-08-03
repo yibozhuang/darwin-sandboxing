@@ -34,6 +34,24 @@ jobs:
             exit 1
           }
 
+      # The dashboard is compiled INTO the fleet binary, so it has to be built first —
+      # otherwise the release ships the placeholder page build.rs writes. This is the
+      # one step in the whole pipeline that needs node.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: fleet/ui/package-lock.json
+      - name: Build the web dashboard
+        run: make ui
+      - name: The release must not ship the placeholder page
+        run: |
+          set -euo pipefail
+          test -d fleet/ui/dist/assets || {
+            echo "::error::fleet/ui/dist/assets is missing — the dashboard did not build"
+            exit 1
+          }
+
       - name: Build release binaries for both arches
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do

@@ -25,6 +25,7 @@ pub mod raft;
 pub mod scheduler;
 pub mod service;
 pub mod subnet;
+pub mod summary;
 pub mod tls;
 pub mod token;
 pub mod ui;
@@ -59,6 +60,7 @@ pub fn router(store: Arc<dyn Store>) -> Router {
 pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Router {
     Router::new()
         .route("/", get(crate::ui::index))
+        .route("/assets/*path", get(crate::ui::asset))
         .route("/healthz", get(|| async { "ok" }))
         .route("/metrics", get(metrics))
         .route("/heartbeat", axum::routing::post(heartbeat))
@@ -71,6 +73,9 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
         // omit exactly the thing the restore story depends on. Cluster-admin only
         // (`is_snapshot` in `decide_as`).
         .route("/api/v1/snapshot", get(snapshot))
+        // One bounded cluster rollup, so a dashboard's landing page doesn't have to
+        // download every Node and App to draw twenty numbers. See `crate::summary`.
+        .route("/api/v1/summary", get(summary))
         .route("/api/v1/:plural", get(list_or_watch).post(create))
         // Namespaced collection: list + create WITHIN a namespace (namespace in the path).
         // Tenants (namespace-scoped tokens) use these so access control is enforced on the
@@ -96,6 +101,10 @@ pub fn router_with(store: Arc<dyn Store>, liveness: liveness::Liveness) -> Route
             "/api/v1/secrets/:namespace/:name/recipients",
             get(secret_recipients),
         )
+        // The dashboard is a single-page app: a deep link like `/apps/default/web` is a
+        // route only the browser knows, so an unmatched GET returns the app rather than
+        // a 404. `crate::ui::fallback` still 404s anything under `/api/` or `/raft/`.
+        .fallback(get(crate::ui::fallback))
         .layer(axum::middleware::from_fn(crate::metrics::observe))
         .with_state(ApiState { store, liveness })
 }
@@ -398,12 +407,35 @@ fn is_open_path(path: &str) -> bool {
     // generic bearer-token model this middleware enforces for everything else. Minting a
     // ticket (`/api/v1/join-tickets`) is a different, ordinary admin action and stays
     // behind the normal gate below.
-    path == "/"
-        || path == "/healthz"
-        || path == "/metrics"
-        || path == "/bootstrap"
-        || path == "/api/v1/csr"
-        || path.starts_with("/raft/")
+    !is_guarded_path(path)
+}
+
+/// The paths this middleware guards. Stated as the **guarded** set rather than the open
+/// one, because the open side is now open-ended: the dashboard is a single-page app, so
+/// a deep link like `/apps/default/web` is a route only the browser knows, and the
+/// router answers every unmatched path with the app's `index.html` (see
+/// [`crate::ui::fallback`]). Enumerating those client routes here would mean a reload of
+/// a page the dashboard added yesterday 401s today.
+///
+/// That inversion is safe for exactly one reason: **everything outside this set serves
+/// the compiled-in static bundle, which carries no cluster data.** The dashboard fetches
+/// what it renders through `/api/v1`, with a bearer token, like any other client.
+///
+/// So the rule for adding a route: **anything that reads or writes cluster state belongs
+/// under `/api/`** — where it is guarded by default — and this function is the reason.
+/// A new data-serving path outside `/api/` would be unauthenticated.
+fn is_guarded_path(path: &str) -> bool {
+    // `/api/v1/csr` is the exception inside the guarded prefix: it does its own
+    // authorization inline (mTLS self-identity to renew, a one-time join ticket to join
+    // for the first time — see `crate::csr`), because neither caller fits the generic
+    // bearer-token model. Minting the ticket it consumes (`/api/v1/join-tickets`) is an
+    // ordinary admin action and stays guarded.
+    if path == "/api/v1/csr" {
+        return false;
+    }
+    // `/heartbeat` lives outside `/api/v1` for scale-model reasons (it never touches the
+    // store), but it is a node credential doing a write and is guarded like one.
+    path.starts_with("/api/") || path == "/heartbeat"
 }
 
 /// Serve the apiserver, optionally merging an extra router (e.g. the Raft RPC
@@ -958,6 +990,61 @@ struct ListQuery {
     namespace: Option<String>,
     #[serde(default)]
     watch: bool,
+    /// Cap the number of items in the RESPONSE. See [`paginate`] for what this does
+    /// and, importantly, what it does not do.
+    limit: Option<usize>,
+    /// Resume token from a previous page's `continue` — the last key it returned.
+    #[serde(rename = "continue")]
+    continue_token: Option<String>,
+    /// Nodes only: also report what the scheduler has committed to each node
+    /// (`status.allocated`). Opt-in because it costs a walk of every App's placement
+    /// map, and most readers (the agent, the CLI's `get nodes`) don't want it.
+    #[serde(default)]
+    allocation: bool,
+}
+
+/// The `continue` token for a page: the object's store key, which is what the page
+/// after it resumes from. Opaque to clients by contract, readable by design — an
+/// operator debugging a stuck page should be able to see where it stopped.
+fn page_token(o: &Object) -> String {
+    format!("{}/{}", o.metadata.namespace, o.metadata.name)
+}
+
+/// Bound a list response to `limit` items, resuming after `continue_token`.
+///
+/// **This bounds the response, not the store scan.** The backing store still walks the
+/// kind; what a page saves is serializing thousands of objects and shipping them to a
+/// browser, which is the cost that actually makes a 5000-node list unusable in a UI.
+/// Honest naming matters here: a caller who believes this makes the read cheap on the
+/// server will build the wrong thing on top of it.
+///
+/// The ordering is the store's — a `BTreeMap` keyed by `(kind, namespace, name)` — so
+/// paging is stable and gap-free within a snapshot, and the returned `resource_version`
+/// is the revision every page of that walk belongs to.
+fn paginate(
+    items: Vec<Object>,
+    limit: Option<usize>,
+    after: Option<&str>,
+) -> (Vec<Object>, Option<String>) {
+    let mut items = items;
+    if let Some(after) = after {
+        // Strictly after the token, so the object it names is not served twice.
+        let start = items
+            .iter()
+            .position(|o| page_token(o).as_str() > after)
+            .unwrap_or(items.len());
+        items.drain(..start);
+    }
+    match limit {
+        // A limit at or above what's left is the last page: no continue token, so a
+        // client loop terminates without an extra empty round trip.
+        Some(n) if n < items.len() => {
+            items.truncate(n);
+            let next = items.last().map(page_token);
+            (items, next)
+        }
+        _ => (items, None),
+    }
 }
 
 // ---- collection: GET (list or watch) / POST (create) ----
@@ -982,12 +1069,48 @@ async fn list_or_watch(
         .list(&kind, q.namespace.as_deref())
         .await
         .map_err(err)?;
-    list.items = list
-        .items
+    // Page BEFORE enriching: allocation is the expensive part, and there is no reason
+    // to compute it for objects this response will not carry.
+    let (items, next) = paginate(list.items, q.limit, q.continue_token.as_deref());
+    list.continue_token = next;
+    list.items = enrich(items, &st, q.allocation).await;
+    Ok(Json(list).into_response())
+}
+
+/// Apply the read-time overlays every egress shares: redact Secrets, fold in live
+/// heartbeat data, and — only when asked — each Node's committed allocation.
+async fn enrich(items: Vec<Object>, st: &ApiState, allocation: bool) -> Vec<Object> {
+    let mut items: Vec<Object> = items
         .into_iter()
         .map(|o| redact_for_read(with_liveness(o, &st.liveness)))
         .collect();
-    Ok(Json(list).into_response())
+    if allocation && items.iter().any(|o| o.kind == "Node") {
+        let apps = st
+            .store
+            .list("App", None)
+            .await
+            .map(|l| l.items)
+            .unwrap_or_default();
+        let by_node = crate::summary::allocation_by_node(&apps);
+        for o in items.iter_mut().filter(|o| o.kind == "Node") {
+            // A node with nothing placed on it reports a zero allocation rather than
+            // no allocation: "0 of 8 cores committed" is the answer, and omitting the
+            // field would make an idle node indistinguishable from one the caller
+            // never asked about.
+            let a = by_node.get(&o.metadata.name).copied().unwrap_or_default();
+            o.status["allocated"] = serde_json::json!(a);
+        }
+    }
+    items
+}
+
+/// The cluster rollup. See [`crate::summary`] for why this exists rather than having
+/// clients aggregate the list endpoints themselves.
+async fn summary(State(st): State<ApiState>) -> Result<impl IntoResponse, ApiError> {
+    let s = crate::summary::gather(&st.store, &st.liveness)
+        .await
+        .map_err(err)?;
+    Ok(Json(s))
 }
 
 async fn create(
@@ -1025,14 +1148,13 @@ async fn create(
 async fn list_ns(
     State(st): State<ApiState>,
     Path((plural, namespace)): Path<(String, String)>,
+    Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
     let mut list = st.store.list(&kind, Some(&namespace)).await.map_err(err)?;
-    list.items = list
-        .items
-        .into_iter()
-        .map(|o| redact_for_read(with_liveness(o, &st.liveness)))
-        .collect();
+    let (items, next) = paginate(list.items, q.limit, q.continue_token.as_deref());
+    list.continue_token = next;
+    list.items = enrich(items, &st, q.allocation).await;
     Ok(Json(list))
 }
 
@@ -1060,10 +1182,15 @@ async fn create_ns(
 async fn get_one(
     State(st): State<ApiState>,
     Path((plural, namespace, name)): Path<(String, String, String)>,
+    Query(q): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
     let obj = st.store.get(&kind, &namespace, &name).await.map_err(err)?;
-    Ok(Json(redact_for_read(with_liveness(obj, &st.liveness))))
+    // Reads the same options a list does, so `?allocation=true` means the same thing on
+    // one Node as on all of them. Without this a caller gets a different `status` shape
+    // depending on which endpoint it asked — which reads as a node with nothing on it.
+    let mut items = enrich(vec![obj], &st, q.allocation).await;
+    Ok(Json(items.remove(0)))
 }
 
 /// A cluster backup: every object of every kind, in a form `fleet restore` can replay.
@@ -1785,6 +1912,223 @@ mod tests {
         );
     }
 
+    /// The rollup is cluster-wide data — every node's capacity, every App's health. A
+    /// namespace-scoped tenant must not see it, and gets no back door to the node
+    /// inventory it is otherwise refused. A viewer may read it; that is what viewers are.
+    #[test]
+    fn a_tenant_cannot_read_the_cluster_summary() {
+        let cfg = AuthConfig::new(["admin".to_string()], ["viewer".to_string()])
+            .with_node_token("flt_node_x")
+            .with_ns_token("team-a", "tenant");
+        let none: Option<&str> = None;
+        let d = |tok: &str| cfg.decide_as("/api/v1/summary", "GET", Some(tok), None, none);
+
+        assert_eq!(d("tenant"), AuthOutcome::Forbidden, "a tenant must not");
+        assert_eq!(d("admin"), AuthOutcome::Allow);
+        assert_eq!(d("viewer"), AuthOutcome::Allow, "a read-only role may");
+        assert_eq!(
+            cfg.decide_as("/api/v1/summary", "GET", None, None, none),
+            AuthOutcome::Unauthorized,
+            "the rollup is not open like /metrics"
+        );
+    }
+
+    /// Paging must be stable and gap-free: walking with `limit` has to yield exactly
+    /// the same objects, once each, as one unpaged list.
+    #[tokio::test]
+    async fn paging_a_list_visits_every_object_exactly_once() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        for i in 0..25 {
+            let mut o = Object::new("App", &format!("app-{i:03}"));
+            o.spec = serde_json::json!({ "image": "x:1" });
+            store.create(o).await.unwrap();
+        }
+        let app = router(store);
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut token: Option<String> = None;
+        let mut pages = 0;
+        loop {
+            let uri = match &token {
+                Some(t) => format!("/api/v1/apps?limit=7&continue={t}"),
+                None => "/api/v1/apps?limit=7".to_string(),
+            };
+            let res = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let items = body["items"].as_array().unwrap();
+            assert!(items.len() <= 7, "a page must respect the limit");
+            seen.extend(
+                items
+                    .iter()
+                    .map(|o| o["metadata"]["name"].as_str().unwrap().to_string()),
+            );
+            pages += 1;
+            assert!(pages < 10, "paging did not terminate");
+            match body.get("continue").and_then(|v| v.as_str()) {
+                Some(t) => token = Some(t.to_string()),
+                // The last page carries no token, so the loop ends without an extra
+                // empty round trip.
+                None => break,
+            }
+        }
+        assert_eq!(pages, 4, "25 objects at 7 per page");
+        let mut sorted = seen.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(seen.len(), 25, "no duplicates, no gaps");
+        assert_eq!(sorted.len(), 25);
+        assert_eq!(seen[0], "app-000");
+        assert_eq!(seen[24], "app-024");
+    }
+
+    /// An unpaged list must be untouched by the feature existing — no `continue` field
+    /// for every client that never asked for one.
+    #[tokio::test]
+    async fn an_unpaged_list_carries_no_continue_token() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        store.create(Object::new("App", "only")).await.unwrap();
+        let res = router(store)
+            .oneshot(Request::get("/api/v1/apps").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        assert!(body.get("continue").is_none());
+    }
+
+    /// One Node must report allocation the same way the list does. When only the list
+    /// enriched, a node's own page showed it as committing nothing while the list showed
+    /// it half full — the same object, two different answers.
+    #[tokio::test]
+    async fn allocation_is_the_same_on_one_node_as_on_the_list() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let mut n = Object::new("Node", "node-a");
+        n.metadata.namespace = String::new(); // Nodes are cluster-scoped.
+        n.status = serde_json::json!({ "ready": true, "cpu_cores": 8.0, "memory_bytes": 1024 });
+        store.create(n).await.unwrap();
+        let mut a = Object::new("App", "web");
+        a.spec = serde_json::json!({
+            "image": "x:1", "replicas": 2, "resources": { "cpu": 1.5, "memory": 100 },
+        });
+        a.status = serde_json::json!({ "placement": { "web-0": "node-a", "web-1": "node-a" } });
+        store.create(a).await.unwrap();
+        let app = router(store);
+
+        let body = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(
+                    &res.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        let one = body("/api/v1/nodes//node-a?allocation=true").await;
+        let listed = body("/api/v1/nodes?allocation=true").await;
+        assert_eq!(one["status"]["allocated"]["cpu_cores"], 3.0);
+        assert_eq!(
+            one["status"]["allocated"],
+            listed["items"][0]["status"]["allocated"]
+        );
+
+        // And still opt-in on the item path, so the CLI's `get node` stays cheap.
+        let plain = body("/api/v1/nodes//node-a").await;
+        assert!(plain["status"].get("allocated").is_none());
+    }
+
+    /// `?allocation=true` folds the scheduler's committed CPU/memory into each Node,
+    /// and without it the field is absent — the read stays cheap for the agent and CLI.
+    #[tokio::test]
+    async fn node_allocation_is_opt_in() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let mut n = Object::new("Node", "node-a");
+        n.status = serde_json::json!({ "ready": true, "cpu_cores": 8.0, "memory_bytes": 1024 });
+        store.create(n).await.unwrap();
+        let mut a = Object::new("App", "web");
+        a.spec = serde_json::json!({
+            "image": "x:1", "replicas": 2, "resources": { "cpu": 1.5, "memory": 100 },
+        });
+        a.status = serde_json::json!({
+            "placement": { "web-0": "node-a", "web-1": "node-a" },
+        });
+        store.create(a).await.unwrap();
+        let app = router(store);
+
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(
+                    &res.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        let plain = get("/api/v1/nodes").await;
+        assert!(plain["items"][0]["status"].get("allocated").is_none());
+
+        let with = get("/api/v1/nodes?allocation=true").await;
+        let alloc = &with["items"][0]["status"]["allocated"];
+        assert_eq!(alloc["cpu_cores"], 3.0, "two replicas at 1.5 cores");
+        assert_eq!(alloc["memory_bytes"], 200);
+    }
+
+    /// The rollup answers the overview page's questions in one bounded response.
+    #[tokio::test]
+    async fn summary_rolls_up_the_cluster() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        for (name, ready) in [("node-a", true), ("node-b", false)] {
+            let mut n = Object::new("Node", name);
+            n.status = serde_json::json!({ "ready": ready, "cpu_cores": 4.0, "memory_bytes": 500 });
+            store.create(n).await.unwrap();
+        }
+        let mut a = Object::new("App", "web");
+        a.spec = serde_json::json!({ "image": "x:1", "replicas": 3 });
+        a.status = serde_json::json!({
+            "replicas": 3, "readyReplicas": 1, "scheduledReplicas": 2,
+            "placement": { "web-0": "node-a", "web-1": "node-a" },
+        });
+        store.create(a).await.unwrap();
+
+        let res = router(store)
+            .oneshot(Request::get("/api/v1/summary").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let s: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+
+        assert_eq!(s["nodes"]["total"], 2);
+        assert_eq!(s["nodes"]["ready"], 1);
+        assert_eq!(s["nodes"]["not_ready"], 1);
+        assert_eq!(s["apps"]["degraded"], 1);
+        assert_eq!(s["replicas"]["desired"], 3);
+        assert_eq!(s["replicas"]["ready"], 1);
+        assert_eq!(s["replicas"]["pending"], 1, "desired 3, scheduled 2");
+        // Only the ready node's capacity counts.
+        assert_eq!(s["capacity"]["cpu_cores"], 4.0);
+        assert_eq!(s["counts"]["apps"], 1);
+        assert_eq!(s["counts"]["nodes"], 2);
+        assert_eq!(s["degraded_apps"][0]["name"], "web");
+    }
+
     /// A snapshot must carry Secrets in the form that can actually be restored — the read
     /// path redacts them, so a client-driven backup would have silently lost exactly the
     /// data the restore story depends on.
@@ -2164,13 +2508,150 @@ mod tests {
         assert!(validate_spec("App", &hp, true).is_err());
     }
 
+    /// Paging arithmetic, away from HTTP. The invariants are: a page never exceeds the
+    /// limit, a token means "resume strictly after this", and the last page carries none.
+    mod paging {
+        use super::*;
+
+        fn objs(names: &[&str]) -> Vec<Object> {
+            names.iter().map(|n| Object::new("App", n)).collect()
+        }
+
+        fn names(items: &[Object]) -> Vec<&str> {
+            items.iter().map(|o| o.metadata.name.as_str()).collect()
+        }
+
+        #[test]
+        fn no_limit_returns_everything_and_no_token() {
+            let (items, next) = paginate(objs(&["a", "b", "c"]), None, None);
+            assert_eq!(names(&items), ["a", "b", "c"]);
+            assert_eq!(next, None);
+        }
+
+        /// A limit at or above what's left is the LAST page. Emitting a token there
+        /// would cost every client loop an extra round trip returning nothing.
+        #[test]
+        fn a_limit_at_or_above_the_remainder_is_the_last_page() {
+            for limit in [3, 4, 100] {
+                let (items, next) = paginate(objs(&["a", "b", "c"]), Some(limit), None);
+                assert_eq!(items.len(), 3);
+                assert_eq!(next, None, "limit {limit} should not ask for another page");
+            }
+        }
+
+        #[test]
+        fn a_page_is_capped_and_names_where_it_stopped() {
+            let (items, next) = paginate(objs(&["a", "b", "c"]), Some(2), None);
+            assert_eq!(names(&items), ["a", "b"]);
+            assert_eq!(next.as_deref(), Some("default/b"));
+        }
+
+        /// Strictly after: the object the token names must not be served twice.
+        #[test]
+        fn resuming_skips_the_object_the_token_names() {
+            let (items, next) = paginate(objs(&["a", "b", "c"]), Some(2), Some("default/b"));
+            assert_eq!(names(&items), ["c"]);
+            assert_eq!(next, None);
+        }
+
+        /// A token for an object deleted since the page was taken must resume at the
+        /// next one rather than restarting or returning nothing.
+        #[test]
+        fn a_token_for_a_vanished_object_resumes_after_where_it_was() {
+            let (items, _) = paginate(objs(&["a", "c", "d"]), None, Some("default/b"));
+            assert_eq!(names(&items), ["c", "d"]);
+        }
+
+        /// A token past the end is an empty last page, not a wrap-around.
+        #[test]
+        fn a_token_past_the_end_yields_nothing() {
+            let (items, next) = paginate(objs(&["a", "b"]), Some(10), Some("default/zzz"));
+            assert!(items.is_empty());
+            assert_eq!(next, None);
+        }
+
+        #[test]
+        fn empty_input_is_not_a_page_boundary() {
+            let (items, next) = paginate(vec![], Some(10), None);
+            assert!(items.is_empty());
+            assert_eq!(next, None);
+        }
+
+        /// Walking with any page size must visit every object exactly once — the
+        /// property the whole scheme rests on.
+        #[test]
+        fn walking_any_page_size_visits_everything_once() {
+            let all: Vec<String> = (0..37).map(|i| format!("app-{i:03}")).collect();
+            for size in [1, 2, 5, 36, 37, 38] {
+                let mut seen: Vec<String> = Vec::new();
+                let mut token: Option<String> = None;
+                loop {
+                    let page: Vec<Object> = all.iter().map(|n| Object::new("App", n)).collect();
+                    let (items, next) = paginate(page, Some(size), token.as_deref());
+                    assert!(items.len() <= size);
+                    seen.extend(items.iter().map(|o| o.metadata.name.clone()));
+                    match next {
+                        Some(t) => token = Some(t),
+                        None => break,
+                    }
+                }
+                assert_eq!(
+                    seen, all,
+                    "page size {size} must yield every object in order"
+                );
+            }
+        }
+
+        /// The token is the store key, so it orders the same way the store does —
+        /// which is what makes "resume after this" well defined.
+        #[test]
+        fn the_token_is_the_namespaced_key() {
+            let mut o = Object::new("App", "web");
+            o.metadata.namespace = "team-a".into();
+            assert_eq!(page_token(&o), "team-a/web");
+        }
+
+        /// Two namespaces can hold the same name; a bare name would collide and make
+        /// one of them unreachable.
+        #[test]
+        fn tokens_distinguish_the_same_name_in_two_namespaces() {
+            let mut a = Object::new("App", "web");
+            a.metadata.namespace = "team-a".into();
+            let mut b = Object::new("App", "web");
+            b.metadata.namespace = "team-b".into();
+            assert_ne!(page_token(&a), page_token(&b));
+        }
+    }
+
     #[test]
     fn open_paths_bypass_auth() {
-        for p in ["/", "/healthz", "/metrics", "/raft/append", "/api/v1/csr"] {
+        for p in [
+            "/",
+            "/healthz",
+            "/metrics",
+            "/raft/append",
+            "/api/v1/csr",
+            "/bootstrap",
+            // The dashboard's bundle, and the client-side routes that reload into it.
+            // All of these serve the same compiled-in `index.html`, which holds no
+            // cluster data — see `is_guarded_path`.
+            "/assets/index-abc123.js",
+            "/apps",
+            "/apps/default/web",
+            "/nodes/node-a",
+        ] {
             assert!(is_open_path(p), "{p} should be open");
         }
         // csr does its own auth inline; minting the ticket it consumes stays guarded.
-        for p in ["/api/v1/apps", "/heartbeat", "/api/v1/join-tickets"] {
+        // Every path that reads or writes cluster state is under /api/, plus /heartbeat.
+        for p in [
+            "/api/v1/apps",
+            "/heartbeat",
+            "/api/v1/join-tickets",
+            "/api/v1/summary",
+            "/api/v1/snapshot",
+            "/api/v1/secrets/default/db/deliver",
+        ] {
             assert!(!is_open_path(p), "{p} should be guarded");
         }
     }

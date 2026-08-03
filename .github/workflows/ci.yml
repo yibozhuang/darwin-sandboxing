@@ -30,6 +30,42 @@ jobs:
       - name: Unit + integration tests
         run: cargo test --workspace # includes api/raft/controllers/examples/cli integration tests
 
+  web-ui:
+    # Its own job, on ubuntu, so the node toolchain never slows the Rust gate above and
+    # a broken dashboard build is reported as a broken dashboard. The Rust build does
+    # not depend on this: fleet-server's build.rs writes a placeholder page when
+    # fleet/ui/dist is absent, so `cargo build` works with no npm installed.
+    name: dashboard — types + tsc + eslint + vitest
+    runs-on: ubuntu-latest # no macOS-specific code here; the fast, cheap runner will do
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: fleet/ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: fleet/ui/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      # The dashboard's types are GENERATED from docs/openapi.yaml, which is itself
+      # generated from the Rust types. This asserts the committed copy is current — the
+      # same drift check the OpenAPI document already has, one link further down the
+      # chain. Without it a Rust type could change and the UI would keep compiling
+      # against the old shape.
+      - name: API types are not stale
+        run: |
+          npm run gen:api
+          git diff --exit-code src/api/schema.d.ts || {
+            echo "::error::fleet/ui/src/api/schema.d.ts is stale — run 'make openapi' then 'npm run gen:api' in fleet/ui"
+            exit 1
+          }
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run test
+      - run: npm run build
+
   release-smoke:
     # The test suite runs DEBUG binaries (CARGO_BIN_EXE_* is the debug build), so an
     # optimization-dependent bug can pass every test and still ship broken.

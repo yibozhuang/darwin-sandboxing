@@ -30,6 +30,33 @@ sekeyd: ## Build the Secure Enclave helper (needs swiftc; skipped with a note if
 		echo "swiftc not found — skipping fleet-sekeyd; Secret delivery will not work"; \
 	fi
 
+# The web dashboard is a TypeScript SPA whose bundle is compiled into the fleet binary.
+# It is the ONLY part of the build that needs a node toolchain: fleet-server's build.rs
+# writes a placeholder page when ui/dist is missing, so `cargo build` and `cargo test`
+# work on a machine with no npm at all. Run `make ui` before `make release` to ship the
+# real dashboard.
+UI_DIR := fleet/ui
+
+.PHONY: ui
+ui: ## Build the web dashboard into fleet/ui/dist (needs node; run before `make release`)
+	@if command -v npm >/dev/null 2>&1; then \
+		cd $(UI_DIR) && npm ci --no-audit --no-fund && npm run build; \
+	else \
+		echo "npm not found — skipping the dashboard; the binary will serve a placeholder page"; \
+	fi
+
+.PHONY: ui-dev
+ui-dev: ## Dashboard dev server on :5173; proxies /api to your cluster ($$FLEET_SERVER, else ~/.fleet/config.toml)
+	@echo "The dev server serves the PAGE; the API is proxied to a real control plane."
+	@echo "It prints the target below — set FLEET_SERVER=<url> to override it."
+	cd $(UI_DIR) && npm run dev
+
+.PHONY: ui-check
+ui-check: ## Dashboard gate: generated types are current + tsc + eslint + vitest
+	cd $(UI_DIR) && npm run gen:api && git diff --exit-code src/api/schema.d.ts \
+		|| { echo "::error::src/api/schema.d.ts is stale — run 'make openapi' then 'npm run gen:api' in $(UI_DIR)"; exit 1; }
+	cd $(UI_DIR) && npm run typecheck && npm run lint && npm run test
+
 .PHONY: test
 test: ## Run unit tests
 	$(CARGO) test --workspace

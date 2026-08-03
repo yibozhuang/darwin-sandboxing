@@ -24,8 +24,6 @@ Open follow-ups. Architecture is in [design.md](design.md); the networking model
   operator-managed path, e.g. a shared read-only model cache; fleet never deletes its
   data), and scheduler **volume affinity** (replicas follow a pinned local volume's node).
 - **Autoscaling.** Scale an App's replicas on a metric (e.g. CPU) — not started.
-- **Web UI.** A dashboard on the stable REST API (the API is designed for it: watch on every
-  kind + summary/aggregate endpoints so a browser never lists 5000 nodes to draw a page).
 
 ## Decided against
 
