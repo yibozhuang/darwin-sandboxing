@@ -243,6 +243,38 @@ learners, and writes/heartbeats at a voter.
 | `fleet raft` | Show Raft cluster status |
 | `fleet raft remove <id>` | Remove a node from the Raft cluster |
 
+## Backup, restore, migrate
+
+| Command | Description |
+|---|---|
+| `fleet snapshot [-o FILE]` | Write every cluster resource to a file, 0600 (cluster-admin only) |
+| `fleet restore -f FILE [--dry-run]` | Replay a snapshot into a cluster. Re-runnable: objects already present are skipped |
+| `fleet restore -f FILE --with-trustees` | Also restore Trustees — see the warning below |
+| `fleet restore -f FILE --migrate` | Restore into a cluster that has its **own** nodes: skip the snapshot's `Node` objects |
+| `fleet trustee reseed <name> [--holders 5]` | Re-wrap every Secret this device can open for the new cluster's nodes |
+
+A snapshot is **cluster resources only**. It does *not* contain node-local volume data, nor
+the control plane's `/var/lib/fleet` (the CA, its key, the minted tokens) — back that up
+separately, or restored node certificates won't validate and nothing can join. `Event` and
+`JoinTicket` are excluded by design: the first is audit churn, and restoring the second would
+resurrect a single-use credential that had already been redeemed.
+
+Use `--migrate` when the destination is a *different* cluster that is already running rather
+than a rebuild of the one the snapshot came from. Without it you get a `Node` object per
+machine in the old cluster, none of which will ever heartbeat.
+
+Migrating onto **new hardware** leaves Secrets sealed to Enclave keys that no longer exist —
+the objects arrive intact and unopenable. Run `fleet trustee reseed <name>` afterwards, on a
+device enrolled as a trustee *before* the migration, to re-wrap them for the new nodes. See
+[secrets.md](secrets.md).
+
+**`--with-trustees` is off by default and that matters.** Restore is additive, so replaying a
+snapshot into a live cluster would add its trustees to yours — and every Secret created
+afterwards is wrapped for every trustee, so a snapshot you did not produce would hand its
+author access to your future secrets. Pass it only for your own snapshot. Treat the file
+itself as sensitive: it is inert without a node or trustee key, but it is every namespace's
+objects, Secrets included in sealed form. See [secrets.md](secrets.md).
+
 ## Example: a full App manifest
 
 ```yaml

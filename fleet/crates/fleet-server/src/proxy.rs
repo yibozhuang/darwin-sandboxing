@@ -157,18 +157,29 @@ async fn placement(st: &ProxyState, ns: &str, name: &str) -> Result<BTreeMap<Str
 /// `http://` — pointing at an arbitrary internal host — is refused: dialing it would both
 /// turn the proxy into an SSRF primitive and, via [`agent`], leak the cluster `node_token` in
 /// cleartext to a host a node merely *claimed* to be.
+/// Matched on the URL's **host**, never on a prefix of the raw string. In an authority,
+/// everything before an `@` is userinfo — so `http://127.0.0.1:8080@evil.com/` has the host
+/// `evil.com` and merely the *username* `127.0.0.1`. A prefix test reads that as loopback,
+/// and then [`agent`] attaches the cluster `node_token` because it believes the peer is
+/// local: one compromised node turns its own `status.address` into both an SSRF primitive
+/// and cleartext exfiltration of a cluster credential. Userinfo is therefore refused
+/// outright rather than parsed — nothing legitimate here carries any.
 fn is_loopback_http(addr: &str) -> bool {
-    match addr.strip_prefix("http://") {
-        Some(rest) => {
-            rest == "127.0.0.1"
-                || rest == "localhost"
-                || rest.starts_with("127.0.0.1:")
-                || rest.starts_with("127.0.0.1/")
-                || rest.starts_with("localhost:")
-                || rest.starts_with("localhost/")
-        }
-        None => false,
+    let Some(rest) = addr.strip_prefix("http://") else {
+        return false;
+    };
+    // The authority ends at the first '/', '?' or '#'.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
     }
+    // Strip a numeric port, leaving the bare host. A ':' followed by anything else is not
+    // a port, so the whole authority stands and simply won't match below.
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => authority,
+    };
+    host == "127.0.0.1" || host == "localhost"
 }
 
 /// A node's advertised endpoint address, validated to a scheme the control plane will dial.
@@ -399,6 +410,48 @@ mod tests {
             node_address(&st, "ghost").await.unwrap_err().0,
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// A URL's authority puts everything before `@` in the **userinfo**, so the host of
+    /// `http://127.0.0.1:8080@evil.com/` is `evil.com` — `127.0.0.1` is only the username.
+    /// A prefix check on the raw string reads that as loopback and lets it through, and the
+    /// control plane then dials the attacker's host *and* attaches the cluster `node_token`,
+    /// because that credential is sent to loopback peers.
+    ///
+    /// A node writes its own `status.address`, so a single compromised node reaches both
+    /// SSRF and cleartext exfiltration of a cluster credential.
+    #[test]
+    fn loopback_check_is_not_fooled_by_userinfo() {
+        for spoof in [
+            "http://127.0.0.1:8080@evil.com/",
+            "http://localhost:1@evil.com/x",
+            "http://127.0.0.1@evil.com/",
+            "http://localhost@evil.com/",
+        ] {
+            assert!(
+                !is_loopback_http(spoof),
+                "{spoof} resolves to evil.com, not loopback"
+            );
+        }
+        // Host-prefix lookalikes must stay refused too.
+        for near in [
+            "http://127.0.0.1.evil.com/",
+            "http://localhost.evil.com/",
+            "http://127.0.0.10:80/",
+        ] {
+            assert!(!is_loopback_http(near), "{near} is not loopback");
+        }
+        // The genuine shapes still pass, or the dev agent stops working.
+        for ok in [
+            "http://127.0.0.1",
+            "http://localhost",
+            "http://127.0.0.1:8080",
+            "http://localhost:7070",
+            "http://127.0.0.1:8080/logs",
+            "http://localhost/logs",
+        ] {
+            assert!(is_loopback_http(ok), "{ok} must still be dialable");
+        }
     }
 
     #[tokio::test]

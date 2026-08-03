@@ -11,6 +11,16 @@ ramps thousands of **mock** agents into it (each a real `fleet_agent` reconcile 
 own connections), deploys apps, and runs a day-2 gauntlet (drain, scale, node failure/recovery)
 — asserting the control plane keeps scheduling. It's proven to **5000 nodes on one machine**.
 
+Phases 1–4 are the scale/soak run. Phases 5 and 6 are the **data-recovery drills**, and they
+are deliberately mirror images:
+
+| | Phase 5 — disaster recovery | Phase 6 — migration |
+|---|---|---|
+| Order | destroy first, restore into the wreckage | verify first, retire the source last |
+| Target | a rebuild of the cluster the snapshot came from | an independent cluster **already running with its own nodes** |
+| Nodes | restored (they are supposed to come back) | skipped (`--migrate`) — they describe machines that didn't come along |
+| Source | gone | still serving, and asserted unchanged afterwards |
+
 ## Run it
 
 ```sh
@@ -33,6 +43,31 @@ read replicas), `--resync` (agent reconcile/heartbeat interval), `--drain-pct`/`
   share cores. If a write-heavy op (large scale-up) stalls, **raise `--resync`** so agents poll
   less and the CP gets CPU. Compare `fleet server` vs `fleet-scaletest` CPU in `ps` to see which
   side is saturated.
+
+## The recovery drills (phases 5–6)
+
+Both drive the **real `fleet` binary** (`client::restore_via_cli`), not a reimplementation
+over HTTP. The drill used to reimplement restore, and the copy and the CLI independently grew
+the same bug — silently dropping an object whose kind the client couldn't resolve. If it isn't
+the shipped command, it isn't the thing operators run.
+
+Two pieces make the drills mean something:
+
+- **`corpus.rs`** seeds one object of *every* kind into the `migration` namespace, including a
+  `ResourceDefinition` **and an instance of it**. The ramp alone only ever produces Node and
+  App, so before this every other kind was untested by the drills. The corpus App has
+  `replicas: 0` on purpose — a mock agent has no Secure Enclave, so a replica mounting a Secret
+  would sit pending forever and skew the convergence checks.
+- **`verify.rs`** compares source and target **object by object, field by field**. A per-kind
+  count is satisfied by any object of the right kind, so it cannot see a mutated spec or a
+  dropped status field. What is *not* compared lives in `is_reconciled` — status a controller
+  legitimately re-derives in the target (App placement, Node liveness, Secret holders, Volume
+  attachments, Service endpoints). Everything else must match exactly, notably
+  `Network.status.cidr`, which is why status can't be exempted wholesale.
+
+When you add a **kind**, add it to the corpus — otherwise the drills silently stop covering the
+data model. When you add controller-owned **status**, add it to `is_reconciled` or the drill
+will report convergence as data loss.
 
 ## Invariants a change must not break (the "scale model")
 

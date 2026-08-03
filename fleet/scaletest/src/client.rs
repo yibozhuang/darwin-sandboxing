@@ -140,45 +140,62 @@ pub fn census(snapshot: &[u8]) -> Result<std::collections::BTreeMap<String, usiz
     Ok(out)
 }
 
-/// The same census taken from a LIVE cluster, for comparing against a snapshot's.
-pub fn live_census(cp: &str) -> Result<std::collections::BTreeMap<String, usize>> {
-    census(&take_snapshot(cp)?)
-}
+/// Replay a snapshot into a cluster using the **real `fleet restore` command**.
+///
+/// The drill used to reimplement the restore over HTTP here. A copy drifts from the thing
+/// it stands in for — and did: this copy and the CLI independently grew the same bug, of
+/// silently dropping an object whose kind the client could not resolve. Driving the shipped
+/// binary means the drill can only pass if the command an operator actually runs works.
+///
+/// Returns the command's stdout (the restored/skipped/failed tally).
+pub fn restore_via_cli(
+    bin: &std::path::Path,
+    cp: &str,
+    snapshot: &[u8],
+    migrate: bool,
+) -> Result<String> {
+    let dir = std::env::temp_dir().join(format!("fleet-migrate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    // 0700 on the directory, 0600 on the file — a snapshot is every namespace's objects
+    // with Secrets in sealed form, and `fleet snapshot` writes 0600 for that reason. The
+    // path here is predictable (pid-based) and lands in a world-writable /tmp, so matching
+    // that is not ceremony: the default 0644 would leave it readable by any local user.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let file = dir.join("snapshot.json");
+    std::fs::write(&file, snapshot)?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
 
-/// Replay a snapshot into a cluster, exactly as `fleet restore` does: namespaces and
-/// nodes first, resourceVersion stripped, already-present objects skipped.
-pub fn restore_snapshot(cp: &str, snapshot: &[u8]) -> Result<(usize, usize)> {
-    let a = agent();
-    let v: serde_json::Value = serde_json::from_slice(snapshot)?;
-    let mut objs = v["objects"].as_array().cloned().unwrap_or_default();
-    objs.sort_by_key(|o| match o["kind"].as_str().unwrap_or("") {
-        "Namespace" => 0,
-        "Node" => 1,
-        "Trustee" => 2,
-        _ => 3,
-    });
-    let (mut ok, mut skipped) = (0usize, 0usize);
-    for mut o in objs {
-        let kind = o["kind"].as_str().unwrap_or_default().to_string();
-        let Some(info) = fleet_api::resolve(&kind) else {
-            continue;
-        };
-        let ns = o["metadata"]["namespace"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
-        // The old cluster's Raft index means nothing here.
-        o["metadata"]["resource_version"] = serde_json::json!(0);
-        match a
-            .post(&format!("{cp}/api/v1/{}/{ns}", info.plural))
-            .send_json(o)
-        {
-            Ok(_) => ok += 1,
-            Err(_) => skipped += 1,
-        }
+    let mut cmd = std::process::Command::new(bin);
+    // The CLI loads `~/.fleet/config.toml` into its environment for *client* commands too,
+    // so a developer machine pointed at a real cluster would inject FLEET_CA (making these
+    // plain-HTTP calls dial https) and FLEET_TOKEN (auth the test cluster doesn't expect).
+    // An empty FLEET_HOME means no config is found. `--server` is passed explicitly and
+    // beats the FLEET_SERVER env var, so the restore can only ever reach the test cluster.
+    cmd.env("FLEET_HOME", &dir);
+    cmd.env_remove("FLEET_SERVER");
+    cmd.env_remove("FLEET_TOKEN");
+    cmd.env_remove("FLEET_CA");
+    cmd.arg("--server")
+        .arg(cp)
+        .arg("restore")
+        .arg("--file")
+        .arg(&file)
+        // The snapshot is one this drill just took from its own cluster, which is exactly
+        // the case the flag exists for.
+        .arg("--with-trustees");
+    if migrate {
+        cmd.arg("--migrate");
     }
-    Ok((ok, skipped))
+    let out = cmd.output().context("run `fleet restore`")?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    anyhow::ensure!(
+        out.status.success(),
+        "`fleet restore` failed ({}):\n{stdout}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(stdout.trim().to_string())
 }
 
 /// Create `n` Apps, each with `replicas` (a port so a Service is created too).

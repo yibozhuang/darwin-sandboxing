@@ -40,10 +40,9 @@ pub fn replication() -> usize {
         .unwrap_or(DEFAULT_REPLICATION)
 }
 
-/// The recipient id for a node.
-pub fn node_id(node: &str) -> String {
-    format!("node:{node}")
-}
+/// The recipient id for a node. Re-exported from `fleet_api` so the control plane, the
+/// agent and the CLI all spell it the same way.
+pub use fleet_api::kinds::node_id;
 
 /// One pass. Returns the number of secrets whose holder set changed.
 pub async fn reconcile_holders(st: &ProxyState, live: &crate::liveness::Liveness) -> usize {

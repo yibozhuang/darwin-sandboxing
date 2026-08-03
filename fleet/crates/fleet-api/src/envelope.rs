@@ -405,6 +405,65 @@ mod tests {
         );
     }
 
+    /// **The migration-onto-new-hardware recovery**, at the layer that has to make it work.
+    ///
+    /// A Secret migrates to a new cluster as ciphertext plus wraps addressed to the OLD
+    /// cluster's machines. None of those Enclave keys exist on the new nodes, so no node can
+    /// open it and no node can re-wrap it for another — the holder controller has nothing to
+    /// ask. A trustee is the only way out, because its wrap opens with a key on an operator
+    /// device rather than on a machine that is gone.
+    ///
+    /// This is what `fleet trustee reseed` performs, and the property it depends on: the
+    /// trustee's wrap alone is sufficient to re-establish a node holder from scratch.
+    #[test]
+    fn a_trustee_can_reseed_a_secret_onto_nodes_that_never_held_it() {
+        let old_node = TestRecipient::new();
+        let trustee = TestRecipient::new();
+        let new_node = TestRecipient::new();
+
+        // Sealed in the source cluster, wrapped for a node there and for the trustee.
+        let (mut sealed, dek) = seal(b"connection-string").unwrap();
+        sealed.put_recipient(wrap_dek("node:old-a", &old_node.public, &dek).unwrap());
+        sealed.put_recipient(wrap_dek("trustee:laptop-a", &trustee.public, &dek).unwrap());
+
+        // It arrives on new hardware. The new node holds no wrap at all — this is the
+        // deadlock, and it must be a real one or the test proves nothing.
+        assert!(
+            sealed.recipient("node:new-b").is_none(),
+            "the new node must start with no wrap, or there is no recovery to perform"
+        );
+
+        // Reseed: the trustee unwraps with its own entry and wraps for the new node. The
+        // old node's key is never used — it is gone.
+        let mine = sealed.recipient("trustee:laptop-a").unwrap();
+        let recovered = unwrap_dek(mine, &trustee.ecdh(&mine.eph_pub)).unwrap();
+        sealed.put_recipient(wrap_dek("node:new-b", &new_node.public, &recovered).unwrap());
+
+        // The new node can now open the value, with no help from the source cluster.
+        let entry = sealed.recipient("node:new-b").unwrap();
+        let node_dek = unwrap_dek(entry, &new_node.ecdh(&entry.eph_pub)).unwrap();
+        assert_eq!(open(&sealed, &node_dek).unwrap(), b"connection-string");
+
+        // And the old holder is still listed but irrelevant: recovery did not depend on it.
+        assert!(sealed.holders().contains(&"node:old-a"));
+    }
+
+    /// Without a trustee wrap there is no recovery — the ciphertext is intact and
+    /// permanently unreadable. This is the case `fleet trustee reseed` reports rather than
+    /// papering over, and the reason enrolling a trustee has to happen BEFORE a migration.
+    #[test]
+    fn a_secret_with_no_surviving_holder_cannot_be_reseeded() {
+        let old_node = TestRecipient::new();
+        let stranger = TestRecipient::new();
+        let (mut sealed, dek) = seal(b"unrecoverable").unwrap();
+        sealed.put_recipient(wrap_dek("node:old-a", &old_node.public, &dek).unwrap());
+
+        // A device that was never a recipient cannot open the only wrap there is.
+        let entry = sealed.recipient("node:old-a").unwrap();
+        assert!(unwrap_dek(entry, &stranger.ecdh(&entry.eph_pub)).is_err());
+        assert!(sealed.recipient("trustee:laptop-a").is_none());
+    }
+
     /// Content is bound to its own AAD, so a ciphertext cannot be presented under a
     /// different envelope. Tampering must be detected, not silently decrypted.
     #[test]
