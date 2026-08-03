@@ -550,6 +550,7 @@ impl Client {
         file: &std::path::Path,
         dry_run: bool,
         with_trustees: bool,
+        migrate: bool,
     ) -> anyhow::Result<()> {
         let snap: fleet_server::Snapshot = serde_json::from_slice(&std::fs::read(file)?)?;
         if snap.version != fleet_server::SNAPSHOT_VERSION {
@@ -561,13 +562,15 @@ impl Client {
         }
         // Namespaces first: everything else lands inside one, and creating an App in a
         // namespace that doesn't exist yet would fail for a reason that has nothing to do
-        // with the App.
+        // with the App. ResourceDefinitions come next, because a custom resource is not
+        // routable — here or on the server — until its kind is registered.
         let mut objects = snap.objects;
         objects.sort_by_key(|o| match o.kind.as_str() {
             "Namespace" => 0,
-            "Node" => 1,
-            "Trustee" => 2,
-            _ => 3,
+            "ResourceDefinition" => 1,
+            "Node" => 2,
+            "Trustee" => 3,
+            _ => 4,
         });
         let trustees = objects.iter().filter(|o| o.kind == "Trustee").count();
         if trustees > 0 && !with_trustees {
@@ -579,10 +582,22 @@ impl Client {
                  Pass --with-trustees if this is your own snapshot and you intend to restore them.\n"
             );
         }
-        let (mut ok, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+        let nodes = objects.iter().filter(|o| o.kind == "Node").count();
+        if migrate && nodes > 0 {
+            println!("migration mode: skipping {nodes} Node object(s) — this cluster has its own");
+        }
+        // Two different reasons to not restore something, kept apart: one is this command
+        // choosing not to (a Trustee, or a Node in migration mode), the other is the object
+        // already being there. Reporting them as one number would tell an operator their
+        // Nodes were "already present" in a cluster that had never seen them.
+        let (mut ok, mut present, mut withheld, mut failed) = (0usize, 0usize, 0usize, 0usize);
         for mut o in objects {
             if o.kind == "Trustee" && !with_trustees {
-                skipped += 1;
+                withheld += 1;
+                continue;
+            }
+            if o.kind == "Node" && migrate {
+                withheld += 1;
                 continue;
             }
             if dry_run {
@@ -598,11 +613,28 @@ impl Client {
             } else {
                 o.metadata.namespace.clone()
             };
-            let plural = match fleet_api::resolve(&o.kind) {
+            // A custom kind is unknown to this client until its ResourceDefinition has
+            // been restored *and* the server's (leader-gated) controller has registered
+            // the route — neither of which had happened when `Client::new` synced the
+            // registry against a still-empty cluster. Re-sync before giving up, or every
+            // custom resource in the snapshot is dropped.
+            //
+            // This is a FAILURE, never a skip. Counting it as "skipped" is what let a
+            // restore drop every custom resource in the cluster and still exit 0, telling
+            // the operator their data was recovered.
+            let plural = match fleet_api::resolve(&o.kind).or_else(|| {
+                self.await_kind(&o.kind)
+                    .then(|| fleet_api::resolve(&o.kind))?
+            }) {
                 Some(k) => k.plural,
                 None => {
-                    eprintln!("skipping unknown kind {}", o.kind);
-                    skipped += 1;
+                    eprintln!(
+                        "cannot restore {}/{}: this cluster does not serve the kind {:?}. \
+                         If it is a custom kind, its ResourceDefinition is missing from the \
+                         snapshot or failed to register.",
+                        o.kind, o.metadata.name, o.kind
+                    );
+                    failed += 1;
                     continue;
                 }
             };
@@ -617,7 +649,7 @@ impl Client {
                     // be re-runnable after a partial one.
                     let msg = format!("{e}");
                     if msg.contains("409") {
-                        skipped += 1;
+                        present += 1;
                     } else {
                         eprintln!("restoring {}/{}: {msg}", o.kind, o.metadata.name);
                         failed += 1;
@@ -625,7 +657,10 @@ impl Client {
                 }
             }
         }
-        println!("restored {ok}, skipped {skipped} (already present), failed {failed}");
+        println!(
+            "restored {ok}, {present} already present, {withheld} not restored by request, \
+             failed {failed}"
+        );
         if failed > 0 {
             anyhow::bail!("{failed} object(s) could not be restored");
         }
@@ -661,6 +696,238 @@ impl Client {
             "  its private key never left this machine's Secure Enclave — losing this \
              device loses that recovery path"
         );
+        Ok(())
+    }
+
+    /// Re-wrap every Secret this device can open for the target cluster's nodes.
+    ///
+    /// **This is the recovery path a migration onto new hardware depends on.** Secrets
+    /// migrate as objects — the sealed bytes and their wrap list travel in a snapshot — but
+    /// the wraps address Enclave keys that belong to the *source* cluster's machines. On new
+    /// hardware not one of them exists, so the holder controller finds no live holder to
+    /// re-wrap from and stops (`holder.rs`): the ciphertext is intact and unopenable.
+    ///
+    /// A trustee is the only party that can break that deadlock, because it holds a wrap of
+    /// its own and its private key is on *this* device rather than on a node that is gone.
+    /// So the re-wrap has to run here, client-side: unwrap in this machine's Secure Enclave,
+    /// wrap for each target node's published key, write the result back. The control plane
+    /// relays ciphertext in both directions and learns nothing, exactly as it does for the
+    /// node-to-node path.
+    ///
+    /// Two deliberate constraints:
+    ///
+    /// * The sealed form is read from `/api/v1/snapshot`, not from a `GET` — the normal read
+    ///   path redacts a Secret's spec, so a `GET` returns no wraps to re-wrap from.
+    /// * A target is only ever a `node:<name>` whose key was read from that Node's published
+    ///   `status.secrets_key`. Wrapping for an arbitrary key would make this command the
+    ///   decryption oracle that the agent's `/rewrap` endpoint refuses to be. The residual
+    ///   risk is the same one `verify_recipients` documents: both the node list and its keys
+    ///   come from the control plane, so a CP willing to fabricate a `Node` is not stopped by
+    ///   a check that reads through it. See `fleet/docs/secrets.md`.
+    pub fn reseed_secrets(
+        &self,
+        trustee: &str,
+        key: &dyn fleet_agent::sekey::SecretsKey,
+        holders: usize,
+        dry_run: bool,
+    ) -> anyhow::Result<()> {
+        use fleet_api::envelope;
+        let id = fleet_api::kinds::trustee_id(trustee);
+
+        // Candidate targets: nodes that are ALIVE and publish a secrets key — the same bar
+        // the holder controller applies (`holder.rs`), and it is load-bearing here rather
+        // than tidiness.
+        //
+        // A `Node` object outlives the machine it describes: nothing reaps one, so a
+        // snapshot restored *without* `--migrate` leaves the source cluster's nodes sitting
+        // in the target, each still carrying the `secrets_key` of a machine that has been
+        // decommissioned — possibly the very machines the migration was moving away from.
+        // Wrapping for those would hand every Secret in the cluster to hardware that is
+        // meant to have no access and still physically holds its Enclave key. Reseeding
+        // runs in exactly the situation that produces such objects, so the filter matters.
+        //
+        // Liveness is read from `heartbeat_age_secs`, which the apiserver overlays from its
+        // in-memory feed. That is the field to trust: `status.ready` is stored, so a
+        // restored object can assert it, while a heartbeat cannot be replayed into being.
+        let nodes: List = self
+            .agent
+            .get(&format!("{}/api/v1/nodes", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+        let alive = |n: &Object| {
+            n.status
+                .get("heartbeat_age_secs")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|age| age < fleet_server::scheduler::LEASE_TIMEOUT_SECS)
+        };
+        let targets: Vec<(String, Vec<u8>)> = nodes
+            .items
+            .iter()
+            .filter(|n| alive(n))
+            .filter_map(|n| {
+                let k = n.status.get("secrets_key")?.as_str()?;
+                // Same length bar as `holder::node_secrets_key`: a key that is not an
+                // uncompressed P-256 point cannot be wrapped for, and failing here keeps
+                // one malformed node from aborting an otherwise fine secret.
+                envelope::unb64_raw(k)
+                    .filter(|raw| raw.len() == 65)
+                    .map(|raw| (n.metadata.name.clone(), raw))
+            })
+            .take(holders)
+            .collect();
+        let stale = nodes.items.iter().filter(|n| !alive(n)).count();
+        anyhow::ensure!(
+            !targets.is_empty(),
+            "no LIVE node in this cluster publishes a secrets key, so there is nothing to \
+             safely re-wrap for ({stale} node object(s) are not sending heartbeats). Bring \
+             the target cluster's agents up first."
+        );
+        if stale > 0 {
+            println!(
+                "  ignoring {stale} node object(s) with no current heartbeat — re-wrapping \
+                 for a machine that is gone would hand it every Secret"
+            );
+        }
+
+        // The sealed form, which a GET would have redacted.
+        let snap: fleet_server::Snapshot = self
+            .agent
+            .get(&format!("{}/api/v1/snapshot", self.base))
+            .call()
+            .map_err(nice)?
+            .into_json()?;
+
+        let (mut done, mut already, mut unopenable, mut conflicted) =
+            (0usize, 0usize, 0usize, 0usize);
+        for obj in snap.objects.into_iter().filter(|o| o.kind == "Secret") {
+            let mut spec: fleet_api::kinds::SecretSpec =
+                match serde_json::from_value(obj.spec.clone()) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+            let ns = &obj.metadata.namespace;
+            let name = &obj.metadata.name;
+
+            // Which targets this secret still needs. Every key of one secret shares a
+            // holder set, so the first key answers for all of them.
+            let missing: Vec<&(String, Vec<u8>)> = match spec.data.values().next() {
+                Some(sealed) => {
+                    let held = sealed.holders();
+                    targets
+                        .iter()
+                        .filter(|(n, _)| !held.contains(&fleet_api::kinds::node_id(n).as_str()))
+                        .collect()
+                }
+                None => continue,
+            };
+            if missing.is_empty() {
+                already += 1;
+                continue;
+            }
+            if dry_run {
+                println!("would re-wrap {ns}/{name} for {} node(s)", missing.len());
+                done += 1;
+                continue;
+            }
+
+            // Unwrap every key first and commit only on full success: the holder set is
+            // read from a single key, so a partial re-wrap would advertise a holder that
+            // can open only some of them — a node delivered a secret it cannot fully read.
+            let mut wraps: Vec<(String, Vec<envelope::Recipient>)> = Vec::new();
+            let mut failed = false;
+            for (k, sealed) in &spec.data {
+                let Some(mine) = sealed.recipient(&id) else {
+                    failed = true;
+                    break;
+                };
+                let Some(eph) = envelope::unb64_raw(&mine.eph_pub) else {
+                    failed = true;
+                    break;
+                };
+                // The private half never leaves the Enclave; only the shared secret comes
+                // back, and the data key exists only in this loop.
+                let Ok(shared) = key.ecdh(&eph) else {
+                    failed = true;
+                    break;
+                };
+                let Ok(dek) = envelope::unwrap_dek(mine, &shared) else {
+                    failed = true;
+                    break;
+                };
+                let mut entries = Vec::new();
+                for (node, pubk) in &missing {
+                    match envelope::wrap_dek(&fleet_api::kinds::node_id(node), pubk, &dek) {
+                        Ok(e) => entries.push(e),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    break;
+                }
+                wraps.push((k.clone(), entries));
+            }
+            if failed {
+                // This device holds no usable wrap for it. Say so plainly: without another
+                // trustee that does, the secret cannot be recovered onto these nodes.
+                eprintln!("cannot re-wrap {ns}/{name}: this device holds no wrap it can open");
+                unopenable += 1;
+                continue;
+            }
+
+            for (k, entries) in wraps {
+                if let Some(sealed) = spec.data.get_mut(&k) {
+                    for e in entries {
+                        sealed.put_recipient(e);
+                    }
+                }
+            }
+            let mut out = obj.clone();
+            out.spec = serde_json::to_value(&spec)?;
+            // Keep the snapshot's resourceVersion so this is a compare-and-set, NOT a
+            // blind overwrite. The spec being written was read from a snapshot taken
+            // earlier in this command, and the holder controller adds recipients
+            // concurrently — writing with version 0 would silently drop any wrap it
+            // established in between, leaving a node that had been given the secret unable
+            // to decrypt it. A conflict means the object moved; reseeding is idempotent, so
+            // the honest answer is to say so and let it be re-run.
+            match self
+                .agent
+                .put(&format!("{}/api/v1/secrets/{ns}/{name}", self.base))
+                .send_json(serde_json::to_value(&out)?)
+            {
+                Ok(_) => done += 1,
+                Err(e) if format!("{e}").contains("409") => {
+                    eprintln!(
+                        "{ns}/{name} changed while reseeding; skipped rather than \
+                         overwriting. Re-run to pick it up."
+                    );
+                    conflicted += 1;
+                }
+                Err(e) => return Err(nice(e)),
+            }
+        }
+
+        println!(
+            "re-wrapped {done} secret(s) for {} live node(s); {already} already reachable, \
+             {unopenable} not openable by this device, {conflicted} changed mid-run",
+            targets.len()
+        );
+        // Two different outcomes, kept apart: a conflict is transient and clears on a
+        // re-run, while an unopenable secret means this device is not a recovery path for
+        // it and re-running changes nothing.
+        if conflicted > 0 {
+            anyhow::bail!("{conflicted} secret(s) changed while reseeding — re-run to finish");
+        }
+        if unopenable > 0 {
+            anyhow::bail!(
+                "{unopenable} secret(s) could not be re-wrapped from this device — try \
+                 another trustee; if none can, they are unrecoverable onto these nodes"
+            );
+        }
         Ok(())
     }
 

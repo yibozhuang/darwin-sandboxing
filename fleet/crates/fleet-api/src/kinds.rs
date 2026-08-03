@@ -409,6 +409,13 @@ pub fn trustee_id(name: &str) -> String {
     format!("trustee:{name}")
 }
 
+/// The recipient id for a node. Lives here beside [`trustee_id`] because the id format is
+/// part of the envelope contract, not any one crate's detail: the control plane, the agent
+/// and the CLI all have to spell it the same way or a wrap goes unfound.
+pub fn node_id(node: &str) -> String {
+    format!("node:{node}")
+}
+
 /// The most a single `Config` may carry, in bytes of keys + values.
 ///
 /// Configs live in the Raft log and in every snapshot, replicated to every control

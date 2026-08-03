@@ -133,7 +133,7 @@ fn run(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
 
 /// Load a pf ruleset by piping it to `pfctl -f -` on stdin — no temp file on disk, so there
 /// is no shared-path symlink/TOCTOU window for the root-loaded config.
-fn load_ruleset(ruleset: &str) -> std::io::Result<std::process::ExitStatus> {
+pub(crate) fn load_ruleset(ruleset: &str) -> std::io::Result<std::process::ExitStatus> {
     use std::process::Stdio;
     let mut child = Command::new("pfctl")
         .args(["-f", "-"])

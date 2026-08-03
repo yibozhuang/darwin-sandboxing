@@ -182,9 +182,13 @@ impl NetManager {
         // ruleset. Reloading fully each time is safe (no stale rules).
         let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
         let combined = format!("{base}\n# fleet network isolation\n{}", self.pf_rules());
-        let f = std::env::temp_dir().join("fleet-agent.pf");
-        std::fs::write(&f, combined)?;
-        let _ = run("pfctl", &["-f", &f.to_string_lossy()]);
+        // Piped to `pfctl -f -` on stdin, never staged on disk. This runs as root, so a
+        // fixed path under a world-writable dir (`/tmp/fleet-agent.pf`) was a
+        // symlink/TOCTOU foothold twice over: a local user could pre-plant the path as a
+        // symlink and have root's write clobber an arbitrary file, or swap the contents
+        // between the write and pfctl reading them and have root load their firewall rules.
+        // Same reasoning — and the same helper — as the NetworkPolicy path in `netpolicy`.
+        let _ = crate::netpolicy::load_ruleset(&combined);
         Ok(())
     }
 

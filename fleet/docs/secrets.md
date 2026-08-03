@@ -414,6 +414,64 @@ by construction. Restore is re-runnable: objects that already exist are skipped.
 The scale test exercises this for real (`phase 5`): snapshot a running cluster, destroy
 every control-plane member, stand up a fresh one on different ports and directories,
 restore, and assert every kind came back, the agents re-register, and the scheduler resumes.
+It checks the restored objects **field by field**, against a corpus holding one object of
+every kind — a per-kind count is satisfied by any object of the right kind, so it cannot see
+a spec that came back mutated.
+
+### Migrating to a different cluster
+
+Rebuilding is not the only reason to move data. To move resources onto a **separate cluster
+that is already running with its own nodes**, use `fleet restore --migrate`. It skips the
+snapshot's `Node` objects: those describe machines that did not come along, and restored into
+a live cluster they never heartbeat, so they sit NotReady beside the real nodes forever —
+nothing reaps them. Apps need no such handling, because the scheduler drops placements naming
+nodes it does not have and re-places on its own.
+
+Nothing else about identity moves, and nothing needs to: the target's nodes joined it
+normally and hold certificates from its own CA. The CA/token continuity above is about
+lifting the *same* machines onto a new control plane, which is a different operation.
+
+`phase 6` of the scale test is this migration, run in the opposite order from the recovery
+drill: the source stays up, the target is verified object-for-object, and only then is the
+source retired — and the source is checked to be unchanged by the whole thing.
+
+**Secrets are the limit here.** They migrate as objects, sealed, but a target on new hardware
+has different Enclave keys, so every wrap addresses a node that isn't there. The holder
+controller finds no live holder and stops; the ciphertext is intact and unreadable. Recovering
+it needs a trustee to reseed — see below.
+
+### Reseeding secrets onto new nodes
+
+```sh
+fleet trustee reseed laptop-a          # on the device enrolled as that trustee
+```
+
+The deadlock this breaks: a re-wrap normally goes node → node, driven by the control plane
+asking a current holder (`holder.rs`). On new hardware there is no current holder to ask, and
+the control plane holds no key of its own — by design. A trustee is the only party left,
+because its private key is on an operator device rather than on a machine that is gone.
+
+So the re-wrap runs **client-side**: `reseed` reads the sealed form, unwraps each data key in
+this device's Secure Enclave, wraps it for each target node's published `secrets_key`, and
+writes the result back. The control plane relays opaque blobs in both directions and learns
+nothing, exactly as in the node-to-node path. Two details follow from that:
+
+* It reads the sealed form from `/api/v1/snapshot`, not a `GET` — the normal read path
+  redacts a Secret's spec, so a `GET` returns no wraps to re-wrap from.
+* A target is only ever a `node:<name>` carrying the key that Node published. Wrapping for an
+  arbitrary key would make the command the decryption oracle the agent's `/rewrap` refuses to
+  be. The residual risk is the one described above: both the node list and its keys come from
+  the control plane, so a CP willing to fabricate a `Node` is not stopped by a check that
+  reads through it.
+
+It wraps for `--holders` nodes (default 5) and lets the holder controller spread it from
+there; re-running is safe, since a secret already reachable from a node is skipped. A secret
+this device holds no openable wrap for is **reported and counted**, never silently passed
+over — try another trustee, and if none can open it, it is unrecoverable onto these nodes.
+
+**This only works if a trustee was enrolled before the migration.** That is the whole point of
+enrolling two, in different places: the snapshot and the trustee devices are two independent
+factors, and a snapshot alone is inert.
 
 **Restore skips Trustees unless `--with-trustees`.** Restore is additive, so replaying a
 snapshot into a LIVE cluster would add its trustees to yours — and every Secret created
