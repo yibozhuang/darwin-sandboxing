@@ -193,6 +193,15 @@ enum Cmd {
         /// to your future secrets. Use this only for your own snapshot.
         #[arg(long)]
         with_trustees: bool,
+        /// Migrate into a cluster that has its own nodes, rather than rebuilding the one
+        /// the snapshot came from: skip the snapshot's `Node` objects.
+        ///
+        /// A Node describes a machine that did not come along. Restored into a live
+        /// cluster it never heartbeats, so it sits NotReady forever next to the real
+        /// nodes — nothing reaps it. Apps need no such handling: the scheduler drops
+        /// placements naming nodes it doesn't have and re-places on its own.
+        #[arg(long)]
+        migrate: bool,
     },
     /// List resources of a kind (optionally one by name).
     Get { kind: String, name: Option<String> },
@@ -353,6 +362,28 @@ enum TrusteeAction {
         /// A note for whoever runs a recovery months from now: which machine, whose, where.
         #[arg(long)]
         description: Option<String>,
+    },
+    /// Re-wrap every Secret this device can open for the current cluster's nodes.
+    ///
+    /// This is the recovery step after migrating or rebuilding onto NEW hardware. Secrets
+    /// travel in a snapshot, but their wrapped keys address the old machines' Secure
+    /// Enclaves — on new nodes not one of those keys exists, so nothing in the cluster can
+    /// open them and no node can re-wrap for another. A trustee breaks the deadlock: it
+    /// unwraps here, in this device's Enclave, and re-wraps for the new nodes.
+    ///
+    /// Run it on a device enrolled as a trustee BEFORE the migration. If no enrolled
+    /// trustee survives, the secrets cannot be recovered onto new nodes at all.
+    Reseed {
+        /// The trustee name this device enrolled as (its key is under
+        /// `/var/lib/fleet/trustee`, written by `fleet trustee enroll`).
+        name: String,
+        /// How many of the cluster's nodes to wrap for. The holder controller spreads it
+        /// further from there; this only has to be enough to bootstrap.
+        #[arg(long, default_value = "5")]
+        holders: usize,
+        /// Report what would be re-wrapped and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -1097,13 +1128,43 @@ async fn main() -> Result<()> {
                 println!("Enclave operation per secret (~4.4ms each), so it can take minutes.");
                 Client::new(&cli.server).enroll_trustee(&name, &pubk, description.as_deref())?;
             }
+            TrusteeAction::Reseed {
+                name,
+                holders,
+                dry_run,
+            } => {
+                // Load, never create: `load_or_create` would silently mint a FRESH key for
+                // a name that has no key on this device, and reseeding with it would wrap
+                // every secret to a key that can open none of them — the failure would
+                // surface as unreadable secrets on the new nodes, long after the operator
+                // was told the recovery succeeded.
+                let path = fleet_agent::sekey::default_key_path()
+                    .parent()
+                    .unwrap_or(std::path::Path::new("/var/lib/fleet"))
+                    .join("trustee")
+                    .join(format!("{name}.key"));
+                anyhow::ensure!(
+                    path.exists(),
+                    "no trustee key for {name:?} on this device ({}). Reseeding needs the \
+                     device that enrolled as that trustee — its private key never left it.",
+                    path.display()
+                );
+                let key = fleet_agent::sekey::EnclaveKey::load_or_create(&path)
+                    .context("loading this device's trustee key (is fleet-sekeyd installed?)")?;
+                println!(
+                    "re-wrapping from {name}: one Enclave operation per secret per node \
+                     (~4.4ms each, serialized), so this can take minutes."
+                );
+                Client::new(&cli.server).reseed_secrets(&name, &key, holders, dry_run)?;
+            }
         },
         Cmd::Snapshot { out } => Client::new(&cli.server).snapshot(&out)?,
         Cmd::Restore {
             file,
             dry_run,
             with_trustees,
-        } => Client::new(&cli.server).restore(&file, dry_run, with_trustees)?,
+            migrate,
+        } => Client::new(&cli.server).restore(&file, dry_run, with_trustees, migrate)?,
         Cmd::Get { kind, name } => {
             Client::new(&cli.server).get(&kind, name.as_deref(), &cli.namespace)?
         }

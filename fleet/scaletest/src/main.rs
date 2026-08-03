@@ -11,9 +11,11 @@
 //! real `fleet server` processes, so we exercise the actual binary + Raft.
 
 mod client;
+mod corpus;
 mod cp;
 mod fleet_bin;
 mod sim;
+mod verify;
 
 use anyhow::Result;
 use clap::Parser;
@@ -143,6 +145,11 @@ async fn run(args: Args) -> Result<()> {
         t.elapsed()
     );
     anyhow::ensure!(placed >= want, "not all replicas were scheduled");
+
+    // One object of every kind, so the recovery drills below are checked against the whole
+    // data model rather than the two kinds the ramp happens to produce.
+    let seeded = corpus::seed(&cp).await?;
+    println!("seeded a {seeded}-object fidelity corpus (one of every kind)");
     client::snapshot(&cp).await;
 
     // -- phase 4: day-2 operations -------------------------------------------------
@@ -153,6 +160,9 @@ async fn run(args: Args) -> Result<()> {
 
     // -- phase 5: disaster recovery ------------------------------------------------
     let cluster = phase_restore_drill(&bin, cluster, &mut fleet, &args).await?;
+
+    // -- phase 6: migration --------------------------------------------------------
+    let cluster = phase_migration(&bin, cluster, &mut fleet, &args).await?;
     let cp = cluster.leader().to_string();
 
     // -- report --------------------------------------------------------------------
@@ -218,23 +228,26 @@ async fn phase_restore_drill(
     );
 
     let t = Instant::now();
-    let (ok, skipped) = client::restore_snapshot(&new_cp, &snapshot)?;
-    println!(
-        "restored {ok} objects ({skipped} already present) in {:?}",
-        t.elapsed()
+    let out = client::restore_via_cli(bin, &new_cp, &snapshot, false)?;
+    println!("  fleet restore: {out} in {:?}", t.elapsed());
+    anyhow::ensure!(
+        corpus::await_kind(&new_cp, corpus::CUSTOM_PLURAL).await,
+        "the rebuilt cluster never registered the custom kind"
     );
 
-    // Every kind must come back, not merely the same total: a count alone would hide a
-    // whole kind vanishing while another gained objects.
-    let after = client::live_census(&new_cp)?;
-    for (kind, n) in &before {
-        let got = after.get(kind).copied().unwrap_or(0);
-        anyhow::ensure!(
-            got >= *n,
-            "kind {kind}: {n} objects before, {got} after the restore"
-        );
-    }
-    println!("census matches: {after:?}");
+    // Object for object, field by field — not a per-kind count. A count is satisfied by
+    // any object of the right kind, so it cannot see a spec that came back mutated, and it
+    // reads one object silently replacing another as a pass. Nodes are compared here
+    // (unlike the migration phase): this cluster is a rebuild of the one the snapshot came
+    // from, so its node records are supposed to return.
+    let after = client::take_snapshot(&new_cp)?;
+    let report = verify::compare(&snapshot, &after, &[])?;
+    verify::print(&report);
+    anyhow::ensure!(
+        report.ok(),
+        "the restore lost data: {} finding(s)",
+        report.findings.len()
+    );
 
     // The agents are still running against the OLD address; point them at the new one and
     // confirm the cluster re-forms — nodes re-register, and the scheduler places again.
@@ -254,6 +267,109 @@ async fn phase_restore_drill(
         "the restored control plane did not resume scheduling"
     );
     Ok(fresh)
+}
+
+/// **Migration**: move one cluster's resources onto a second, independent cluster that is
+/// already running with its own nodes, then retire the source.
+///
+/// This runs in the opposite order from the recovery drill above, and that is the point.
+/// Disaster recovery destroys first and restores into the wreckage because it has no
+/// choice. A migration verifies first and destroys last — so the source is still serving
+/// while the target fills up, which is also the only way to check that filling the target
+/// does not disturb the source.
+///
+/// The check is object-for-object and field-by-field (see `verify`), not a per-kind count:
+/// a count is satisfied by any object of the right kind, so it cannot see a spec that came
+/// back mutated or a status field that was dropped.
+async fn phase_migration(
+    bin: &std::path::Path,
+    source: cp::Cluster,
+    fleet: &mut sim::Fleet,
+    args: &Args,
+) -> Result<cp::Cluster> {
+    hr("phase 6: migration (live source -> fresh cluster with its own nodes)");
+    let source_cp = source.leader().to_string();
+
+    // Snapshot while the source is whole — before the agents leave, so the corpus is
+    // captured with everything the running cluster had.
+    let t = Instant::now();
+    let snapshot = client::take_snapshot(&source_cp)?;
+    verify::excluded_kinds_absent(&snapshot)?;
+    println!(
+        "snapshot: {} bytes, {:?} in {:?}",
+        snapshot.len(),
+        client::census(&snapshot)?,
+        t.elapsed()
+    );
+
+    // The target: a second cluster sharing nothing with the source, and — unlike the
+    // recovery drill — one that already has its own fleet before any data arrives. That is
+    // what makes this a migration rather than a rebuild, and it is why the snapshot's Node
+    // objects must not be replayed into it.
+    let t = Instant::now();
+    let target = cp::Cluster::start(bin, args.cp_nodes, args.cp_learners).await?;
+    let target_cp = target.leader().to_string();
+    anyhow::ensure!(
+        target_cp != source_cp,
+        "the drill is meaningless if the target reuses the source's address"
+    );
+    fleet.repoint(&target_cp, target.read_urls()).await;
+    let ready = client::wait_ready_nodes(&target_cp, args.nodes, Duration::from_secs(180)).await;
+    println!(
+        "target cluster at {target_cp} with {ready}/{} of its own nodes in {:?}",
+        args.nodes,
+        t.elapsed()
+    );
+    anyhow::ensure!(
+        ready >= args.nodes * 99 / 100,
+        "the target cluster never got its own fleet, so there is nothing to migrate onto"
+    );
+
+    // Migrate, through the real CLI.
+    let t = Instant::now();
+    let out = client::restore_via_cli(bin, &target_cp, &snapshot, true)?;
+    println!("  fleet restore --migrate: {out} in {:?}", t.elapsed());
+    anyhow::ensure!(
+        corpus::await_kind(&target_cp, corpus::CUSTOM_PLURAL).await,
+        "the target never registered the custom kind, so its instances cannot have landed"
+    );
+
+    // The verification the whole phase exists for.
+    let migrated = client::take_snapshot(&target_cp)?;
+    let report = verify::compare(&snapshot, &migrated, &["Node"])?;
+    verify::print(&report);
+    anyhow::ensure!(
+        report.ok(),
+        "the migration lost data: {} finding(s)",
+        report.findings.len()
+    );
+
+    // The source must be untouched by all of that. Its App placements and Node status have
+    // moved on (the agents left), which is why those are exempt — everything else must be
+    // exactly as it was.
+    let after = client::take_snapshot(&source_cp)?;
+    let undisturbed = verify::compare(&snapshot, &after, &["Node"])?;
+    anyhow::ensure!(
+        undisturbed.ok(),
+        "migrating changed the SOURCE cluster: {} finding(s), first: {}",
+        undisturbed.findings.len(),
+        undisturbed.findings[0]
+    );
+    println!("  source cluster still serving and unchanged");
+
+    // The workloads have to actually run on the target, not merely exist as objects.
+    let want = args.apps as u32 * args.replicas;
+    let placed = client::wait_placed(&target_cp, want, Duration::from_secs(400)).await;
+    println!("  {placed}/{want} replicas running on the target");
+    anyhow::ensure!(
+        placed >= want,
+        "the target did not schedule the migrated apps"
+    );
+
+    // Only now is the source retired — the cutover a migration actually is.
+    println!("retiring the source cluster");
+    source.destroy();
+    Ok(target)
 }
 
 /// Drain a fraction of nodes and verify their replicas reschedule elsewhere.

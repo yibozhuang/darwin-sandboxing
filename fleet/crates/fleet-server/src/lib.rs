@@ -123,7 +123,36 @@ struct Heartbeat {
 }
 
 /// Record a node heartbeat in memory (never the durable store).
-async fn heartbeat(State(st): State<ApiState>, Json(hb): Json<Heartbeat>) -> impl IntoResponse {
+///
+/// **The node name is authorized against the client certificate when there is one**, the
+/// same rule `deliver_secret` states: identity comes from the certificate, never from the
+/// body, so a node cannot act as another node.
+///
+/// A heartbeat is what makes a Node *live*, and liveness is a security decision, not just a
+/// status field: the holder controller re-wraps every Secret for any live node publishing a
+/// `secrets_key`, and `fleet trustee reseed` picks its targets the same way. Taking the name
+/// from the body unchecked let any holder of a node token make an arbitrary name live —
+/// including a Node object it had written itself — and so collect wraps of every Secret in
+/// the cluster.
+///
+/// With no client certificate the behaviour is unchanged, matching how `decide_as` already
+/// treats a bare node token: it proves "a node", not "which node". That is a deliberate,
+/// documented posture for token-only clusters — this closes the gap for clusters running
+/// mTLS, where the identity is actually available and was simply not being consulted.
+async fn heartbeat(
+    State(st): State<ApiState>,
+    peer: Option<axum::extract::Extension<crate::peercert::PeerIdentity>>,
+    Json(hb): Json<Heartbeat>,
+) -> impl IntoResponse {
+    if let Some(axum::extract::Extension(crate::peercert::PeerIdentity(me))) = peer {
+        if me != hb.node {
+            tracing::warn!(
+                claimed = %hb.node, identity = %me,
+                "refusing a heartbeat for another node's name"
+            );
+            return StatusCode::FORBIDDEN;
+        }
+    }
     st.liveness
         .record(&hb.node, hb.sandbox_count, hb.sandbox_ips, hb.ready);
     StatusCode::OK
@@ -617,9 +646,72 @@ fn redact_for_read(mut o: Object) -> Object {
     o
 }
 
+/// A node's published secrets key decides who receives a wrapped copy of **every** Secret:
+/// the holder controller re-wraps for any live node carrying one, and `fleet trustee reseed`
+/// picks its targets the same way. Accept it only from a caller whose client certificate
+/// proves it *is* that node.
+///
+/// Without this, one node token reaches every secret in the cluster. A collection
+/// `POST /api/v1/nodes` carries the name in the body, not the path, so the RBAC layer's
+/// per-node scoping cannot bind it (`node_name_of` returns `None` there — by design). The
+/// caller writes a Node it invented, publishes a key it holds, makes the name live, and the
+/// holder controller does the rest on its own.
+///
+/// The key is **dropped rather than the write refused**, because that is the existing
+/// meaning of a node without one: "simply ineligible to hold Secrets" (see the agent's
+/// registration). And it costs nothing real — `deliver_secret` already requires a client
+/// certificate, so a node that cannot present one could never be delivered a secret to
+/// begin with. A token-only cluster is therefore no worse off than it already was.
+fn guard_secrets_key(obj: &mut Object, peer: Option<&str>) {
+    if obj.kind != "Node" {
+        return;
+    }
+    // ANY non-null value counts as a claim, not just a well-formed string. Checking for a
+    // non-empty string would let `secrets_key: 42` or `secrets_key: {}` past the guard and
+    // into the store — inert today, because every consumer reads it with `as_str()`, but
+    // that is a property of the readers, not of what was stored. The guard should not
+    // depend on every present and future reader rejecting the same shapes.
+    //
+    // `null` is not a claim: the agent sends it verbatim for a node that has no key
+    // (`secrets_key.map(b64)` on a `None`).
+    let claims_key = obj.status.get("secrets_key").is_some_and(|v| !v.is_null());
+    if !claims_key || peer == Some(obj.metadata.name.as_str()) {
+        return;
+    }
+    tracing::warn!(
+        node = %obj.metadata.name,
+        identity = peer.unwrap_or("<none>"),
+        "dropping a secrets_key published without a client certificate proving that node; \
+         it will not be eligible to hold Secrets"
+    );
+    if let Some(m) = obj.status.as_object_mut() {
+        m.remove("secrets_key");
+    }
+}
+
 fn with_liveness(mut o: Object, live: &liveness::Liveness) -> Object {
     if o.kind == "Node" {
-        if let Some(b) = live.beat(&o.metadata.name) {
+        let Some(b) = live.beat(&o.metadata.name) else {
+            // No heartbeat: strip any STORED age, so this field is only ever derived from
+            // the in-memory feed. It is otherwise forgeable, because a Node's status is
+            // carried verbatim by `fleet restore` — a crafted snapshot could ship
+            // `heartbeat_age_secs: 0` on a node that does not exist and, with nothing to
+            // overwrite it, every client reading this endpoint would see a live node.
+            //
+            // That matters beyond cosmetics: `fleet trustee reseed` picks re-wrap targets
+            // by this field, so a forged one would have it wrap every Secret in the cluster
+            // for a key the attacker supplied. Server-side controllers were never exposed —
+            // they consult `Liveness` directly — but a client has no other way to ask, so
+            // the answer it is given has to be the real one.
+            //
+            // Only the derived age is stripped. The stored `heartbeat` timestamp stays: the
+            // scheduler uses it deliberately as the registration→first-beat fallback.
+            if let Some(m) = o.status.as_object_mut() {
+                m.remove("heartbeat_age_secs");
+            }
+            return o;
+        };
+        {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -1118,6 +1210,7 @@ async fn create(
     Path(plural): Path<String>,
     Query(q): Query<ListQuery>,
     tenant: Option<axum::extract::Extension<TenantScoped>>,
+    peer: Option<axum::extract::Extension<crate::peercert::PeerIdentity>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
@@ -1139,6 +1232,7 @@ async fn create(
     if !obj.metadata.namespace.is_empty() {
         check_name("metadata.namespace", &obj.metadata.namespace)?;
     }
+    guard_secrets_key(&mut obj, peer.as_ref().map(|p| p.0 .0.as_str()));
     validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -1164,6 +1258,7 @@ async fn create_ns(
     State(st): State<ApiState>,
     Path((plural, namespace)): Path<(String, String)>,
     tenant: Option<axum::extract::Extension<TenantScoped>>,
+    peer: Option<axum::extract::Extension<crate::peercert::PeerIdentity>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
@@ -1172,6 +1267,7 @@ async fn create_ns(
     check_name("namespace", &namespace)?;
     obj.metadata.namespace = namespace;
     check_name("metadata.name", &obj.metadata.name)?;
+    guard_secrets_key(&mut obj, peer.as_ref().map(|p| p.0 .0.as_str()));
     validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -1420,6 +1516,7 @@ async fn update(
     State(st): State<ApiState>,
     Path((plural, namespace, name)): Path<(String, String, String)>,
     tenant: Option<axum::extract::Extension<TenantScoped>>,
+    peer: Option<axum::extract::Extension<crate::peercert::PeerIdentity>>,
     Json(mut obj): Json<Object>,
 ) -> Result<impl IntoResponse, ApiError> {
     let kind = kind_of(&plural)?;
@@ -1431,6 +1528,7 @@ async fn update(
     check_name("name", &name)?;
     obj.metadata.namespace = namespace;
     obj.metadata.name = name;
+    guard_secrets_key(&mut obj, peer.as_ref().map(|p| p.0 .0.as_str()));
     validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let updated = st.store.update(obj).await.map_err(err)?;
     Ok(Json(updated))
@@ -3048,6 +3146,167 @@ mod tests {
     /// A stored Node's `status.heartbeat` is its *registration* time, not a heartbeat —
     /// heartbeats never reach the store. Reading it as liveness reported healthy nodes as
     /// minutes stale. The live age must come from the in-memory feed, at read time.
+    /// The full ghost-node chain, cut at the point where a fake node becomes a secret
+    /// recipient.
+    ///
+    /// A node token may write Node objects, and a collection `POST /api/v1/nodes` carries
+    /// the name in the BODY — so the RBAC layer's per-node scoping cannot bind it even under
+    /// mTLS. The attacker therefore invents a node and publishes a key it holds; the holder
+    /// controller then re-wraps every Secret in the cluster for it. The key must be refused
+    /// unless a certificate proves the caller is that node.
+    #[test]
+    fn a_secrets_key_is_only_accepted_from_the_node_it_belongs_to() {
+        let node_with_key = |name: &str| {
+            let mut o = Object::new("Node", name);
+            o.status = serde_json::json!({ "ready": true, "secrets_key": "QUJD" });
+            o
+        };
+        let key_of = |o: &Object| {
+            o.status
+                .get("secrets_key")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        };
+
+        // The legitimate case: alpha's own certificate, alpha's own key.
+        let mut mine = node_with_key("alpha");
+        guard_secrets_key(&mut mine, Some("alpha"));
+        assert_eq!(key_of(&mine).as_deref(), Some("QUJD"));
+
+        // The attack: a valid node credential publishing a key under a name it invented.
+        let mut ghost = node_with_key("ghost");
+        guard_secrets_key(&mut ghost, Some("alpha"));
+        assert!(
+            key_of(&ghost).is_none(),
+            "a node must not publish a secrets key under another node's name"
+        );
+
+        // Token-only cluster: nothing proves which node this is, so no key is accepted.
+        // Costs nothing real — secret DELIVERY already requires a client certificate.
+        let mut anon = node_with_key("alpha");
+        guard_secrets_key(&mut anon, None);
+        assert!(key_of(&anon).is_none());
+
+        // A node that publishes no key is untouched, and non-Nodes are never inspected.
+        let mut plain = Object::new("Node", "alpha");
+        plain.status = serde_json::json!({ "ready": true });
+        guard_secrets_key(&mut plain, None);
+        assert_eq!(
+            plain.status.get("ready").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // An explicit null is what the agent sends for a node with no key — not a claim, so
+        // it passes through rather than being treated as an attempt.
+        let mut none = Object::new("Node", "alpha");
+        none.status = serde_json::json!({ "secrets_key": serde_json::Value::Null });
+        guard_secrets_key(&mut none, None);
+        assert!(none.status.get("secrets_key").is_some_and(|v| v.is_null()));
+
+        // A key of the wrong TYPE is still a claim. Consumers happen to read this with
+        // `as_str()` and would ignore a number — but the guard must not lean on that, or it
+        // holds only for as long as every reader keeps rejecting the same shapes.
+        for odd in [
+            serde_json::json!(42),
+            serde_json::json!({ "k": "v" }),
+            serde_json::json!(["QUJD"]),
+            serde_json::json!(""),
+        ] {
+            let mut o = Object::new("Node", "ghost");
+            o.status = serde_json::json!({ "secrets_key": odd });
+            guard_secrets_key(&mut o, Some("alpha"));
+            assert!(
+                o.status.get("secrets_key").is_none(),
+                "a non-string secrets_key must not slip past the identity check"
+            );
+        }
+    }
+
+    /// A heartbeat is what makes a node *live*, and the holder controller re-wraps every
+    /// Secret for any live node that publishes a `secrets_key`. So "which node is this?"
+    /// must come from the certificate, not the body — otherwise one node's credential can
+    /// animate any name, including a Node object it wrote itself.
+    #[tokio::test]
+    async fn a_heartbeat_cannot_claim_another_nodes_name() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let live = liveness::Liveness::default();
+        let router = router_with(Arc::new(MemoryStore::new()), live.clone());
+        let beat = |as_node: &str, claim: &str| {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/heartbeat")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "node": claim, "sandbox_count": 0 }).to_string(),
+                ))
+                .unwrap();
+            req.extensions_mut()
+                .insert(crate::peercert::PeerIdentity(as_node.to_string()));
+            router.clone().oneshot(req)
+        };
+
+        // alpha beating as itself is fine...
+        assert_eq!(
+            beat("alpha", "alpha").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(live.fresh("alpha", 15));
+
+        // ...but alpha may not animate "ghost", which is the primitive that would hand it
+        // every Secret in the cluster once the holder controller sees a live node.
+        assert_eq!(
+            beat("alpha", "ghost").await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            !live.fresh("ghost", 15),
+            "a refused heartbeat must not have recorded liveness"
+        );
+    }
+
+    /// A Node's status is carried verbatim by `fleet restore`, so a snapshot can assert
+    /// anything it likes about liveness. The read overlay must therefore be authoritative in
+    /// BOTH directions: it sets the age from the live feed, and strips a stored one when
+    /// there is no feed to set it from.
+    ///
+    /// Without the strip, a crafted snapshot ships a node that does not exist carrying
+    /// `heartbeat_age_secs: 0`, nothing overwrites it, and every client reading the API sees
+    /// a live node. `fleet trustee reseed` chooses its re-wrap targets by exactly this
+    /// field — so it would wrap every Secret in the cluster for whatever key that fake node
+    /// published.
+    #[tokio::test]
+    async fn a_forged_heartbeat_age_cannot_survive_a_read() {
+        let live = liveness::Liveness::default();
+        let mut node = Object::new("Node", "ghost");
+        node.status = serde_json::json!({
+            "ready": true,
+            "heartbeat_age_secs": 0,
+            "secrets_key": "an-attacker-supplied-key",
+        });
+
+        let read = with_liveness(node.clone(), &live);
+        assert!(
+            read.status.get("heartbeat_age_secs").is_none(),
+            "a stored heartbeat age must be stripped for a node with no live beat, or it \
+             is a forgeable liveness claim"
+        );
+
+        // The same object once it genuinely beats: the age is real and derived.
+        live.record("ghost", 0, Default::default(), Default::default());
+        let beating = with_liveness(node, &live);
+        assert!(
+            beating
+                .status
+                .get("heartbeat_age_secs")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|age| age < 5),
+            "a node that just beat must report a fresh, derived age"
+        );
+    }
+
     #[tokio::test]
     async fn node_reads_carry_the_live_heartbeat_not_the_registration_time() {
         let live = liveness::Liveness::default();
