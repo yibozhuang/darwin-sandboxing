@@ -14,6 +14,20 @@ import { FilterInput, PageHeader, StreamBadge } from "@/components/page";
 import { IconApps } from "@/components/icons";
 import { Card, Mono, Pill, formatBytes, formatCores } from "@/components/ui";
 
+/**
+ * A measured figure over the reservation it should not be confused with. An em dash
+ * means unmeasured — an agent that does not sample, or a sandbox that is not running —
+ * which is never the same claim as zero.
+ */
+function Usage({ measured, reserved }: { measured: string | null; reserved: string | null }) {
+  return (
+    <>
+      <div className={measured ? "" : "text-muted"}>{measured ?? "—"}</div>
+      {reserved && <div className="text-xs text-muted">{reserved}</div>}
+    </>
+  );
+}
+
 export function Replicas() {
   const { items, isPending, error, stream } = useWatchedList("apps");
   const [params, setParams] = useSearchParams();
@@ -70,19 +84,42 @@ export function Replicas() {
       ),
     },
     { key: "image", header: "Image", render: (r) => <Mono>{r.image}</Mono> },
+    // Measured first, reserved beneath it. This is the one view where the distinction is
+    // unavoidable: a replica reserving nothing and a replica doing nothing look identical
+    // if only the reservation is shown, and they are opposite situations.
     {
       key: "cpu",
       header: "CPU",
-      width: "6rem",
+      width: "7rem",
       numeric: true,
-      render: (r) => (r.cpu ? formatCores(r.cpu) : <span className="text-muted">not set</span>),
+      render: (r) => (
+        <Usage
+          measured={r.usage && r.usage.cpu_percent != null ? formatCores(r.usage.cpu_percent / 100) : null}
+          reserved={r.cpu ? `${formatCores(r.cpu)} reserved` : null}
+        />
+      ),
     },
     {
       key: "mem",
       header: "Memory",
-      width: "7rem",
+      width: "8rem",
       numeric: true,
-      render: (r) => (r.memory ? formatBytes(r.memory) : <span className="text-muted">not set</span>),
+      render: (r) => (
+        <Usage
+          measured={r.usage ? formatBytes(r.usage.memory_bytes) : null}
+          reserved={r.memory ? `${formatBytes(r.memory)} reserved` : null}
+        />
+      ),
+    },
+    {
+      key: "procs",
+      header: "Procs",
+      width: "5rem",
+      numeric: true,
+      // A sandbox is a process tree, not a process. Seeing the count is how a workload
+      // that is forking hard becomes visible before it exhausts the machine.
+      render: (r) =>
+        r.usage ? <span>{r.usage.processes}</span> : <span className="text-muted">—</span>,
     },
     {
       key: "app-health",
@@ -150,7 +187,11 @@ export function Replicas() {
       <p className="px-1 text-xs text-muted">
         Derived from each App&apos;s placement map — fleet has no per-replica object, which
         is what keeps object count tied to apps rather than sandboxes. Readiness is
-        reported per App, so it is shown per App here rather than guessed per replica.
+        reported per App, so it is shown per App here rather than guessed per replica. CPU
+        and memory are <strong className="font-medium">measured</strong> — sampled from
+        each sandbox&apos;s process group by its node&apos;s agent — with whatever the App
+        reserves shown beneath. An em dash means nothing measured that replica, which is
+        not the same as an idle one.
       </p>
     </div>
   );

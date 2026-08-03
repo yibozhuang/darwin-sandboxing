@@ -25,6 +25,8 @@ fn schemas() -> Value {
     gen.subschema_for::<fleet_api::kinds::NodeSpec>();
     gen.subschema_for::<fleet_api::kinds::NodeStatus>();
     gen.subschema_for::<crate::summary::Summary>();
+    gen.subschema_for::<fleet_api::kinds::NodeUsage>();
+    gen.subschema_for::<fleet_api::kinds::SandboxUsage>();
     serde_json::to_value(gen.definitions()).unwrap()
 }
 

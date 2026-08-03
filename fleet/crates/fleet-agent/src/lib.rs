@@ -23,6 +23,7 @@ mod netpolicy;
 pub mod overlay;
 mod remote;
 mod sandbox_ip;
+pub mod usage;
 pub mod utun;
 pub use keg_runtime::KegRuntime;
 pub use logserver::{serve_logs, NodeTls};
@@ -137,6 +138,15 @@ pub trait Runtime: Send + Sync {
     async fn list(&self) -> Vec<Running>;
     async fn start(&self, spec: &SandboxSpec) -> anyhow::Result<()>;
     async fn stop(&self, name: &str) -> anyhow::Result<()>;
+
+    /// What each sandbox is currently consuming, keyed by sandbox name.
+    ///
+    /// Defaults to empty: a runtime that cannot measure (a mock, an embedder's stub)
+    /// reports nothing rather than zeros, and "nothing measured" stays distinguishable
+    /// from "measured as idle" all the way to the dashboard.
+    async fn usage(&self) -> BTreeMap<String, crate::usage::SandboxUsage> {
+        BTreeMap::new()
+    }
 
     /// Garbage-collect: remove every sandbox this runtime manages that is NOT in `keep`
     /// — moved/removed replicas AND stale *dead* records left by crashes or deleted Apps.
@@ -1301,10 +1311,29 @@ pub async fn reconcile(
     Ok(actions)
 }
 
-/// How the run loop reports this node's liveness each tick: node name, sandbox count,
-/// and the sandbox -> overlay-IP map (for building service endpoints). A remote agent
-/// POSTs `/heartbeat`; an in-process agent records to the CP's in-memory liveness.
-pub type Heartbeat = Arc<dyn Fn(String, u64, BTreeMap<String, String>, Vec<String>) + Send + Sync>;
+/// What a node reports each tick.
+///
+/// A struct rather than positional arguments: this has grown from two fields to five, and
+/// every one of them is optional-ish state that a future field would sit beside. All of
+/// it is **in-memory on the control plane and never written to the store** — heartbeats
+/// are the highest-churn thing in the cluster, and per-tick durable writes are exactly
+/// what the scale model exists to prevent.
+#[derive(Debug, Clone, Default)]
+pub struct Beat {
+    pub node: String,
+    pub sandbox_count: u64,
+    /// sandbox name -> overlay IP, so the service controller can build endpoints.
+    pub sandbox_ips: BTreeMap<String, String>,
+    /// Replicas passing their health check.
+    pub ready: Vec<String>,
+    /// What each sandbox is consuming right now. Bounded by sandboxes-per-node, the
+    /// same bound `sandbox_ips` already carries.
+    pub usage: BTreeMap<String, crate::usage::SandboxUsage>,
+}
+
+/// How the run loop reports [`Beat`]. A remote agent POSTs `/heartbeat`; an in-process
+/// agent records straight into the control plane's in-memory liveness.
+pub type Heartbeat = Arc<dyn Fn(Beat) + Send + Sync>;
 
 /// Aborts a background task when dropped — used to tie the heartbeat task's lifetime to
 /// the agent's `run` future (dropped on normal exit or on abort).
@@ -1369,9 +1398,21 @@ pub async fn run(
             loop {
                 tick.tick().await;
                 let count = rt.list().await.len() as u64;
+                // Sampled on the heartbeat's own task, not the reconcile's: measuring is
+                // a per-sandbox walk of the process table, and it must never be able to
+                // delay the signal that keeps this node marked ready.
+                let usage = rt.usage().await;
                 let (ips, ready) = snap.lock().unwrap().clone();
                 let (hb, n) = (hb.clone(), node.clone());
-                tokio::task::spawn_blocking(move || hb(n, count, ips, ready));
+                tokio::task::spawn_blocking(move || {
+                    hb(Beat {
+                        node: n,
+                        sandbox_count: count,
+                        sandbox_ips: ips,
+                        ready,
+                        usage,
+                    })
+                });
             }
         }))
     };

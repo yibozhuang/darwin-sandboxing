@@ -164,7 +164,8 @@ fn spawn_agent(leader: &str, read_url: &str, idx: usize, resync: u64) -> JoinHan
         let rt: Arc<dyn Runtime> = Arc::new(MockRuntime::default());
         let hb_agent = http;
         let hb_url = format!("{leader}/heartbeat");
-        let hb: Heartbeat = Arc::new(move |node: String, count: u64, ips, ready: Vec<String>| {
+        let hb: Heartbeat = Arc::new(move |b: fleet_agent::Beat| {
+            let (node, count, ips, ready) = (b.node, b.sandbox_count, b.sandbox_ips, b.ready);
             let _ = hb_agent.post(&hb_url).send_json(serde_json::json!({
                 "node": node, "sandbox_count": count, "sandbox_ips": ips, "ready": ready,
             }));

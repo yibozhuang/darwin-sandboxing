@@ -529,6 +529,10 @@ pub struct NodeStatus {
     /// — computing it costs a scan of every App's placement map.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocated: Option<Allocation>,
+    /// What this node's sandboxes are actually consuming, as its agent last reported.
+    /// Absent when the agent does not measure — which must not be read as idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<NodeUsage>,
 }
 
 /// A Node's spec: the operator-set scheduling switches behind `fleet cordon`/`drain`.
@@ -549,6 +553,49 @@ pub struct Allocation {
     pub memory_bytes: u64,
 }
 
+/// What a node's sandboxes are MEASURED to be using, as opposed to what their Apps
+/// reserved.
+///
+/// The distinction is the whole point: `Allocation` is arithmetic over App specs, and an
+/// App that declares no `resources` contributes nothing to it however hard it works. This
+/// is the other number — sampled from the process groups by the node's agent and reported
+/// on its heartbeat, so it lives in memory on the control plane and is folded into a
+/// Node's status on read, never stored.
+///
+/// Lives here, beside the status it appears in, so the control plane and the generated
+/// API types cannot disagree about its shape.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct NodeUsage {
+    /// Percent of ONE core, summed across the node's sandboxes: 250.0 is two and a half
+    /// cores' worth of work, on a machine that may have far more.
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+    /// How many sandboxes contributed a CPU figure. A sandbox seen only once has no rate
+    /// yet, so this can be lower than the sandbox count without anything being wrong.
+    #[serde(default)]
+    pub sampled: u32,
+}
+
+/// What one sandbox is consuming, as its node last reported it.
+///
+/// The per-replica counterpart to [`NodeUsage`]: the node figure is this summed over the
+/// sandboxes on a machine, so a caller can go from "this node is busy" to "and it is this
+/// replica doing it" without a second round trip.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct SandboxUsage {
+    /// Percent of ONE core (250.0 = two and a half cores busy). Absent until the agent
+    /// has two samples to measure a rate between — CPU time is cumulative, so a sandbox
+    /// seen once has no rate yet. Absent is **not** zero: a replica that has just started
+    /// and is pegging a core is exactly where a wrong 0% misleads most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    /// Physical footprint summed over the sandbox's process group.
+    pub memory_bytes: u64,
+    /// Live processes in that group.
+    #[serde(default)]
+    pub processes: u32,
+}
+
 /// An App's observed state, written by the scheduler.
 ///
 /// `replicas` is desired, `scheduledReplicas` is what the scheduler placed, and
@@ -567,4 +614,15 @@ pub struct AppStatus {
     /// App is how placement stays off the object count — there is no per-sandbox object.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placement: BTreeMap<String, String>,
+    /// replica name -> what that sandbox is measured to be consuming right now.
+    ///
+    /// Injected on read from in-memory liveness and **never stored**, exactly like a
+    /// Node's `used`: it changes every few seconds for every replica in the cluster, and
+    /// writing that durably is the churn the scale model exists to forbid. Bounded by
+    /// this App's own replica count, so the object stays compact.
+    ///
+    /// A replica missing from the map has not been measured (an older agent, a runtime
+    /// that cannot sample, a sandbox that is not running) — which is not the same as idle.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub usage: BTreeMap<String, SandboxUsage>,
 }

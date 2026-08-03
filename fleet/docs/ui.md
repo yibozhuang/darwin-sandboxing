@@ -30,8 +30,8 @@ The whole bundle is ~113 KB gzipped and fetches nothing from a third party.
 |---|---|
 | Overview | The cluster rollup — one `/api/v1/summary` request, no lists |
 | Apps | Every App with ready/placed counts; detail shows spec, the placement map, logs, and its events |
-| Replicas | Every replica and the node it landed on, filterable by node or app |
-| Nodes | Every Node with committed-vs-capacity; detail shows capacity, labels, and **what each app running there reserves** |
+| Replicas | Every replica, the node it landed on, and **what it is measured to be using**; filterable by node or app |
+| Nodes | Every Node with committed-vs-capacity; detail shows capacity, labels, and **what each app running there is using** (with what it reserves beneath) |
 | Networking | Services + their live endpoints, **Ingresses**, and NetworkPolicies |
 | Events | The event stream, filterable, warnings-only toggle |
 | *everything else* | Generated — see [Any kind, including yours](#any-kind-including-yours) |
@@ -153,10 +153,19 @@ in practice:
   `cpu`/`memory` are `Option`s; an App without them is *unconstrained*, and the scheduler
   places it without reserving anything. The meter says so rather than showing an empty
   bar on a busy cluster.
-- **`not set`** in a per-app resource cell — the same thing, per App.
+- **`—` in a per-replica CPU or memory cell** — nothing *measured* that sandbox: an older
+  agent, a runtime that cannot sample, or a sandbox that is not running. Never drawn as
+  `0`, which would claim the workload is idle.
 - **`—` for a node's committed capacity** — the control plane did not report an
   allocation at all, which means it is older than this dashboard (see above). Different
   from zero, and never rendered as `0%`.
+
+The fix for the first of these is not a dashboard change: reserved and measured are
+different numbers ([api.md → Measured utilization](api.md#measured-utilization)), so the
+pages show **measured** figures as the headline — a cluster whose Apps declare no
+`resources` reserves nothing and can still be flat out — with the reservation beneath as
+context. The Overview's meters, a node's *in use now*, its per-app table, and the Replicas
+list all read this way.
 
 ## Live updates
 
@@ -288,10 +297,19 @@ in practice:
   `cpu`/`memory` are `Option`s; an App without them is *unconstrained*, and the scheduler
   places it without reserving anything. The meter says so rather than showing an empty
   bar on a busy cluster.
-- **`not set`** in a per-app resource cell — the same thing, per App.
+- **`—` in a per-replica CPU or memory cell** — nothing *measured* that sandbox: an older
+  agent, a runtime that cannot sample, or a sandbox that is not running. Never drawn as
+  `0`, which would claim the workload is idle.
 - **`—` for a node's committed capacity** — the control plane did not report an
   allocation at all, which means it is older than this dashboard (see above). Different
   from zero, and never rendered as `0%`.
+
+The fix for the first of these is not a dashboard change: reserved and measured are
+different numbers ([api.md → Measured utilization](api.md#measured-utilization)), so the
+pages show **measured** figures as the headline — a cluster whose Apps declare no
+`resources` reserves nothing and can still be flat out — with the reservation beneath as
+context. The Overview's meters, a node's *in use now*, its per-app table, and the Replicas
+list all read this way.
 
 ## Live updates look broken in `npm run dev` until something changes
 

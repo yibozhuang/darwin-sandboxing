@@ -10,7 +10,7 @@
 //! On exit we report CPU time + peak RSS (via wait4) — a `stats`-like summary.
 
 use crate::policy::Limits;
-use crate::sys;
+use dsbx::sys;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;

@@ -229,6 +229,9 @@ export function formatBytes(bytes: number): string {
 
 export function formatCores(cores: number): string {
   if (!Number.isFinite(cores)) return "0";
+  // A measured sliver of a core would round to "0.0", which reads as "doing nothing"
+  // beside a memory figure that plainly says otherwise. Say it is small instead.
+  if (cores > 0 && cores < 0.05) return "<0.1";
   return cores >= 100 ? Math.round(cores).toLocaleString() : cores.toFixed(1);
 }
 

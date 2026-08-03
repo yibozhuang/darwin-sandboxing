@@ -530,6 +530,16 @@ export interface components {
              * @default 0
              */
             scheduledReplicas: number;
+            /**
+             * @description replica name -> what that sandbox is measured to be consuming right now.
+             *
+             *     Injected on read from in-memory liveness and **never stored**, exactly like a Node's `used`: it changes every few seconds for every replica in the cluster, and writing that durably is the churn the scale model exists to forbid. Bounded by this App's own replica count, so the object stays compact.
+             *
+             *     A replica missing from the map has not been measured (an older agent, a runtime that cannot sample, a sandbox that is not running) — which is not the same as idle.
+             */
+            usage?: {
+                [key: string]: components["schemas"]["SandboxUsage"];
+            };
         };
         /**
          * @description A `Config`: named data a workload reads as files, so settings live in the cluster rather than baked into an image. Projected by `VolumeSource::Config`.
@@ -639,6 +649,8 @@ export interface components {
             replicas: number;
             /** @description Cordoned or draining — still carrying work, taking none. */
             unschedulable: boolean;
+            /** @description What this node measures its sandboxes to be using. `None` from an agent that does not report it. */
+            used?: components["schemas"]["NodeUsage"];
         };
         /** @description A Node's spec: the operator-set scheduling switches behind `fleet cordon`/`drain`. */
         NodeSpec: {
@@ -693,6 +705,30 @@ export interface components {
             sandbox_count: number;
             /** @description The node's per-sandbox IP range on the overlay. */
             subnet?: string;
+            /** @description What this node's sandboxes are actually consuming, as its agent last reported. Absent when the agent does not measure — which must not be read as idle. */
+            used?: components["schemas"]["NodeUsage"];
+        };
+        /**
+         * @description What a node's sandboxes are MEASURED to be using, as opposed to what their Apps reserved.
+         *
+         *     The distinction is the whole point: `Allocation` is arithmetic over App specs, and an App that declares no `resources` contributes nothing to it however hard it works. This is the other number — sampled from the process groups by the node's agent and reported on its heartbeat, so it lives in memory on the control plane and is folded into a Node's status on read, never stored.
+         *
+         *     Lives here, beside the status it appears in, so the control plane and the generated API types cannot disagree about its shape.
+         */
+        NodeUsage: {
+            /**
+             * Format: double
+             * @description Percent of ONE core, summed across the node's sandboxes: 250.0 is two and a half cores' worth of work, on a machine that may have far more.
+             */
+            cpu_percent: number;
+            /** Format: uint64 */
+            memory_bytes: number;
+            /**
+             * Format: uint32
+             * @description How many sandboxes contributed a CPU figure. A sandbox seen only once has no rate yet, so this can be lower than the sandbox count without anything being wrong.
+             * @default 0
+             */
+            sampled: number;
         };
         /** @description The storage + wire form of any resource. */
         Object: {
@@ -752,6 +788,29 @@ export interface components {
              */
             memory?: number | null;
         };
+        /**
+         * @description What one sandbox is consuming, as its node last reported it.
+         *
+         *     The per-replica counterpart to [`NodeUsage`]: the node figure is this summed over the sandboxes on a machine, so a caller can go from "this node is busy" to "and it is this replica doing it" without a second round trip.
+         */
+        SandboxUsage: {
+            /**
+             * Format: double
+             * @description Percent of ONE core (250.0 = two and a half cores busy). Absent until the agent has two samples to measure a rate between — CPU time is cumulative, so a sandbox seen once has no rate yet. Absent is **not** zero: a replica that has just started and is pegging a core is exactly where a wrong 0% misleads most.
+             */
+            cpu_percent?: number | null;
+            /**
+             * Format: uint64
+             * @description Physical footprint summed over the sandbox's process group.
+             */
+            memory_bytes: number;
+            /**
+             * Format: uint32
+             * @description Live processes in that group.
+             * @default 0
+             */
+            processes: number;
+        };
         /** @description A Service: a stable name for an App's replicas. The service controller keeps `status.endpoints` in sync with where the replicas actually run. */
         ServiceSpec: {
             /** @description The App whose replicas back this service. */
@@ -793,8 +852,33 @@ export interface components {
              * @description Sandboxes running cluster-wide, from live heartbeats (never the store).
              */
             sandboxes: number;
+            /**
+             * @description What the nodes MEASURE their sandboxes to be using, right now.
+             *
+             *     Distinct from `allocated`, which is what Apps *reserved*: a cluster where no App declares `resources` commits nothing no matter how busy it is, and this is the number that says so. `None` when no node reports usage — an older agent fleet — which must not read as an idle cluster.
+             */
+            used?: components["schemas"]["Usage"];
             /** @description The most recent Warning events, newest first. Capped at [`TOP_N`]. */
             warnings: components["schemas"]["Warning"][];
+        };
+        /**
+         * @description Cluster-wide measured consumption.
+         *
+         *     Distinct from [`crate::liveness::NodeUsage`] by its last field, and deliberately so: a node counts the *sandboxes* it sampled, the cluster counts the *nodes* that reported. Sharing one type would have made "sampled" mean two different things.
+         */
+        Usage: {
+            /**
+             * Format: double
+             * @description Percent of ONE core, summed across sandboxes: 250.0 is two and a half cores busy.
+             */
+            cpu_percent: number;
+            /** Format: uint64 */
+            memory_bytes: number;
+            /**
+             * Format: uint32
+             * @description How many nodes contributed. Reported so a partial fleet — some agents new, some old — is visible as partial rather than passed off as the whole cluster.
+             */
+            nodes_reporting: number;
         };
         /**
          * @description A volume mounted into every replica of an App. Its path is exposed as `FLEET_VOLUME_<NAME>` (plus `env`, if set, so the app's own config var — e.g. `PGDATA` — points at it). What backs it is [`VolumeSource`]; omit `source` for a fleet-managed per-replica directory, which survives restart + reschedule-to-the same node.

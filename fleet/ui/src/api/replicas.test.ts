@@ -5,7 +5,15 @@ import type { App } from "./types";
 function app(
   name: string,
   placement: Record<string, string>,
-  opts: { cpu?: number; mem?: number; ready?: number; replicas?: number; image?: string } = {},
+  opts: {
+    cpu?: number;
+    mem?: number;
+    ready?: number;
+    replicas?: number;
+    image?: string;
+    usage?: Record<string, { cpu_percent?: number; memory_bytes: number; processes?: number }>;
+    // (normalized below into the wire shape, where `processes` is always present)
+  } = {},
 ): App {
   return {
     apiVersion: "core/v1",
@@ -21,6 +29,16 @@ function app(
       readyReplicas: opts.ready ?? 0,
       replicas: opts.replicas ?? 0,
       scheduledReplicas: Object.keys(placement).length,
+      ...(opts.usage
+        ? {
+            usage: Object.fromEntries(
+              Object.entries(opts.usage).map(([k, u]) => [
+                k,
+                { memory_bytes: u.memory_bytes, processes: u.processes ?? 1, ...(u.cpu_percent != null ? { cpu_percent: u.cpu_percent } : {}) },
+              ]),
+            ),
+          }
+        : {}),
     },
   };
 }
@@ -69,6 +87,28 @@ describe("deriveReplicas", () => {
     expect(rows[0]).not.toHaveProperty("ready");
   });
 
+  /**
+   * Reserved and measured are different claims. Losing the distinction here is how a
+   * cluster that declares no `resources` looks idle while its machines are saturated.
+   */
+  it("carries measured usage alongside the reservation", () => {
+    const [r] = deriveReplicas([
+      app(
+        "web",
+        { "web-0": "node-a" },
+        { cpu: 1, usage: { "web-0": { cpu_percent: 220, memory_bytes: 4096, processes: 6 } } },
+      ),
+    ]);
+    expect(r?.cpu).toBe(1);
+    expect(r?.usage).toEqual({ cpu_percent: 220, memory_bytes: 4096, processes: 6 });
+  });
+
+  /** Unmeasured must stay distinguishable from measured-and-idle, all the way down. */
+  it("reports no usage as null rather than a zeroed measurement", () => {
+    const [r] = deriveReplicas([app("web", { "web-0": "node-a" })]);
+    expect(r?.usage).toBeNull();
+  });
+
   it("yields nothing for an App the scheduler has not placed", () => {
     expect(deriveReplicas([app("web", {})])).toEqual([]);
     expect(deriveReplicas([])).toEqual([]);
@@ -94,6 +134,54 @@ describe("appsOnNode", () => {
   /** On a node running out of room, the app responsible is the one worth seeing first. */
   it("puts the heaviest app first", () => {
     expect(appsOnNode(apps, "node-a").map((a) => a.app)).toEqual(["api", "web"]);
+  });
+
+  it("sums measured usage per app across its replicas on that node", () => {
+    const measured = [
+      app(
+        "web",
+        { "web-0": "node-a", "web-1": "node-a", "web-2": "node-b" },
+        {
+          cpu: 1,
+          usage: {
+            "web-0": { cpu_percent: 150, memory_bytes: 1000, processes: 3 },
+            "web-1": { cpu_percent: 50, memory_bytes: 500, processes: 1 },
+            // On another node: must not be counted here.
+            "web-2": { cpu_percent: 900, memory_bytes: 9000, processes: 9 },
+          },
+        },
+      ),
+    ];
+    const web = appsOnNode(measured, "node-a")[0];
+    expect(web?.usedCpuPercent).toBe(200);
+    expect(web?.usedMemoryBytes).toBe(1500);
+    expect(web?.sampled).toBe(2);
+  });
+
+  /**
+   * A replica seen once has memory but no CPU rate yet. It still counts as sampled, so
+   * the row shows its measured memory rather than falling back to the reservation.
+   */
+  it("counts a replica with memory but no CPU rate as sampled", () => {
+    const partial = [
+      app("web", { "web-0": "node-a" }, { usage: { "web-0": { memory_bytes: 800 } } }),
+    ];
+    const web = appsOnNode(partial, "node-a")[0];
+    expect(web?.sampled).toBe(1);
+    expect(web?.usedCpuPercent).toBe(0);
+    expect(web?.usedMemoryBytes).toBe(800);
+  });
+
+  /**
+   * On a cluster whose Apps declare no `resources`, every reservation is zero and sorting
+   * by it is arbitrary — precisely when the reader is asking which app is loading the box.
+   */
+  it("orders by measured load when nothing declares resources", () => {
+    const none = [
+      app("quiet", { "quiet-0": "node-a" }, { cpu: 0, usage: { "quiet-0": { cpu_percent: 5, memory_bytes: 10 } } }),
+      app("busy", { "busy-0": "node-a" }, { cpu: 0, usage: { "busy-0": { cpu_percent: 800, memory_bytes: 10 } } }),
+    ];
+    expect(appsOnNode(none, "node-a").map((a) => a.app)).toEqual(["busy", "quiet"]);
   });
 
   it("excludes apps placed only on other nodes", () => {

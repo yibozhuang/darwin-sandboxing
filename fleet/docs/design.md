@@ -137,6 +137,16 @@ Three rules make it fit:
    - **Metrics / logs** → not in the control plane at all: Prometheus *pulls* per-node
      metrics from each agent's own `/metrics`; logs stream on demand.
 
+**Measured utilization is tier 2, deliberately.** Each agent samples the process group
+behind every sandbox it runs and reports CPU/memory on its heartbeat; the control plane
+holds it in memory and folds it into a Node's `status.used` and an App's `status.usage`
+**on read**. Writing it would be one write per sandbox per tick — at 500K sandboxes the
+exact thing rule 1 exists to prevent — and it buys nothing: the number is stale within
+seconds, and a restarted control plane re-learns it in one heartbeat interval. This is
+also what keeps it honest against *reserved* capacity, which is a scheduler commitment
+that lives in Raft and can be zero on a fully loaded cluster. See
+[api.md → Measured utilization](api.md#measured-utilization).
+
 The write path is single-leader (low rate → fine); if ever exceeded, shard node ownership
 across Raft groups. This model is exercised end-to-end by `fleet/scaletest`, which drives
 a real HA control plane to **5000 nodes on one machine**.

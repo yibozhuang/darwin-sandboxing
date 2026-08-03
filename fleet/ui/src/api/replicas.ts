@@ -6,12 +6,20 @@
  * to apps rather than sandboxes. So a replica view has to be *computed*, and the App list
  * the page already holds is the only input it needs.
  *
+ * Two different numbers per replica, and they must never be conflated: `cpu`/`memory` are
+ * what its App *reserved* (the scheduler's commitment, often unset), while `usage` is what
+ * the sandbox is *measured* to be consuming, injected on read from the agent's heartbeat.
+ * A cluster whose Apps declare no resources reserves nothing and can still be flat out.
+ *
  * What the API does **not** expose is per-replica readiness: the control plane knows
  * which replicas passed their health check (it is in the in-memory liveness set), but it
  * publishes only a `readyReplicas` count. So a replica here carries its placement, which
  * is certain, and its App's readiness as context — never an invented per-replica verdict.
  */
 import type { App } from "./types";
+import type { components } from "./schema";
+
+export type SandboxUsage = components["schemas"]["SandboxUsage"];
 
 export interface Replica {
   /** `<app>-<index>`, the name the sandbox runs under. */
@@ -24,6 +32,12 @@ export interface Replica {
   /** What this one replica reserves. Its App's request, per replica. */
   cpu: number;
   memory: number;
+  /**
+   * What this replica is measured to be using right now, or `null` when nothing has
+   * measured it — an older agent, or a sandbox that is not running. Never read a missing
+   * measurement as an idle one.
+   */
+  usage: SandboxUsage | null;
   /** Its App's readiness, for context — not a claim about this replica. */
   appReady: number;
   appDesired: number;
@@ -49,6 +63,7 @@ export function deriveReplicas(apps: App[]): Replica[] {
         image: spec?.image ?? "",
         cpu: spec?.resources?.cpu ?? 0,
         memory: spec?.resources?.memory ?? 0,
+        usage: status?.usage?.[name] ?? null,
         appReady: status?.readyReplicas ?? 0,
         appDesired: spec?.replicas ?? 0,
       });
@@ -68,8 +83,17 @@ export interface NodeApp {
   namespace: string;
   image: string;
   replicas: string[];
+  /** Reserved on this node by these replicas. */
   cpu: number;
   memory: number;
+  /**
+   * Measured across the replicas of this app on this node, and how many of them
+   * contributed. `sampled === 0` means none were measured — the row should say so rather
+   * than draw a zero, which would read as "this app is doing nothing".
+   */
+  usedCpuPercent: number;
+  usedMemoryBytes: number;
+  sampled: number;
 }
 
 /**
@@ -91,13 +115,31 @@ export function appsOnNode(apps: App[], node: string): NodeApp[] {
       replicas: [],
       cpu: 0,
       memory: 0,
+      usedCpuPercent: 0,
+      usedMemoryBytes: 0,
+      sampled: 0,
     };
     entry.replicas.push(r.name);
     entry.cpu += r.cpu;
     entry.memory += r.memory;
+    if (r.usage) {
+      entry.usedMemoryBytes += r.usage.memory_bytes;
+      // A replica seen only once has memory but no CPU rate yet; it still counts as
+      // sampled, so the row shows measured memory instead of falling back to "not set".
+      entry.usedCpuPercent += r.usage.cpu_percent ?? 0;
+      entry.sampled += 1;
+    }
     byApp.set(key, entry);
   }
   // Heaviest first: on a node that is running out of room, the app responsible for that
-  // is the one worth seeing, and alphabetical order buries it.
-  return [...byApp.values()].sort((a, b) => b.cpu - a.cpu || b.replicas.length - a.replicas.length);
+  // is the one worth seeing, and alphabetical order buries it. Measured load sorts ahead
+  // of reserved — on a cluster that declares no resources, reserved is zero for everything
+  // and would leave the ordering arbitrary exactly when the question is "what is busy?".
+  return [...byApp.values()].sort(
+    (a, b) =>
+      b.usedCpuPercent - a.usedCpuPercent ||
+      b.usedMemoryBytes - a.usedMemoryBytes ||
+      b.cpu - a.cpu ||
+      b.replicas.length - a.replicas.length,
+  );
 }
