@@ -18,6 +18,13 @@ fn schemas() -> Value {
     gen.subschema_for::<fleet_api::kinds::VolumeSpec>();
     gen.subschema_for::<fleet_api::kinds::ConfigSpec>();
     gen.subschema_for::<fleet_api::kinds::NetworkPolicySpec>();
+    // Statuses too, not just specs. `status` is the half of an object a dashboard
+    // actually renders, and leaving it untyped means every consumer guesses at the
+    // field names — which is how a UI ships an "Age" column that is always empty.
+    gen.subschema_for::<fleet_api::kinds::AppStatus>();
+    gen.subschema_for::<fleet_api::kinds::NodeSpec>();
+    gen.subschema_for::<fleet_api::kinds::NodeStatus>();
+    gen.subschema_for::<crate::summary::Summary>();
     serde_json::to_value(gen.definitions()).unwrap()
 }
 
@@ -61,6 +68,15 @@ pub fn document() -> Value {
                         { "name": "watch", "in": "query", "required": false,
                           "description": "If true, stream changes as Server-Sent Events.",
                           "schema": { "type": "boolean", "default": false } },
+                        { "name": "limit", "in": "query", "required": false,
+                          "description": "Cap the number of items in the response. This bounds the RESPONSE, not the store scan — it saves serializing and shipping thousands of objects, which is what makes a large list unusable in a browser.",
+                          "schema": { "type": "integer", "minimum": 1 } },
+                        { "name": "continue", "in": "query", "required": false,
+                          "description": "Resume token from a previous page's `continue` field. Ordering is stable ((namespace, name)), so paging is gap-free within a snapshot.",
+                          "schema": { "type": "string" } },
+                        { "name": "allocation", "in": "query", "required": false,
+                          "description": "Nodes only: also report `status.allocated` — the CPU/memory the scheduler has committed to replicas placed on each node. Opt-in because it costs a walk of every App's placement map.",
+                          "schema": { "type": "boolean", "default": false } },
                     ],
                     "responses": {
                         "200": { "description": "A list (or, with watch=true, an event-stream of objects)",
@@ -87,6 +103,12 @@ pub fn document() -> Value {
                 "delete": { "summary": "Delete an object",
                     "responses": { "200": { "description": "Deleted" }, "404": error_response() } },
             },
+            "/api/v1/summary": { "get": {
+                "summary": "Cluster rollup for a dashboard's landing page",
+                "description": "Fixed-size counters (nodes, apps, replicas, capacity vs. allocated) plus top-N lists of degraded Apps and recent Warnings. The response does not grow with the cluster, so a browser never lists every node to draw an overview. Namespace-scoped tokens are refused: this is cluster-wide data.",
+                "responses": { "200": { "description": "The rollup",
+                    "content": { "application/json": { "schema": ref_to("Summary") } } },
+                    "403": error_response() } } },
             "/healthz": { "get": { "summary": "Liveness probe", "security": [ {} ],
                 "responses": { "200": { "description": "ok", "content": { "text/plain": { "schema": { "type": "string" } } } } } } },
             "/metrics": { "get": { "summary": "Prometheus metrics", "security": [ {} ],

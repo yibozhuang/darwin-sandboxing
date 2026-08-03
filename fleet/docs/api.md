@@ -13,22 +13,28 @@ Every resource — built-in or custom — shares one JSON shape:
 
 ```json
 {
-  "apiVersion": "v1",
+  "apiVersion": "core/v1",
   "kind": "App",
   "metadata": {
     "name": "web",
     "namespace": "default",
     "labels": {},
-    "resourceVersion": 42,
-    "creationTimestamp": "2026-07-04T00:00:00Z"
+    "resource_version": 42,
+    "creation_timestamp": "1751587200"
   },
   "spec":   { "...": "desired state (user-owned)" },
   "status": { "...": "observed state (controller-owned)" }
 }
 ```
 
+Field names are **snake_case** — `resource_version`, `creation_timestamp` — with
+`apiVersion` the one deliberate exception. `creation_timestamp` is **unix seconds as a
+string**, not RFC 3339. Both are worth stating plainly because guessing camelCase here
+is silent rather than loud: a client reads `undefined` and renders a blank column.
+[openapi.yaml](openapi.yaml) is the authority, and it is generated from the Rust types.
+
 On create, clients may omit `apiVersion`/`kind` (the URL's plural is authoritative) and
-`resourceVersion` (0). `spec` is user-owned; `status` is written by controllers.
+`resource_version` (0). `spec` is user-owned; `status` is written by controllers.
 
 ## Endpoints
 
@@ -38,8 +44,10 @@ On create, clients may omit `apiVersion`/`kind` (the URL's plural is authoritati
 | `GET` | `/api/v1/version` | The control plane's version (authenticated — see Auth) |
 | `POST` | `/api/v1/csr` | Sign a node's CSR into a 90-day identity (`{node, csr_pem, ticket}`). Open — see Auth. The CP assigns the CN from the authenticated identity — the CSR's own CN is ignored. A node holding a certificate may only renew itself (no `ticket` needed); a first-time joiner needs a valid, matching, one-time `ticket` (see `POST /api/v1/join-tickets`) — there is no other way in. |
 | `POST` | `/api/v1/join-tickets` | Mint a one-time ticket authorizing one named node to obtain its own certificate (`{node, ttl_secs?}` → `{ticket, node, expires_at}`, shown once). **Admin only.** |
-| `GET` | `/api/v1/{plural}` | List objects of a kind (optionally `?namespace=`) |
+| `GET` | `/api/v1/summary` | Cluster rollup for a dashboard's landing page — see below. Refused to namespace-scoped tokens (it is cluster-wide data) |
+| `GET` | `/api/v1/{plural}` | List objects of a kind (optionally `?namespace=`, `?limit=`/`?continue=`) |
 | `GET` | `/api/v1/{plural}?watch=true` | Stream changes as Server-Sent Events |
+| `GET` | `/api/v1/nodes?allocation=true` | Also report each Node's `status.allocated` (CPU/memory the scheduler has committed to it). Opt-in — it costs a walk of every App's placement map |
 | `POST` | `/api/v1/{plural}` | Create an object |
 | `GET` | `/api/v1/{plural}/{namespace}/{name}` | Get one object |
 | `PUT` | `/api/v1/{plural}/{namespace}/{name}` | Replace an object |
@@ -57,17 +65,78 @@ On create, clients may omit `apiVersion`/`kind` (the URL's plural is authoritati
 ### List response
 
 ```json
-{ "kind": "AppList", "apiVersion": "v1", "items": [ { /* object */ } ], "resourceVersion": 42 }
+{ "kind": "AppList", "apiVersion": "core/v1", "items": [ { /* object */ } ], "resource_version": 42 }
 ```
 
-`resourceVersion` is the revision the snapshot was taken at — pass it to a `watch` to
+`resource_version` is the revision the snapshot was taken at — pass it to a `watch` to
 receive every change after it (no gaps).
+
+### Paging a list
+
+`?limit=<n>` caps the number of items in the response. If it truncated, the response
+carries a `continue` token; pass it back as `?continue=<token>` for the next page. The
+last page has no token, so a client loop ends without an extra empty request.
+
+```json
+{ "kind": "NodeList", "apiVersion": "core/v1", "items": [ /* n items */ ],
+  "resource_version": 42, "continue": "default/node-0199" }
+```
+
+Ordering is the store's — `(namespace, name)` — so paging is stable and gap-free within
+a snapshot.
+
+**This bounds the response, not the store scan.** The control plane still walks the kind
+to build a page. What paging saves is serializing thousands of objects and shipping them,
+which is the cost that actually makes a large list unusable in a browser. Don't build on
+it expecting a cheap server-side read.
 
 ### Watch (SSE)
 
 `GET /api/v1/apps?watch=true` returns `text/event-stream`; each event `data:` is a
 changed object. Clients (CLI, agent) reconnect and resume. Reads are served from any
 Raft replica.
+
+### The cluster rollup (`/api/v1/summary`)
+
+A dashboard's landing page wants a dozen numbers: how many nodes, how many ready, how
+much of the cluster is committed, what's unhealthy. Answering that from the list
+endpoints means downloading every Node and every App — tens of megabytes at 5000 nodes,
+to render twenty numbers. So the control plane rolls it up:
+
+```json
+{
+  "nodes":    { "total": 5000, "ready": 4998, "not_ready": 2, "unschedulable": 1 },
+  "apps":     { "total": 120, "healthy": 118, "degraded": 2 },
+  "replicas": { "desired": 5000, "scheduled": 4995, "ready": 4990, "pending": 5 },
+  "sandboxes": 4990,
+  "capacity":  { "cpu_cores": 40000.0, "memory_bytes": 10995116277760 },
+  "allocated": { "cpu_cores": 12000.0, "memory_bytes": 3298534883328 },
+  "counts":    { "apps": 120, "nodes": 5000, "services": 40 },
+  "degraded_apps": [ { "namespace": "default", "name": "api",
+                       "desired": 4, "scheduled": 2, "ready": 1 } ],
+  "warnings":  [ { "namespace": "default", "reason": "FailedSchedule",
+                   "message": "no node fits", "involved_kind": "App",
+                   "involved_name": "api", "timestamp": 1751587200 } ],
+  "resource_version": 1234
+}
+```
+
+**The response size does not grow with the cluster.** The counters are fixed, and
+`degraded_apps` / `warnings` are top-N lists (20 each) — the counts above them stay
+truthful totals. `resource_version` is the revision it was taken at, so a client can
+open a watch from there.
+
+`replicas.pending` — desired minus scheduled — is the "something is wrong" number:
+replicas nothing fits, or nothing matched their selector. `replicas.ready` is separately
+what the agents report actually running and passing health checks, so `scheduled` above
+`ready` means placed-but-not-starting (bad image, crash loop).
+
+Only ready nodes contribute to `capacity`: headroom on a node nothing can be scheduled
+onto is not headroom.
+
+This does **not** replace `/metrics`, which is open, Prometheus-text, and
+cluster-gauges-only. The rollup is authenticated, JSON, and carries the named detail a
+human needs to act on.
 
 ### Errors
 

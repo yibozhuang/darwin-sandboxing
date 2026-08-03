@@ -114,6 +114,11 @@ pub struct List {
     pub items: Vec<Object>,
     /// Watch from here to receive every change after this snapshot.
     pub resource_version: u64,
+    /// Present only when `?limit=` truncated the response: pass it back as
+    /// `?continue=` to fetch the next page. Absent means this is the last page, so a
+    /// client loop ends without an extra empty request.
+    #[serde(default, rename = "continue", skip_serializing_if = "Option::is_none")]
+    pub continue_token: Option<String>,
 }
 
 /// A single change delivered on a watch stream.

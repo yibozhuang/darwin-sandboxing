@@ -1,5 +1,40 @@
 components:
   schemas:
+    Allocation:
+      description: Committed CPU + memory, in the same units a Node advertises capacity in.
+      properties:
+        cpu_cores:
+          format: double
+          type: number
+        memory_bytes:
+          format: uint64
+          minimum: 0.0
+          type: integer
+      required:
+      - cpu_cores
+      - memory_bytes
+      type: object
+    AppCounts:
+      properties:
+        degraded:
+          description: At least one desired replica not ready.
+          format: uint
+          minimum: 0.0
+          type: integer
+        healthy:
+          description: Every desired replica ready.
+          format: uint
+          minimum: 0.0
+          type: integer
+        total:
+          format: uint
+          minimum: 0.0
+          type: integer
+      required:
+      - degraded
+      - healthy
+      - total
+      type: object
     AppSpec:
       additionalProperties: false
       description: |-
@@ -61,6 +96,33 @@ components:
       required:
       - image
       type: object
+    AppStatus:
+      description: |-
+        An App's observed state, written by the scheduler.
+
+        `replicas` is desired, `scheduledReplicas` is what the scheduler placed, and `readyReplicas` is what the agents actually report running and passing their health check. The last two differ whenever a replica is placed but cannot start (bad image, crash loop) — which is exactly the case an operator needs to see.
+      properties:
+        placement:
+          additionalProperties:
+            type: string
+          description: replica name (`<app>-<index>`) -> node it is placed on. One compact map per App is how placement stays off the object count — there is no per-sandbox object.
+          type: object
+        readyReplicas:
+          default: 0
+          format: uint32
+          minimum: 0.0
+          type: integer
+        replicas:
+          default: 0
+          format: uint32
+          minimum: 0.0
+          type: integer
+        scheduledReplicas:
+          default: 0
+          format: uint32
+          minimum: 0.0
+          type: integer
+      type: object
     ConfigSpec:
       additionalProperties: false
       description: |-
@@ -74,6 +136,31 @@ components:
           default: {}
           description: key -> value. Each key becomes a **file name** in the projected directory and each value that file's contents, so keys are validated as filenames ([`valid_config_key`]) rather than as arbitrary strings.
           type: object
+      type: object
+    DegradedApp:
+      properties:
+        desired:
+          format: uint32
+          minimum: 0.0
+          type: integer
+        name:
+          type: string
+        namespace:
+          type: string
+        ready:
+          format: uint32
+          minimum: 0.0
+          type: integer
+        scheduled:
+          format: uint32
+          minimum: 0.0
+          type: integer
+      required:
+      - desired
+      - name
+      - namespace
+      - ready
+      - scheduled
       type: object
     IngressSpec:
       description: 'An Ingress: expose a Service to the outside world. Each node runs a TCP gateway that listens on `port` and load-balances connections across the Service''s replicas.'
@@ -94,6 +181,10 @@ components:
       description: 'A list response: the items plus the revision to start a `watch` from.'
       properties:
         apiVersion:
+          type: string
+        continue:
+          description: 'Present only when `?limit=` truncated the response: pass it back as `?continue=` to fetch the next page. Absent means this is the last page, so a client loop ends without an extra empty request.'
+          nullable: true
           type: string
         items:
           items:
@@ -161,6 +252,136 @@ components:
       required:
       - target
       type: object
+    NodeCounts:
+      properties:
+        not_ready:
+          format: uint
+          minimum: 0.0
+          type: integer
+        ready:
+          format: uint
+          minimum: 0.0
+          type: integer
+        total:
+          format: uint
+          minimum: 0.0
+          type: integer
+        unschedulable:
+          description: 'Cordoned or draining: still running work, but taking none.'
+          format: uint
+          minimum: 0.0
+          type: integer
+      required:
+      - not_ready
+      - ready
+      - total
+      - unschedulable
+      type: object
+    NodeLoad:
+      description: One node's committed load against what it advertises.
+      properties:
+        cpu_capacity:
+          format: double
+          type: number
+        cpu_used:
+          format: double
+          type: number
+        memory_capacity:
+          format: uint64
+          minimum: 0.0
+          type: integer
+        memory_used:
+          format: uint64
+          minimum: 0.0
+          type: integer
+        name:
+          type: string
+        ready:
+          type: boolean
+        replicas:
+          description: Replicas the scheduler has placed here.
+          format: uint
+          minimum: 0.0
+          type: integer
+        unschedulable:
+          description: Cordoned or draining — still carrying work, taking none.
+          type: boolean
+      required:
+      - cpu_capacity
+      - cpu_used
+      - memory_capacity
+      - memory_used
+      - name
+      - ready
+      - replicas
+      - unschedulable
+      type: object
+    NodeSpec:
+      description: 'A Node''s spec: the operator-set scheduling switches behind `fleet cordon`/`drain`.'
+      properties:
+        draining:
+          description: 'Draining: existing replicas are evicted and rescheduled elsewhere.'
+          type: boolean
+        unschedulable:
+          description: 'Cordoned: keeps its existing replicas, takes no new ones.'
+          type: boolean
+      type: object
+    NodeStatus:
+      description: |-
+        A Node's advertised capacity (set by its agent) plus what the control plane derives about it on read.
+
+        Typed so the shape is in the generated OpenAPI: a status is what a dashboard renders most, and an untyped `status` object means every consumer guesses. Every field is `default`ed — a status is assembled by several writers (the agent, the scheduler, the subnet/overlay controllers) and no single one of them sets all of it.
+      properties:
+        address:
+          description: The agent's API address (`host:port`).
+          type: string
+        allocated:
+          $ref: '#/components/schemas/Allocation'
+          description: Resources the scheduler has committed to replicas placed here. Derived from App placements and only present when a read asks for it (`?allocation=true`) — computing it costs a scan of every App's placement map.
+          nullable: true
+        cpu_cores:
+          default: 0.0
+          format: double
+          type: number
+        gpu:
+          default: false
+          type: boolean
+        heartbeat:
+          description: Unix seconds of the last heartbeat the control plane recorded.
+          format: uint64
+          minimum: 0.0
+          nullable: true
+          type: integer
+        heartbeat_age_secs:
+          description: How stale that heartbeat is right now. Injected on read.
+          format: uint64
+          minimum: 0.0
+          nullable: true
+          type: integer
+        memory_bytes:
+          default: 0
+          format: uint64
+          minimum: 0.0
+          type: integer
+        os_version:
+          default: ''
+          type: string
+        overlay_endpoint:
+          description: Where peers reach this node's overlay tunnel.
+          type: string
+        ready:
+          default: false
+          type: boolean
+        sandbox_count:
+          default: 0
+          description: Sandboxes the node reported this heartbeat. Injected on read from in-memory liveness, never stored per tick — see the scale model.
+          format: uint32
+          minimum: 0.0
+          type: integer
+        subnet:
+          description: The node's per-sandbox IP range on the overlay.
+          type: string
+      type: object
     Object:
       description: The storage + wire form of any resource.
       properties:
@@ -197,6 +418,33 @@ components:
       required:
       - port
       type: object
+    ReplicaCounts:
+      properties:
+        desired:
+          format: uint64
+          minimum: 0.0
+          type: integer
+        pending:
+          description: Desired but unplaced — nothing fit, or nothing matched the selector. The single most useful "something is wrong" number in the cluster.
+          format: uint64
+          minimum: 0.0
+          type: integer
+        ready:
+          description: Actually running and passing their health check, per the agents.
+          format: uint64
+          minimum: 0.0
+          type: integer
+        scheduled:
+          description: Placed on a node by the scheduler.
+          format: uint64
+          minimum: 0.0
+          type: integer
+      required:
+      - desired
+      - pending
+      - ready
+      - scheduled
+      type: object
     Resources:
       description: Compute resource request/limit for a workload.
       properties:
@@ -228,6 +476,72 @@ components:
           type: array
       required:
       - app
+      type: object
+    Summary:
+      description: |-
+        The whole rollup.
+
+        Field names are snake_case on the wire, matching `Metadata` and `List` — the two envelope types every client already parses. (App *status* uses camelCase `readyReplicas`; that is preexisting on the wire and not something a new endpoint should spread.)
+      properties:
+        allocated:
+          $ref: '#/components/schemas/Allocation'
+          description: What the scheduler has committed of that capacity.
+        apps:
+          $ref: '#/components/schemas/AppCounts'
+        busiest_nodes:
+          description: |-
+            The most heavily committed nodes, fullest first. Capped at [`TOP_N`].
+
+            Here so a dashboard can show the *shape* of the cluster — which machines are carrying it — without listing five thousand nodes to draw a strip of bars. The same reasoning as `degraded_apps`: a bounded, ranked slice answers the question, and the totals above it stay authoritative.
+          items:
+            $ref: '#/components/schemas/NodeLoad'
+          type: array
+        capacity:
+          $ref: '#/components/schemas/Allocation'
+          description: Advertised capacity of the ready nodes.
+        counts:
+          additionalProperties:
+            format: uint
+            minimum: 0.0
+            type: integer
+          description: Object count per kind plural — what a nav sidebar needs without listing anything.
+          type: object
+        degraded_apps:
+          description: Apps with fewer ready replicas than desired, worst first. Capped at [`TOP_N`].
+          items:
+            $ref: '#/components/schemas/DegradedApp'
+          type: array
+        nodes:
+          $ref: '#/components/schemas/NodeCounts'
+        replicas:
+          $ref: '#/components/schemas/ReplicaCounts'
+        resource_version:
+          description: The revision this rollup was taken at, so a client can watch on from here.
+          format: uint64
+          minimum: 0.0
+          type: integer
+        sandboxes:
+          description: Sandboxes running cluster-wide, from live heartbeats (never the store).
+          format: uint64
+          minimum: 0.0
+          type: integer
+        warnings:
+          description: The most recent Warning events, newest first. Capped at [`TOP_N`].
+          items:
+            $ref: '#/components/schemas/Warning'
+          type: array
+      required:
+      - allocated
+      - apps
+      - busiest_nodes
+      - capacity
+      - counts
+      - degraded_apps
+      - nodes
+      - replicas
+      - resource_version
+      - sandboxes
+      - warnings
       type: object
     VolumeMount:
       additionalProperties: false
@@ -342,6 +656,31 @@ components:
       required:
       - volume
       type: object
+    Warning:
+      properties:
+        involved_kind:
+          type: string
+        involved_name:
+          type: string
+        message:
+          type: string
+        namespace:
+          type: string
+        reason:
+          type: string
+        timestamp:
+          description: Unix seconds, as the store stamps it.
+          format: uint64
+          minimum: 0.0
+          type: integer
+      required:
+      - involved_kind
+      - involved_name
+      - message
+      - namespace
+      - reason
+      - timestamp
+      type: object
   securitySchemes:
     bearerAuth:
       scheme: bearer
@@ -364,6 +703,26 @@ paths:
                 type: array
           description: The kinds known to this server
       summary: List registered kinds
+  /api/v1/summary:
+    get:
+      description: 'Fixed-size counters (nodes, apps, replicas, capacity vs. allocated) plus top-N lists of degraded Apps and recent Warnings. The response does not grow with the cluster, so a browser never lists every node to draw an overview. Namespace-scoped tokens are refused: this is cluster-wide data.'
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Summary'
+          description: The rollup
+        '403':
+          content:
+            application/json:
+              schema:
+                properties:
+                  error:
+                    type: string
+                type: object
+          description: Error
+      summary: Cluster rollup for a dashboard's landing page
   /api/v1/{plural}:
     get:
       parameters:
@@ -375,6 +734,26 @@ paths:
       - description: If true, stream changes as Server-Sent Events.
         in: query
         name: watch
+        required: false
+        schema:
+          default: false
+          type: boolean
+      - description: Cap the number of items in the response. This bounds the RESPONSE, not the store scan — it saves serializing and shipping thousands of objects, which is what makes a large list unusable in a browser.
+        in: query
+        name: limit
+        required: false
+        schema:
+          minimum: 1
+          type: integer
+      - description: Resume token from a previous page's `continue` field. Ordering is stable ((namespace, name)), so paging is gap-free within a snapshot.
+        in: query
+        name: continue
+        required: false
+        schema:
+          type: string
+      - description: 'Nodes only: also report `status.allocated` — the CPU/memory the scheduler has committed to replicas placed on each node. Opt-in because it costs a walk of every App''s placement map.'
+        in: query
+        name: allocation
         required: false
         schema:
           default: false

@@ -38,7 +38,13 @@ cross-reference each other).
 
 - Workspace members: `dsbx`, `keg`, `fleet/crates/{fleet-api,fleet-server,fleet-agent,fleet}`, `fleet/scaletest`, `fleet/examples/09-custom-resource/controller`.
 - `fleet/crates/fleet` is the single `fleet` binary (server / agent / client — one binary, mode by flag). It's HTTP/REST + SSE (axum server, ureq client) — **not gRPC**.
-- Docs: `fleet/docs/{design.md,networking.md,secrets.md,api.md,cli.md,roadmap.md,openapi.yaml}`. Examples: `fleet/examples/` (00–10 + `up.sh`/`down.sh`).
+- Docs: `fleet/docs/{design.md,networking.md,secrets.md,api.md,cli.md,ui.md,roadmap.md,openapi.yaml}`. Examples: `fleet/examples/` (00–10 + `up.sh`/`down.sh`).
+- `fleet/ui` is the web dashboard — the **one non-Rust part of the repo** (React +
+  TypeScript), built by `make ui` and compiled into the `fleet` binary. Its API types are
+  *generated* from `docs/openapi.yaml`, which is generated from the Rust types, so a Rust
+  change breaks `tsc`. It is **read-only by design** — no create/update/delete anywhere,
+  enforced in the API client itself and asserted by a test; don't add a write path (or an
+  exec terminal) without reading [`fleet/docs/ui.md`](fleet/docs/ui.md) first.
 
 ## Build / test / lint
 
@@ -50,12 +56,22 @@ make lint         # clippy -D warnings + cargo fmt --check
 make check        # lint + test  (the CI gate)
 make openapi      # regenerate fleet/docs/openapi.yaml from the code (schemars); a test
                   # asserts it's up to date. NOT a CLI command.
+make ui           # build the web dashboard (fleet/ui -> fleet/ui/dist); needs node.
+                  # Run before `make release` or the binary ships a placeholder page.
+make ui-check     # the dashboard's gate: generated types current + tsc + eslint + vitest
+make ui-dev       # dashboard dev server on :5173, proxying /api to a local control plane
 ```
 
 **The CI gate (`.github/workflows/ci.yml`) is `cargo fmt --check` + `clippy -D warnings` +
 `cargo test --workspace` + a small scale smoke — keep those green.** The tree is kept
 rustfmt-clean (standard style), so run `make fmt` before committing. Some dsbx/keg tests need
 root (`make verify-root`); fleet tests don't.
+
+**node is needed only by `make ui`.** `cargo build`/`cargo test` work with no npm
+installed — `fleet-server/build.rs` writes a placeholder page when `fleet/ui/dist` is
+absent. The dashboard has its own CI job so it never slows the Rust gate. If you change a
+Rust type that the API serves, run `make openapi` **and** `npm run gen:api` in `fleet/ui`,
+or the `web-ui` job fails on stale generated types.
 
 ## Hard rules / conventions
 

@@ -237,6 +237,7 @@ impl Store for RaftStore {
                 api_version: "core/v1".into(),
                 items,
                 resource_version: s.rev,
+                continue_token: None,
             })
         })
     }

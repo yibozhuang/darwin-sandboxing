@@ -189,6 +189,9 @@ impl Store for MemoryStore {
             api_version: "core/v1".into(),
             items,
             resource_version: self.rev.load(Ordering::SeqCst),
+            // Paging is an apiserver concern, not a store one — a store list is always
+            // the whole kind (see `fleet_server::paginate`).
+            continue_token: None,
         })
     }
 

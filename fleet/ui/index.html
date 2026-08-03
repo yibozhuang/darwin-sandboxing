@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Everything is bundled and served same-origin from the control plane; nothing
+         is fetched from a third party. Stating that in a policy means an injected
+         <script src> or an exfiltrating fetch() is refused by the browser rather than
+         relied on not to happen. `unsafe-inline` for styles only: the bundler inlines
+         a small critical-CSS block, and style injection is not script execution. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <title>fleet</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
