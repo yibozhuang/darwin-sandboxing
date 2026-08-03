@@ -1,141 +1,171 @@
-//! The built-in web dashboard, served by the apiserver at `/`. It's a single
-//! self-contained page (no external assets, no build step) that polls the same
-//! REST API the CLI uses — so it works anywhere the API does, same-origin, with no
-//! CORS. Deliberately dependency-free: the HTML is embedded in the binary.
+//! The built-in web dashboard, served by the apiserver at `/`.
+//!
+//! The page is a TypeScript single-page app (source in `fleet/ui`, built by `make ui`)
+//! whose bundle is compiled **into this binary**. Serving it from the control plane
+//! itself is what makes it same-origin with the API: no CORS, no second thing to
+//! deploy, no way for the dashboard and the cluster it points at to be different
+//! versions. `build.rs` writes a placeholder page when the SPA hasn't been built, so a
+//! plain `cargo build` needs no node toolchain — see there.
+//!
+//! Everything under here is unauthenticated, exactly like `/healthz`: the bundle is
+//! public code, and the *data* it renders is fetched by the browser with a bearer token
+//! through the normal guarded `/api/v1` surface.
 
-use axum::response::Html;
+use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 
-pub async fn index() -> Html<&'static str> {
-    Html(PAGE)
+#[cfg(feature = "ui")]
+static DIST: include_dir::Dir<'_> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/../../ui/dist");
+
+/// Defence in depth alongside the `<meta>` policy in the page itself.
+///
+/// A header outranks the meta tag and can carry directives the meta form ignores —
+/// `frame-ancestors` among them, which is what stops another site embedding this
+/// dashboard in an iframe and clickjacking an operator into draining a node. Everything
+/// the page needs is same-origin, so the policy is simply "nothing else".
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; \
+     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// The SPA entry point.
+pub async fn index() -> Response {
+    serve("index.html")
 }
 
-const PAGE: &str = r##"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fleet</title>
-<style>
-  :root {
-    --bg: #f6f7f9; --panel: #fff; --ink: #1a1d21; --muted: #6b7280;
-    --line: #e5e7eb; --accent: #2563eb; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0d1117; --panel:#161b22; --ink:#e6edf3; --muted:#8b949e;
-            --line:#30363d; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
-  }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--ink);
-         font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
-  header { display:flex; align-items:baseline; gap:14px; padding:18px 24px;
-           border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
-  header h1 { margin:0; font-size:20px; letter-spacing:.5px; }
-  header h1 b { color:var(--accent); }
-  .sub { color:var(--muted); font-size:13px; }
-  #pulse { margin-left:auto; color:var(--muted); font-size:12px; }
-  main { padding:20px 24px; max-width:1100px; margin:0 auto; display:grid; gap:20px; }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:12px; }
-  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
-  .card .n { font-size:26px; font-weight:600; }
-  .card .l { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.4px; }
-  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; overflow:hidden; }
-  section h2 { margin:0; padding:12px 16px; font-size:13px; text-transform:uppercase;
-               letter-spacing:.5px; color:var(--muted); border-bottom:1px solid var(--line); }
-  table { width:100%; border-collapse:collapse; }
-  th,td { text-align:left; padding:9px 16px; border-bottom:1px solid var(--line); font-size:13px; }
-  th { color:var(--muted); font-weight:500; font-size:11px; text-transform:uppercase; letter-spacing:.4px; }
-  tr:last-child td { border-bottom:none; }
-  td.mono, .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
-  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:600; }
-  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
-  .empty { padding:16px; color:var(--muted); font-size:13px; }
-  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:middle; }
-</style>
-</head>
-<body>
-<header>
-  <h1><b>fleet</b></h1>
-  <span class="sub">darwin sandbox orchestrator</span>
-  <span id="pulse">connecting…</span>
-</header>
-<main>
-  <div class="cards" id="cards"></div>
-  <section><h2>Apps</h2><div id="apps"></div></section>
-  <section><h2>Nodes</h2><div id="nodes"></div></section>
-  <section><h2>Services</h2><div id="services"></div></section>
-  <section><h2>Events</h2><div id="events"></div></section>
-</main>
-<script>
-let asked = false;
-const tok = () => localStorage.getItem('fleet_token') || '';
-const api = p => fetch('/api/v1/'+p, tok() ? {headers:{Authorization:'Bearer '+tok()}} : {})
-  .then(r => {
-    if (r.status === 401) {
-      if (!asked) { asked = true; const t = prompt('fleet API token'); if (t) { localStorage.setItem('fleet_token', t); asked = false; } }
-      return {items:[]};
+/// A hashed build asset (`/assets/index-<hash>.js`).
+pub async fn asset(uri: Uri) -> Response {
+    // `uri.path()` is already normalized by the router and always starts with `/`. The
+    // leading slash has to go because `include_dir` paths are relative — and note that
+    // no user-controlled path ever reaches the filesystem here: the bundle is compiled
+    // in, so a lookup either matches an embedded file or misses.
+    serve(uri.path().trim_start_matches('/'))
+}
+
+/// Client-side routes (`/apps/default/web`) must return the app, not a 404 — a browser
+/// asked to reload one of those sends the path to us, and only the SPA knows what it
+/// means. Anything that looks like an API path is a genuine 404, though: answering
+/// those with HTML would turn a typo'd endpoint into an unparseable response.
+pub async fn fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") || path.starts_with("/raft/") || path.starts_with("/assets/") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    return r.ok ? r.json() : {items:[]};
-  }).then(j=>j.items||[]).catch(()=>[]);
-const esc = s => String(s??'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
-const age = o => {
-  const t = +(o.metadata?.creationTimestamp||0); if(!t) return '';
-  let d = Math.max(0, Math.floor(Date.now()/1000 - t));
-  if(d<60) return d+'s'; if(d<3600) return Math.floor(d/60)+'m';
-  if(d<86400) return Math.floor(d/3600)+'h'; return Math.floor(d/86400)+'d';
-};
-const tbl = (cols, rows) => rows.length
-  ? `<table><thead><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr></thead>`
-    + `<tbody>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`
-  : `<div class="empty">none</div>`;
-
-async function refresh() {
-  try {
-    const [apps,nodes,services,events] = await Promise.all(
-      ['apps','nodes','services','events'].map(api));
-    document.getElementById('pulse').innerHTML =
-      `<span class="dot" style="background:var(--ok)"></span>live · ${new Date().toLocaleTimeString()}`;
-
-    const liveNodes = nodes.filter(n=>n.status?.ready).length;
-    const sandboxes = nodes.reduce((s,n)=>s+(+(n.status?.sandbox_count||0)),0);
-    document.getElementById('cards').innerHTML = [
-      ['Apps', apps.length], ['Nodes', `${liveNodes}/${nodes.length}`],
-      ['Sandboxes', sandboxes], ['Services', services.length],
-    ].map(([l,n])=>`<div class="card"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
-
-    document.getElementById('apps').innerHTML = tbl(['Name','Ready','Image','Age'],
-      apps.map(a=>{
-        const want=+(a.spec?.replicas||0), have=+(a.status?.readyReplicas||0);
-        const cls = have>=want&&want>0?'ok':have>0?'warn':'bad';
-        return [esc(a.metadata?.name), `<span class="pill ${cls}">${have}/${want}</span>`,
-                `<span class="mono">${esc(a.spec?.image)}</span>`, age(a)];
-      }));
-
-    document.getElementById('nodes').innerHTML = tbl(['Name','Status','Sandboxes','Address'],
-      nodes.map(n=>{
-        const ready = n.status?.ready;
-        return [esc(n.metadata?.name),
-          `<span class="${ready?'ok':'bad'}"><span class="dot" style="background:${ready?'var(--ok)':'var(--bad)'}"></span>${ready?'Ready':'NotReady'}</span>`,
-          n.status?.sandbox_count||0, `<span class="mono">${esc(n.status?.address||'')}</span>`];
-      }));
-
-    document.getElementById('services').innerHTML = tbl(['Name','Ports','Endpoints'],
-      services.map(s=>[esc(s.metadata?.name),
-        `<span class="mono">${esc((s.spec?.ports||[]).join(','))}</span>`,
-        (s.status?.endpoints||[]).length]));
-
-    const evs = events.slice().sort((a,b)=>(a.metadata?.creationTimestamp||0)-(b.metadata?.creationTimestamp||0)).slice(-12).reverse();
-    document.getElementById('events').innerHTML = tbl(['Age','Reason','Object','Message'],
-      evs.map(e=>{
-        const io=e.spec?.involvedObject||{}, warn=e.spec?.type==='Warning';
-        return [age(e), `<span class="${warn?'warn':''}">${esc(e.spec?.reason)}</span>`,
-          `<span class="mono">${esc(io.kind)}/${esc(io.name)}</span>`, esc(e.spec?.message)];
-      }));
-  } catch(err) {
-    document.getElementById('pulse').innerHTML =
-      `<span class="dot" style="background:var(--bad)"></span>disconnected`;
-  }
+    index().await
 }
-refresh(); setInterval(refresh, 2000);
-</script>
-</body>
-</html>"##;
+
+#[cfg(feature = "ui")]
+fn serve(path: &str) -> Response {
+    let Some(file) = DIST.get_file(path) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let mut res = (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(mime_of(path)),
+        )],
+        file.contents(),
+    )
+        .into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP),
+    );
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_of(path)),
+    );
+    res
+}
+
+#[cfg(not(feature = "ui"))]
+fn serve(_path: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"))],
+        "this control plane was built without the web UI (cargo feature `ui`)",
+    )
+        .into_response()
+}
+
+/// Asset file names carry a content hash, so their bytes can never change under a given
+/// URL — they are safe to cache forever. `index.html` must never be cached: it is what
+/// names the current hashed bundle, and a stale copy pins a browser to a bundle the
+/// binary no longer contains.
+fn cache_of(path: &str) -> &'static str {
+    if path.starts_with("assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn mime_of(path: &str) -> &'static str {
+    match path.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") | Some("map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("woff2") => "font/woff2",
+        Some("ico") => "image/x-icon",
+        // Unknown extensions are served as bytes rather than guessed at. Paired with
+        // `nosniff`, that means a file we don't recognise can never be interpreted as
+        // script by the browser.
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashed_assets_cache_forever_and_the_entry_point_never_does() {
+        assert!(cache_of("assets/index-abc123.js").contains("immutable"));
+        assert_eq!(cache_of("index.html"), "no-cache");
+    }
+
+    #[test]
+    fn known_types_are_named_and_unknown_ones_are_bytes() {
+        assert_eq!(mime_of("index.html"), "text/html; charset=utf-8");
+        assert_eq!(mime_of("assets/x.js"), "text/javascript; charset=utf-8");
+        assert_eq!(mime_of("assets/x.css"), "text/css; charset=utf-8");
+        assert_eq!(mime_of("weird"), "application/octet-stream");
+        assert_eq!(mime_of("a.unknown"), "application/octet-stream");
+    }
+
+    /// A client-side route reloads into the app; a mistyped API path must still 404, or
+    /// a caller gets HTML where it expects JSON.
+    #[tokio::test]
+    async fn fallback_serves_the_app_but_not_over_the_api() {
+        let html = fallback("/apps/default/web".parse().unwrap()).await;
+        assert_eq!(html.status(), StatusCode::OK);
+
+        for path in ["/api/v1/nope", "/raft/nope", "/assets/missing.js"] {
+            let res = fallback(path.parse().unwrap()).await;
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// The bundle is public, but it must not be embeddable or content-type-sniffable.
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn the_page_carries_its_security_headers() {
+        let res = index().await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let h = res.headers();
+        let csp = h
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(csp.contains("frame-ancestors 'none'"), "clickjacking guard");
+        assert!(csp.contains("default-src 'self'"));
+        assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
+    }
+}

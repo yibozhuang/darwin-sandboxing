@@ -1,0 +1,240 @@
+@import "tailwindcss";
+
+/*
+ * One set of semantic tokens, defined for light and overridden for dark. Components only
+ * ever name the role (`bg-surface`, `text-muted`), never a raw colour — so the dark theme
+ * is this block rather than a `dark:` variant on every element.
+ *
+ * The palette is one accent hue plus four reserved status colours. Status is never
+ * carried by colour alone: every use pairs it with a dot and a word, because roughly one
+ * in twelve men cannot separate the greens from the reds.
+ */
+@theme {
+  --color-canvas: oklch(97.5% 0.004 250);
+  --color-surface: oklch(100% 0 0);
+  --color-surface-2: oklch(96.5% 0.005 250);
+  --color-surface-3: oklch(93.5% 0.007 250);
+  --color-line: oklch(90% 0.007 250);
+  --color-line-strong: oklch(84% 0.01 250);
+  --color-ink: oklch(21% 0.015 250);
+  /* Raised from 52%: muted carries real content here (units, node names, explanations),
+     not just decoration, and at 52% on white it was legible rather than comfortable. */
+  --color-muted: oklch(46% 0.016 250);
+  --color-accent: oklch(53% 0.2 262);
+  --color-accent-soft: oklch(94% 0.04 262);
+  --color-ok: oklch(55% 0.15 150);
+  --color-ok-soft: oklch(94% 0.05 150);
+  --color-warn: oklch(58% 0.13 65);
+  --color-warn-soft: oklch(94% 0.06 75);
+  --color-bad: oklch(55% 0.21 25);
+  --color-bad-soft: oklch(94% 0.05 25);
+
+  --font-sans:
+    ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+
+  /*
+   * The type scale, shifted up one notch from Tailwind's defaults.
+   *
+   * This is an operations tool read for minutes at a time, often on a second monitor at
+   * arm's length — not a marketing page skimmed once. Every step here is 1–2px larger
+   * than stock, and the small end is raised most, because that is where the reading
+   * actually happens: table cells, labels and metadata were the parts that strained.
+   * Setting it here rather than editing hundreds of `text-sm` call sites means the
+   * proportions between steps stay intact.
+   */
+  --text-xs: 0.8125rem; /* 13px — labels, metadata */
+  --text-xs--line-height: 1.15rem;
+  --text-sm: 0.9375rem; /* 15px — table cells, body copy */
+  --text-sm--line-height: 1.4rem;
+  --text-base: 1rem; /* 16px */
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+}
+
+/* Elevation. Two steps only — a resting card and a lifted one — because a dashboard with
+   five depths reads as clutter rather than hierarchy. Tuned per mode: the same shadow
+   that lifts a card off white is invisible on a dark canvas, where a light top edge does
+   the work instead. */
+:root {
+  color-scheme: light;
+  --shadow-1: 0 1px 2px oklch(21% 0.015 250 / 0.05), 0 1px 3px oklch(21% 0.015 250 / 0.04);
+  --shadow-2: 0 4px 12px oklch(21% 0.015 250 / 0.08), 0 2px 4px oklch(21% 0.015 250 / 0.05);
+  --edge: inset 0 1px 0 oklch(100% 0 0 / 0.6);
+  /* A very quiet wash behind the page, so a full-width layout has a centre of gravity
+     instead of reading as a flat sheet. */
+  --page-wash:
+    radial-gradient(1200px 500px at 18% -10%, oklch(53% 0.2 262 / 0.05), transparent 60%),
+    radial-gradient(900px 400px at 100% 0%, oklch(53% 0.2 262 / 0.03), transparent 55%);
+  /* The signature. Accent → a cooler violet, used on the mark, the active nav pill and
+     the meters — the same idea recurring, which is what makes a set of screens read as
+     one product. Never on text that has to be read at small sizes. */
+  --brand-gradient: linear-gradient(135deg, oklch(53% 0.2 262), oklch(48% 0.21 292));
+}
+
+@media (prefers-color-scheme: dark) {
+  @theme {
+    --color-canvas: oklch(16.5% 0.014 258);
+    --color-surface: oklch(20.5% 0.016 258);
+    --color-surface-2: oklch(24.5% 0.018 258);
+    --color-surface-3: oklch(29% 0.02 258);
+    --color-line: oklch(29% 0.018 258);
+    --color-line-strong: oklch(38% 0.02 258);
+    --color-ink: oklch(94% 0.008 250);
+    --color-muted: oklch(74% 0.016 250);
+    --color-accent: oklch(72% 0.15 258);
+    --color-accent-soft: oklch(30% 0.06 258);
+    --color-ok: oklch(74% 0.16 152);
+    --color-ok-soft: oklch(28% 0.05 152);
+    --color-warn: oklch(80% 0.14 78);
+    --color-warn-soft: oklch(30% 0.05 78);
+    --color-bad: oklch(69% 0.19 25);
+    --color-bad-soft: oklch(30% 0.06 25);
+  }
+  :root {
+    color-scheme: dark;
+    --shadow-1: 0 1px 2px oklch(0% 0 0 / 0.4);
+    --shadow-2: 0 8px 24px oklch(0% 0 0 / 0.45), 0 2px 6px oklch(0% 0 0 / 0.3);
+    --edge: inset 0 1px 0 oklch(100% 0 0 / 0.06);
+    --page-wash:
+      radial-gradient(1200px 500px at 18% -10%, oklch(72% 0.15 258 / 0.07), transparent 60%),
+      radial-gradient(900px 400px at 100% 0%, oklch(72% 0.15 258 / 0.05), transparent 55%);
+    --brand-gradient: linear-gradient(135deg, oklch(72% 0.15 258), oklch(68% 0.17 292));
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--page-wash), var(--color-canvas);
+  background-attachment: fixed;
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Tabular figures wherever numbers change in place, so a live count doesn't shift the
+   columns beside it on every tick. */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* A card: surface, hairline, resting elevation, and a light top edge that reads as a
+   physical bevel in dark mode. */
+.card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  box-shadow: var(--shadow-1), var(--edge);
+}
+
+/* Lift on hover, for cards that are also links. The transform is 1px — enough to feel
+   responsive, not enough to shift the layout around it. */
+.card-interactive {
+  transition:
+    box-shadow 160ms ease,
+    transform 160ms ease,
+    border-color 160ms ease;
+}
+.card-interactive:hover {
+  box-shadow: var(--shadow-2), var(--edge);
+  transform: translateY(-1px);
+  border-color: var(--color-line-strong);
+}
+
+/* The wordmark, filled with the signature gradient. Falls back to the accent wherever
+   background-clip:text is unsupported, so it never renders invisible. */
+.brand-text {
+  background: var(--brand-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+@supports not (background-clip: text) {
+  .brand-text {
+    background: none;
+    color: var(--color-accent);
+  }
+}
+
+/* Display figures. Tighter than body text, because at 2rem the default tracking on a
+   run of digits reads as loose. */
+.figure {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  font-feature-settings: "ss01";
+}
+
+/* The live indicator. A slow halo, so "this page is streaming" is legible from across a
+   room without the dot drawing the eye during real work. */
+@keyframes halo {
+  0% {
+    box-shadow: 0 0 0 0 currentColor;
+    opacity: 1;
+  }
+  70% {
+    box-shadow: 0 0 0 5px transparent;
+    opacity: 0.85;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    opacity: 1;
+  }
+}
+.pulse {
+  animation: halo 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* A value that just changed, flashed once. Live data that mutates silently is easy to
+   miss; this makes an update perceptible without moving anything. */
+@keyframes flash {
+  from {
+    background-color: var(--color-accent-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+.flash {
+  animation: flash 900ms ease-out;
+  border-radius: 6px;
+}
+
+/* Content arriving, once. Applied to the page body so a route change resolves instead of
+   snapping — deliberately short, because an ops tool that makes you wait to read a number
+   is worse than one that is plain. */
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.rise {
+  animation: rise 260ms ease-out both;
+}
+
+/* Every animation above is decoration over data that is already legible, so all of it
+   goes away when the reader has asked for less motion. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .card-interactive:hover {
+    transform: none;
+  }
+}

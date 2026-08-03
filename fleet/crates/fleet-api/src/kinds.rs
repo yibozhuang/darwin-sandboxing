@@ -479,13 +479,85 @@ impl Resources {
     }
 }
 
-/// A Node's advertised capacity (set by its agent).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+/// A Node's advertised capacity (set by its agent) plus what the control plane
+/// derives about it on read.
+///
+/// Typed so the shape is in the generated OpenAPI: a status is what a dashboard
+/// renders most, and an untyped `status` object means every consumer guesses. Every
+/// field is `default`ed — a status is assembled by several writers (the agent, the
+/// scheduler, the subnet/overlay controllers) and no single one of them sets all of it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct NodeStatus {
+    #[serde(default)]
+    pub cpu_cores: f64,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub gpu: bool,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub ready: bool,
+    /// Sandboxes the node reported this heartbeat. Injected on read from in-memory
+    /// liveness, never stored per tick — see the scale model.
+    #[serde(default)]
+    pub sandbox_count: u32,
+    /// The agent's API address (`host:port`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// Unix seconds of the last heartbeat the control plane recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat: Option<u64>,
+    /// How stale that heartbeat is right now. Injected on read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_age_secs: Option<u64>,
+    /// The node's per-sandbox IP range on the overlay.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subnet: String,
+    /// Where peers reach this node's overlay tunnel.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub overlay_endpoint: String,
+    /// Resources the scheduler has committed to replicas placed here. Derived from
+    /// App placements and only present when a read asks for it (`?allocation=true`)
+    /// — computing it costs a scan of every App's placement map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated: Option<Allocation>,
+}
+
+/// A Node's spec: the operator-set scheduling switches behind `fleet cordon`/`drain`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct NodeSpec {
+    /// Cordoned: keeps its existing replicas, takes no new ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unschedulable: bool,
+    /// Draining: existing replicas are evicted and rescheduled elsewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draining: bool,
+}
+
+/// Committed CPU + memory, in the same units a Node advertises capacity in.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct Allocation {
     pub cpu_cores: f64,
     pub memory_bytes: u64,
-    pub gpu: bool,
-    pub os_version: String,
-    pub ready: bool,
-    pub sandbox_count: u32,
+}
+
+/// An App's observed state, written by the scheduler.
+///
+/// `replicas` is desired, `scheduledReplicas` is what the scheduler placed, and
+/// `readyReplicas` is what the agents actually report running and passing their
+/// health check. The last two differ whenever a replica is placed but cannot start
+/// (bad image, crash loop) — which is exactly the case an operator needs to see.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct AppStatus {
+    #[serde(default)]
+    pub replicas: u32,
+    #[serde(default, rename = "readyReplicas")]
+    pub ready_replicas: u32,
+    #[serde(default, rename = "scheduledReplicas")]
+    pub scheduled_replicas: u32,
+    /// replica name (`<app>-<index>`) -> node it is placed on. One compact map per
+    /// App is how placement stays off the object count — there is no per-sandbox object.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub placement: BTreeMap<String, String>,
 }
