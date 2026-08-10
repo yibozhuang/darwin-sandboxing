@@ -1,8 +1,8 @@
 //! Guarantee `fleet/ui/dist` exists before `include_dir!` reads it at compile time.
 //!
 //! The dashboard is a TypeScript SPA built by `make ui`, and its output is gitignored —
-//! so on a fresh clone, or in the Rust-only CI job, the directory simply isn't there and
-//! `include_dir!` would fail to compile. Writing a placeholder here is what keeps the
+//! so on a fresh clone, or in any build that hasn't run `make ui`, the directory simply
+//! isn't there and `include_dir!` would fail to compile. Writing a placeholder here keeps the
 //! node toolchain a requirement of `make ui` alone: `cargo build` and `cargo test` work
 //! on a machine with no npm at all, and the binary they produce serves a page that says
 //! exactly why it is a placeholder rather than 404ing or, worse, failing to build.

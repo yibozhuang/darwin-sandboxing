@@ -19,7 +19,15 @@ impl Cluster {
     pub async fn start(bin: &Path, voters: usize, learners: usize) -> Result<Cluster> {
         anyhow::ensure!(voters >= 1, "need at least 1 voter");
         let total = voters + learners;
-        let base = std::env::temp_dir().join(format!("fleet-scale-cp-{}", std::process::id()));
+        // One directory per CLUSTER, not per process: two `Cluster`s can be alive at once
+        // (a migration builds the target while the source keeps serving). Keying this on the
+        // pid alone made them collide three ways — the second cluster's `remove_dir_all`
+        // below wiped the first's raft log, both clusters' node 0 wrote the same `cp0` data
+        // dir, and destroying either deleted the other's state.
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("fleet-scale-cp-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let ports: Vec<u16> = (0..total).map(|_| free_port()).collect();
         let urls: Vec<String> = ports
@@ -31,7 +39,12 @@ impl Cluster {
         let mut children = Vec::new();
         // node 0 bootstraps
         children.push(spawn_server(bin, ports[0], &base.join("cp0"), None, false)?);
-        wait_healthz(&leader, Duration::from_secs(20)).await?;
+        // Generous startup waits, for the same reason the Raft election timeouts are: a
+        // cluster does not always come up on an idle machine. This one may be cold-starting
+        // while another cluster and every simulated agent are still running, so it competes
+        // with all of them for CPU. The waits return as soon as the node answers, so the
+        // slack costs nothing when startup is fast and only buys headroom when it isn't.
+        wait_healthz(&leader, Duration::from_secs(60)).await?;
         // remaining voters join the quorum, then learners join as read replicas
         for (i, &port) in ports.iter().enumerate().skip(1) {
             let is_learner = i >= voters;
@@ -44,11 +57,11 @@ impl Cluster {
             )?);
         }
         if voters > 1 {
-            wait_members(&leader, voters, Duration::from_secs(45)).await?;
+            wait_members(&leader, voters, Duration::from_secs(90)).await?;
         }
         // wait for every node (learners included) to be reachable + settle
         for u in &urls[1..] {
-            wait_healthz(u, Duration::from_secs(30)).await?;
+            wait_healthz(u, Duration::from_secs(60)).await?;
         }
         if learners > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await; // let learners catch up
