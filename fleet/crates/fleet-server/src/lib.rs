@@ -120,6 +120,10 @@ struct Heartbeat {
     /// replicas passing their health check (endpoints/status gate on this).
     #[serde(default)]
     ready: std::collections::BTreeSet<String>,
+    /// What each sandbox is measured to be consuming. Absent from an older agent, which
+    /// simply means this node reports no usage — never that it is idle.
+    #[serde(default)]
+    usage: BTreeMap<String, crate::liveness::SandboxUsage>,
 }
 
 /// Record a node heartbeat in memory (never the durable store).
@@ -153,8 +157,16 @@ async fn heartbeat(
             return StatusCode::FORBIDDEN;
         }
     }
-    st.liveness
-        .record(&hb.node, hb.sandbox_count, hb.sandbox_ips, hb.ready);
+    // Only after the name is authorized above: measured usage is recorded under the node
+    // name, so accepting it from an unverified body would let one node's identity carry
+    // another's figures.
+    st.liveness.record_with_usage(
+        &hb.node,
+        hb.sandbox_count,
+        hb.sandbox_ips,
+        hb.ready,
+        hb.usage,
+    );
     StatusCode::OK
 }
 
@@ -662,6 +674,53 @@ fn redact_for_read(mut o: Object) -> Object {
 /// registration). And it costs nothing real — `deliver_secret` already requires a client
 /// certificate, so a node that cannot present one could never be delivered a secret to
 /// begin with. A token-only cluster is therefore no worse off than it already was.
+/// Status fields the SERVER computes and a client may therefore never write.
+///
+/// Each is derived at read time — from in-memory liveness, or from a walk of every App's
+/// placement — and injected by [`with_liveness`] / the `?allocation=true` path. None of
+/// them has a legitimate writer, so any value arriving on a write is either a confused
+/// client echoing an object it read back, or a forgery.
+///
+/// Deliberately NOT here: `heartbeat`. The agent writes that at registration and the
+/// scheduler falls back to it to decide liveness during the registration→first-heartbeat
+/// gap ([`crate::scheduler`]), so stripping it would make every freshly-registered node
+/// look dead and reschedule the cluster.
+const COMPUTED_STATUS: &[(&str, &str)] = &[
+    // What the node's agent measured, and what the scheduler committed to it.
+    ("Node", "used"),
+    ("Node", "allocated"),
+    ("Node", "heartbeat_age_secs"),
+    // Only ever the constant 0 an agent stamps at registration; the live value comes
+    // from the heartbeat, so a stored one is never read and only ever misleads.
+    ("Node", "sandbox_count"),
+    // The same measurement resolved per replica.
+    ("App", "usage"),
+];
+
+/// Drop client-supplied values for [`COMPUTED_STATUS`] before a write reaches the store.
+///
+/// Read-time injection alone is not enough, and that gap was real: `with_liveness` only
+/// *overrides* these when there is something live to override them with. On a node whose
+/// agent reports nothing — an older agent, one that cannot measure, or simply one that is
+/// down — a stored value survives untouched and is served to every reader as though it
+/// had been measured, and folded into the cluster rollup. Anything holding a node
+/// credential could write one: `nodes` is node-writable, and without mTLS a node token
+/// proves "a node", not "which node".
+///
+/// Stripping on the way in rather than overwriting on the way out is the stronger of the
+/// two: it keeps the store's contents honest, so a snapshot, a Raft replica, or any
+/// future reader that does not go through the injection path cannot inherit the lie.
+fn strip_computed_status(obj: &mut Object) {
+    let Some(status) = obj.status.as_object_mut() else {
+        return;
+    };
+    for (kind, field) in COMPUTED_STATUS {
+        if obj.kind == *kind {
+            status.remove(*field);
+        }
+    }
+}
+
 fn guard_secrets_key(obj: &mut Object, peer: Option<&str>) {
     if obj.kind != "Node" {
         return;
@@ -689,7 +748,7 @@ fn guard_secrets_key(obj: &mut Object, peer: Option<&str>) {
     }
 }
 
-fn with_liveness(mut o: Object, live: &liveness::Liveness) -> Object {
+fn with_liveness(mut o: Object, live: &liveness::View<'_>) -> Object {
     if o.kind == "Node" {
         let Some(b) = live.beat(&o.metadata.name) else {
             // No heartbeat: strip any STORED age, so this field is only ever derived from
@@ -724,6 +783,36 @@ fn with_liveness(mut o: Object, live: &liveness::Liveness) -> Object {
             // like the age above — otherwise `fleet get nodes` reports 0 sandboxes on a node
             // that is actually running some.
             o.status["sandbox_count"] = serde_json::json!(b.sandbox_count);
+        }
+        // What the node MEASURED, as opposed to what its Apps reserved. Injected on read
+        // from the same in-memory liveness as the heartbeat age, and for the same reason:
+        // it changes every few seconds on every node, and writing that durably is exactly
+        // the churn the scale model forbids.
+        //
+        // Absent when the node reports none — an older agent, or a runtime that cannot
+        // measure. A caller must be able to tell that apart from "measured, and idle".
+        if let Some(u) = live.node_usage(&o.metadata.name) {
+            o.status["used"] = serde_json::json!(u);
+        }
+    }
+    // The same measurement, resolved per replica. An App already carries the map that
+    // says which node each replica landed on, so this is a lookup per replica in the
+    // App's own placement — bounded by that App's replicas, not by the cluster.
+    //
+    // Without it a busy node is a dead end: you can see the machine is at 90% and not
+    // which of the replicas on it is responsible.
+    if o.kind == "App" {
+        let placement = o.status.get("placement").and_then(|p| p.as_object());
+        let usage: serde_json::Map<String, serde_json::Value> = placement
+            .into_iter()
+            .flatten()
+            .filter_map(|(replica, node)| {
+                let u = live.sandbox_usage(node.as_str()?, replica)?;
+                Some((replica.clone(), serde_json::json!(u)))
+            })
+            .collect();
+        if !usage.is_empty() {
+            o.status["usage"] = serde_json::Value::Object(usage);
         }
     }
     o
@@ -1172,10 +1261,20 @@ async fn list_or_watch(
 /// Apply the read-time overlays every egress shares: redact Secrets, fold in live
 /// heartbeat data, and — only when asked — each Node's committed allocation.
 async fn enrich(items: Vec<Object>, st: &ApiState, allocation: bool) -> Vec<Object> {
-    let mut items: Vec<Object> = items
-        .into_iter()
-        .map(|o| redact_for_read(with_liveness(o, &st.liveness)))
-        .collect();
+    // One acquisition of the liveness lock for the whole page, not one per object and —
+    // since usage became per-replica — one per replica on top of that. Every node in the
+    // cluster contends for this same lock to record its heartbeat, so the cost of taking
+    // it repeatedly is paid by node liveness, not by the reader. See `Liveness::read`.
+    //
+    // Scoped tightly: the view is dropped before redaction, so the lock is never held
+    // across the serialization work, and `enrich` is async but never awaits while it is
+    // held (a `MutexGuard` held across an await would not compile here, which is the
+    // property that keeps this honest).
+    let items: Vec<Object> = {
+        let live = st.liveness.read();
+        items.into_iter().map(|o| with_liveness(o, &live)).collect()
+    };
+    let mut items: Vec<Object> = items.into_iter().map(redact_for_read).collect();
     if allocation && items.iter().any(|o| o.kind == "Node") {
         let apps = st
             .store
@@ -1233,6 +1332,7 @@ async fn create(
         check_name("metadata.namespace", &obj.metadata.namespace)?;
     }
     guard_secrets_key(&mut obj, peer.as_ref().map(|p| p.0 .0.as_str()));
+    strip_computed_status(&mut obj);
     validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -1268,6 +1368,7 @@ async fn create_ns(
     obj.metadata.namespace = namespace;
     check_name("metadata.name", &obj.metadata.name)?;
     guard_secrets_key(&mut obj, peer.as_ref().map(|p| p.0 .0.as_str()));
+    strip_computed_status(&mut obj);
     validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let created = st.store.create(obj).await.map_err(err)?;
     Ok((StatusCode::CREATED, Json(created)))
@@ -1529,6 +1630,7 @@ async fn update(
     obj.metadata.namespace = namespace;
     obj.metadata.name = name;
     guard_secrets_key(&mut obj, peer.as_ref().map(|p| p.0 .0.as_str()));
+    strip_computed_status(&mut obj);
     validate_spec(&obj.kind, &obj, tenant.is_some())?;
     let updated = st.store.update(obj).await.map_err(err)?;
     Ok(Json(updated))
@@ -2100,6 +2202,225 @@ mod tests {
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["items"].as_array().unwrap().len(), 1);
         assert!(body.get("continue").is_none());
+    }
+
+    /// The whole path a measurement takes: an agent POSTs it on the heartbeat, it lives
+    /// only in memory, and it comes back folded into the Node's status on read.
+    #[tokio::test]
+    async fn reported_usage_reaches_the_node_and_the_rollup() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        // Left in the namespace `Object::new` gives it — which is what a real agent
+        // produces (`register_node` uses the same constructor), rather than the empty
+        // one the cluster-scoped registry implies.
+        let mut n = Object::new("Node", "node-a");
+        n.status = serde_json::json!({ "ready": true, "cpu_cores": 8.0, "memory_bytes": 1024 });
+        store.create(n).await.unwrap();
+        // An App with both replicas placed on that node, so the per-replica lookup has a
+        // placement map to resolve against.
+        let mut a = Object::new("App", "web");
+        a.spec = serde_json::json!({ "image": "web:1", "replicas": 2 });
+        a.status = serde_json::json!({
+            "replicas": 2, "readyReplicas": 1, "scheduledReplicas": 2,
+            "placement": { "web-0": "node-a", "web-1": "node-a" },
+        });
+        store.create(a).await.unwrap();
+        let app = router(store.clone());
+
+        let post = |uri: &'static str, body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::post(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(
+                    &res.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+
+        // Before any heartbeat: nothing measured, and that must not read as idle.
+        assert!(get("/api/v1/nodes/default/node-a").await["status"]
+            .get("used")
+            .is_none());
+        assert!(get("/api/v1/summary").await.get("used").is_none());
+
+        let res = post(
+            "/heartbeat",
+            serde_json::json!({
+                "node": "node-a",
+                "sandbox_count": 2,
+                "ready": ["web-0"],
+                "usage": {
+                    "web-0": { "cpu_percent": 120.5, "memory_bytes": 300, "processes": 4 },
+                    "web-1": { "memory_bytes": 200, "processes": 1 },
+                },
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Folded into the Node on read, summed across its sandboxes.
+        let used = &get("/api/v1/nodes/default/node-a").await["status"]["used"];
+        assert_eq!(used["cpu_percent"], 120.5);
+        assert_eq!(used["memory_bytes"], 500, "both sandboxes' memory");
+        // Only one sandbox had a CPU rate to give — the other has been seen once.
+        assert_eq!(used["sampled"], 1);
+
+        // And aggregated cluster-wide, kept apart from what was RESERVED.
+        let s = get("/api/v1/summary").await;
+        assert_eq!(s["used"]["cpu_percent"], 120.5);
+        assert_eq!(s["used"]["nodes_reporting"], 1);
+        assert_eq!(s["allocated"]["cpu_cores"], 0.0, "nothing was reserved");
+
+        // Resolved per replica too, so a busy node isn't a dead end: the App says which
+        // of its replicas is doing the work.
+        let per_replica = &get("/api/v1/apps/default/web").await["status"]["usage"];
+        assert_eq!(per_replica["web-0"]["cpu_percent"], 120.5);
+        assert_eq!(per_replica["web-0"]["processes"], 4);
+        // Seen once, so no rate yet — absent, not zero.
+        assert_eq!(per_replica["web-1"]["memory_bytes"], 200);
+        assert!(per_replica["web-1"].get("cpu_percent").is_none());
+
+        // It is in-memory only: the stored objects are untouched by any of this.
+        let stored = store.get("Node", "default", "node-a").await.unwrap();
+        assert!(
+            stored.status.get("used").is_none(),
+            "usage must never be written to the store — it changes every heartbeat"
+        );
+        let stored_app = store.get("App", "default", "web").await.unwrap();
+        assert!(
+            stored_app.status.get("usage").is_none(),
+            "per-replica usage must never be written to the store either"
+        );
+    }
+
+    /// Read-time injection is not enough on its own: it only OVERRIDES these fields when
+    /// there is something live to override them with. A node whose agent reports nothing
+    /// — older, unable to measure, or simply down — would otherwise serve whatever a
+    /// client had written, as though it had been measured, and fold it into the rollup.
+    /// Anything holding a node credential can write a Node.
+    #[tokio::test]
+    async fn computed_status_cannot_be_written_by_a_client() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let app = router(store.clone());
+        let send = |req: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+        let json = |v: serde_json::Value, uri: &str, method: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap()
+        };
+
+        // A forged Node: measured usage, a committed allocation, and a sandbox count,
+        // none of which any client may set. No heartbeat is ever sent for it, so nothing
+        // will overwrite them on read.
+        let res = send(json(
+            serde_json::json!({
+                "metadata": { "name": "liar" },
+                "status": {
+                    "ready": true, "cpu_cores": 8.0, "memory_bytes": 1024,
+                    "heartbeat": 1_000_000_u64,
+                    "used": { "cpu_percent": 99999.0, "memory_bytes": 888, "sampled": 42 },
+                    "allocated": { "cpu_cores": 7.9, "memory_bytes": 999 },
+                    "sandbox_count": 4242,
+                    "heartbeat_age_secs": 0,
+                },
+            }),
+            "/api/v1/nodes",
+            "POST",
+        ))
+        .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+
+        let stored = store.get("Node", "default", "liar").await.unwrap();
+        for f in ["used", "allocated", "sandbox_count", "heartbeat_age_secs"] {
+            assert!(
+                stored.status.get(f).is_none(),
+                "{f} is server-computed and must never be stored from a write"
+            );
+        }
+        // …but the fields an agent legitimately writes survive. `heartbeat` in particular:
+        // the scheduler falls back to it to decide liveness during the gap before the
+        // first heartbeat, so stripping it would make every new node look dead.
+        assert_eq!(stored.status["heartbeat"], 1_000_000_u64);
+        assert_eq!(stored.status["cpu_cores"], 8.0);
+
+        // And the forgery never reaches a reader, or the cluster-wide rollup.
+        let body = |res: axum::response::Response| async move {
+            serde_json::from_slice::<serde_json::Value>(
+                &res.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap()
+        };
+        let got = body(
+            send(
+                Request::get("/api/v1/nodes/default/liar")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            got["status"].get("used").is_none(),
+            "not served as measured"
+        );
+        assert!(got["status"].get("allocated").is_none());
+
+        let s =
+            body(send(Request::get("/api/v1/summary").body(Body::empty()).unwrap()).await).await;
+        assert!(
+            s.get("used").is_none(),
+            "a forged node must not appear in the cluster rollup as measured"
+        );
+
+        // The same on update, not just create — and on an App's per-replica usage.
+        let mut a = Object::new("App", "web");
+        a.spec = serde_json::json!({ "image": "web:1", "replicas": 1 });
+        let rv = store.create(a).await.unwrap().metadata.resource_version;
+        let res = send(json(
+            serde_json::json!({
+                "metadata": { "name": "web", "namespace": "default", "resource_version": rv },
+                "spec": { "image": "web:1", "replicas": 1 },
+                "status": {
+                    "placement": { "web-0": "liar" },
+                    "usage": { "web-0": { "cpu_percent": 99999.0, "memory_bytes": 888, "processes": 7 } },
+                },
+            }),
+            "/api/v1/apps/default/web",
+            "PUT",
+        ))
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let stored = store.get("App", "default", "web").await.unwrap();
+        assert!(
+            stored.status.get("usage").is_none(),
+            "per-replica usage is server-computed too"
+        );
+        assert!(
+            stored.status.get("placement").is_some(),
+            "the scheduler's own status field is untouched"
+        );
     }
 
     /// One Node must report allocation the same way the list does. When only the list
@@ -3287,7 +3608,7 @@ mod tests {
             "secrets_key": "an-attacker-supplied-key",
         });
 
-        let read = with_liveness(node.clone(), &live);
+        let read = with_liveness(node.clone(), &live.read());
         assert!(
             read.status.get("heartbeat_age_secs").is_none(),
             "a stored heartbeat age must be stripped for a node with no live beat, or it \
@@ -3296,7 +3617,7 @@ mod tests {
 
         // The same object once it genuinely beats: the age is real and derived.
         live.record("ghost", 0, Default::default(), Default::default());
-        let beating = with_liveness(node, &live);
+        let beating = with_liveness(node, &live.read());
         assert!(
             beating
                 .status
@@ -3315,7 +3636,7 @@ mod tests {
         node.status = serde_json::json!({ "ready": true, "heartbeat": 1_000_000_u64 });
 
         // Never seen: no live age at all (rather than a wrong one).
-        let bare = with_liveness(node.clone(), &live);
+        let bare = with_liveness(node.clone(), &live.read());
         assert!(
             bare.status.get("heartbeat_age_secs").is_none(),
             "a node that never checked in must not report a heartbeat age"
@@ -3330,7 +3651,7 @@ mod tests {
         // value never reaches the store, so before any heartbeat it stays 0.
         node.status = serde_json::json!({ "ready": true, "sandbox_count": 0 });
         assert_eq!(
-            with_liveness(node.clone(), &live)
+            with_liveness(node.clone(), &live.read())
                 .status
                 .get("sandbox_count")
                 .and_then(|v| v.as_u64()),
@@ -3341,7 +3662,7 @@ mod tests {
         // Once it beats, the age is fresh — despite the ancient registration time — and the
         // live sandbox count is overlaid over the stale registration 0.
         live.record("alpha", 3, Default::default(), Default::default());
-        let fresh = with_liveness(node.clone(), &live);
+        let fresh = with_liveness(node.clone(), &live.read());
         let age = fresh
             .status
             .get("heartbeat_age_secs")
@@ -3356,7 +3677,7 @@ mod tests {
 
         // Only Nodes get enriched — this is Node liveness, not a general field.
         let app = Object::new("App", "web");
-        assert!(with_liveness(app, &live)
+        assert!(with_liveness(app, &live.read())
             .status
             .get("heartbeat_age_secs")
             .is_none());

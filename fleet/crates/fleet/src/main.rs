@@ -822,18 +822,35 @@ async fn main() -> Result<()> {
                 let rt: Arc<dyn fleet_agent::Runtime> = if mock_runtime {
                     Arc::new(fleet_agent::MockRuntime::default())
                 } else {
-                    Arc::new(fleet_agent::KegRuntime)
+                    Arc::new(fleet_agent::KegRuntime::default())
                 };
                 // In-process agent records liveness directly into the shared tracker.
                 let live = liveness.clone();
-                let hb: fleet_agent::Heartbeat = std::sync::Arc::new(
-                    move |node: String,
-                          count: u64,
-                          ips: std::collections::BTreeMap<String, String>,
-                          ready: Vec<String>| {
-                        live.record(&node, count, ips, ready.into_iter().collect())
-                    },
-                );
+                let hb: fleet_agent::Heartbeat =
+                    std::sync::Arc::new(move |b: fleet_agent::Beat| {
+                        live.record_with_usage(
+                            &b.node,
+                            b.sandbox_count,
+                            b.sandbox_ips,
+                            b.ready.into_iter().collect(),
+                            // The in-process dev agent's sampler and the control plane's
+                            // wire type are the same shape; convert rather than couple the
+                            // crates.
+                            b.usage
+                                .into_iter()
+                                .map(|(k, u)| {
+                                    (
+                                        k,
+                                        fleet_server::liveness::SandboxUsage {
+                                            cpu_percent: u.cpu_percent,
+                                            memory_bytes: u.memory_bytes,
+                                            processes: u.processes,
+                                        },
+                                    )
+                                })
+                                .collect(),
+                        )
+                    });
                 tokio::spawn(fleet_agent::run(
                     store.clone(),
                     rt,
@@ -1028,23 +1045,27 @@ async fn main() -> Result<()> {
             let rt: Arc<dyn fleet_agent::Runtime> = if mock_runtime {
                 Arc::new(fleet_agent::MockRuntime::default())
             } else {
-                Arc::new(fleet_agent::KegRuntime)
+                Arc::new(fleet_agent::KegRuntime::default())
             };
             // Report liveness to the control plane's in-memory /heartbeat (never the
             // durable store), so a fleet of nodes doesn't flood it with writes.
             let hb_agent = fleet_api::client::build_agent();
             let hb_server = cli.server.trim_end_matches('/').to_string();
-            let hb: fleet_agent::Heartbeat = std::sync::Arc::new(
-                move |node: String,
-                      count: u64,
-                      ips: std::collections::BTreeMap<String, String>,
-                      ready: Vec<String>| {
-                    sandbox_count.store(count, std::sync::atomic::Ordering::Relaxed);
-                    let _ = hb_agent.post(&format!("{hb_server}/heartbeat")).send_json(
-                        serde_json::json!({ "node": node, "sandbox_count": count, "sandbox_ips": ips, "ready": ready }),
-                    );
-                },
-            );
+            let hb: fleet_agent::Heartbeat = std::sync::Arc::new(move |b: fleet_agent::Beat| {
+                sandbox_count.store(b.sandbox_count, std::sync::atomic::Ordering::Relaxed);
+                let _ =
+                    hb_agent
+                        .post(&format!("{hb_server}/heartbeat"))
+                        .send_json(serde_json::json!({
+                            "node": b.node,
+                            "sandbox_count": b.sandbox_count,
+                            "sandbox_ips": b.sandbox_ips,
+                            "ready": b.ready,
+                            // What each sandbox is actually using. An older control plane
+                            // ignores the field; a newer one reports it.
+                            "usage": b.usage,
+                        }));
+            });
             tracing::info!(node = %name, server = %cli.server, "node agent starting");
             // Keep our identity fresh — a short-lived certificate is only better than a
             // token if something renews it. Only for the certificate the bootstrap

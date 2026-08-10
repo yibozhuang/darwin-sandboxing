@@ -34,6 +34,21 @@ import { nodeState, utilization } from "./Nodes";
  */
 const CLUSTER_SCOPED = "";
 
+/**
+ * One resource cell: the measured figure, with the reservation beneath it as context.
+ *
+ * The two are different claims and the layout says so. A dash is not zero — it means
+ * nothing measured this app's replicas here, and a `0` would assert they are idle.
+ */
+function Measured({ measured, reserved }: { measured: string | null; reserved: string | null }) {
+  return (
+    <>
+      <div className={measured ? "" : "text-muted"}>{measured ?? "—"}</div>
+      {reserved && <div className="text-xs text-muted">{reserved}</div>}
+    </>
+  );
+}
+
 export function NodeDetail() {
   const { name = "" } = useParams();
   // `allocation` is what makes the capacity panel real; without it the node reports
@@ -102,7 +117,20 @@ export function NodeDetail() {
                   : `${formatBytes(node.status?.memory_bytes ?? 0)} capacity`,
               ],
               [
-                "Utilization",
+                "In use now",
+                // The measured half. Distinct from everything else in this panel, which
+                // is what was RESERVED — and on a cluster whose Apps declare no
+                // resources, the only one of the two that says anything.
+                node.status?.used
+                  ? `${formatCores(node.status.used.cpu_percent / 100)} cores · ${formatBytes(
+                      node.status.used.memory_bytes,
+                    )} across ${node.status.used.sampled} sampled sandbox${
+                      node.status.used.sampled === 1 ? "" : "es"
+                    }`
+                  : "not reported — this node's agent does not measure usage",
+              ],
+              [
+                "Reserved",
                 // Three different things that all look like "0%" if not distinguished:
                 // the control plane not reporting, the apps declaring no request, and a
                 // genuinely idle node.
@@ -110,7 +138,7 @@ export function NodeDetail() {
                   ? "not reported by this control plane"
                   : util === 0 && replicaCount > 0
                     ? "0% — the apps here declare no resources"
-                    : `${(util * 100).toFixed(0)}% (dominant resource)`,
+                    : `${(util * 100).toFixed(0)}% of capacity (dominant resource)`,
               ],
               ["GPU", node.status?.gpu ? "yes" : "no"],
               ["Sandboxes", node.status?.sandbox_count ?? 0],
@@ -180,15 +208,20 @@ export function NodeDetail() {
                 <th className="w-px whitespace-nowrap px-4 py-2 text-right font-medium">Replicas</th>
                 <th className="w-px whitespace-nowrap px-4 py-2 text-right font-medium">CPU</th>
                 <th className="w-px whitespace-nowrap px-4 py-2 text-right font-medium">Memory</th>
-                <th className="w-px whitespace-nowrap px-4 py-2 text-right font-medium">Share</th>
+                <th className="w-px whitespace-nowrap px-4 py-2 text-right font-medium">
+                  Share of node
+                </th>
               </tr>
             </thead>
             <tbody>
               {onNode.map((a: NodeApp) => {
                 // Share of this node's CPU, so a heavy tenant is obvious without
-                // arithmetic. Falls back to memory when the node advertises no cores.
+                // arithmetic. Measured where it exists and reserved otherwise: on a
+                // cluster whose Apps declare no `resources`, the reserved share is 0
+                // for every row, which says nothing about who is loading the machine.
                 const cap = node.status?.cpu_cores ?? 0;
-                const share = cap > 0 ? (a.cpu / cap) * 100 : 0;
+                const cores = a.sampled > 0 ? a.usedCpuPercent / 100 : a.cpu;
+                const share = cap > 0 ? (cores / cap) * 100 : 0;
                 return (
                   <tr
                     key={`${a.namespace}/${a.app}`}
@@ -209,10 +242,16 @@ export function NodeDetail() {
                       {a.replicas.length}
                     </td>
                     <td className="tnum w-px whitespace-nowrap px-4 py-2.5 text-right text-sm">
-                      {a.cpu ? formatCores(a.cpu) : <span className="text-muted">not set</span>}
+                      <Measured
+                        measured={a.sampled > 0 ? formatCores(a.usedCpuPercent / 100) : null}
+                        reserved={a.cpu ? `${formatCores(a.cpu)} reserved` : null}
+                      />
                     </td>
                     <td className="tnum w-px whitespace-nowrap px-4 py-2.5 text-right text-sm">
-                      {a.memory ? formatBytes(a.memory) : <span className="text-muted">not set</span>}
+                      <Measured
+                        measured={a.sampled > 0 ? formatBytes(a.usedMemoryBytes) : null}
+                        reserved={a.memory ? `${formatBytes(a.memory)} reserved` : null}
+                      />
                     </td>
                     <td className="w-px whitespace-nowrap px-4 py-2.5 text-right">
                       <span className="flex items-center justify-end gap-2">
@@ -237,11 +276,19 @@ export function NodeDetail() {
             "unknown", it is unconstrained — the scheduler places it without counting it
             against this node, which is also why the committed figures above can read 0
             on a busy machine. */}
-        {onNode.some((a) => !a.cpu && !a.memory) && (
+        {onNode.length > 0 && (
           <p className="border-t border-line px-4 py-3 text-xs text-muted">
-            Apps showing <strong className="font-medium">not set</strong> declare no{" "}
-            <Mono>resources</Mono>. The scheduler places them without reserving capacity,
-            so they do not appear in the committed totals above.
+            {onNode.some((a) => a.sampled > 0)
+              ? "CPU and memory are what these sandboxes are measured to be using, sampled by this node's agent."
+              : "This node's agent reports no measurements yet."}{" "}
+            {onNode.some((a) => !a.cpu && !a.memory) && (
+              <>
+                Apps showing no <strong className="font-medium">reserved</strong> figure
+                declare no <Mono>resources</Mono>: the scheduler places them without
+                reserving capacity, so they do not appear in the committed totals above —
+                however busy they are.
+              </>
+            )}
           </p>
         )}
       </Section>

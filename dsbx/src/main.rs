@@ -13,7 +13,9 @@ mod policy;
 mod sandbox;
 mod spawn;
 mod state;
-mod sys;
+// `sys` lives in this crate's library half so the agent can sample a sandbox's process
+// group without shelling out — one definition of the kernel structs, not two.
+use dsbx::sys;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};

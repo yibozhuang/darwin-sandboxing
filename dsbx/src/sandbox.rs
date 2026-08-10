@@ -12,8 +12,8 @@
 //!   * Network and exec are denied unless explicitly allowed.
 
 use crate::policy::Isolation;
-use crate::sys;
 use anyhow::{bail, Result};
+use dsbx::sys;
 use std::ffi::{CStr, CString};
 use std::path::Path;
 

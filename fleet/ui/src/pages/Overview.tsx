@@ -160,6 +160,27 @@ export function Overview() {
           </div>
 
           <div className="grid gap-3 md:grid-cols-2">
+            {s.used ? (
+              <>
+                <UsageMeter
+                  label="CPU in use"
+                  // Summed percent-of-one-core across sandboxes, against the cluster's
+                  // cores. 250% of a 42-core cluster is 2.5 cores, not 250%.
+                  value={s.used.cpu_percent / 100}
+                  total={s.capacity.cpu_cores}
+                  format={(n) => `${formatCores(n)} cores`}
+                  note={`measured on ${s.used.nodes_reporting} node${s.used.nodes_reporting === 1 ? "" : "s"} · ${formatCores(s.allocated.cpu_cores)} reserved`}
+                />
+                <UsageMeter
+                  label="Memory in use"
+                  value={s.used.memory_bytes}
+                  total={s.capacity.memory_bytes}
+                  format={formatBytes}
+                  note={`measured on ${s.used.nodes_reporting} node${s.used.nodes_reporting === 1 ? "" : "s"} · ${formatBytes(s.allocated.memory_bytes)} reserved`}
+                />
+              </>
+            ) : (
+              <>
             <Meter
               label="CPU committed"
               used={s.allocated.cpu_cores}
@@ -177,6 +198,8 @@ export function Overview() {
               format={formatBytes}
               unset={s.allocated.memory_bytes === 0 && s.replicas.scheduled > 0}
             />
+              </>
+            )}
           </div>
 
           <NodeStrip nodes={s.busiest_nodes} total={s.nodes.total} />
@@ -354,8 +377,17 @@ function NodeStrip({ nodes, total }: { nodes: Summary["busiest_nodes"]; total: n
     >
       <div className="grid gap-px bg-line sm:grid-cols-2 xl:grid-cols-4">
         {nodes.map((n) => {
-          const cpu = n.cpu_capacity > 0 ? n.cpu_used / n.cpu_capacity : 0;
-          const mem = n.memory_capacity > 0 ? n.memory_used / n.memory_capacity : 0;
+          // The bar shows what is MEASURED when the node reports it, and what is
+          // reserved otherwise — measured is the better answer to "is this machine
+          // busy", and on a cluster that declares no resources it is the only answer.
+          const cpu = n.used
+            ? n.used.cpu_percent / 100 / Math.max(n.cpu_capacity, 1)
+            : n.cpu_capacity > 0
+              ? n.cpu_used / n.cpu_capacity
+              : 0;
+          const mem = n.memory_capacity > 0
+            ? (n.used ? n.used.memory_bytes : n.memory_used) / n.memory_capacity
+            : 0;
           const pct = Math.min(1, Math.max(cpu, mem)) * 100;
           const tone = !n.ready
             ? "bg-bad"
@@ -383,9 +415,13 @@ function NodeStrip({ nodes, total }: { nodes: Summary["busiest_nodes"]; total: n
                   style={{ width: `${pct > 0 ? Math.max(pct, 3) : 0}%` }}
                 />
               </div>
-              <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted">
+              <div className="mt-1.5 flex items-center justify-between text-xs text-muted">
                 <span className="tnum">
-                  {formatCores(n.cpu_used)}/{formatCores(n.cpu_capacity)} cores
+                  {/* Measured where the node reports it, reserved where it does not —
+                      labelled either way, so the two are never read as the same number. */}
+                  {n.used
+                    ? `${formatCores(n.used.cpu_percent / 100)} cores in use`
+                    : `${formatCores(n.cpu_used)}/${formatCores(n.cpu_capacity)} reserved`}
                 </span>
                 <span className="tnum">
                   {n.replicas} replica{n.replicas === 1 ? "" : "s"}
@@ -597,6 +633,58 @@ function StatLink({
           say so. */}
       <span className="absolute inset-x-0 bottom-0 h-0.5 origin-left scale-x-0 bg-accent transition-transform duration-200 group-hover:scale-x-100" />
     </Link>
+  );
+}
+
+/**
+ * What is actually being used, against what the machines have.
+ *
+ * Preferred over the committed meter whenever the nodes report it, because it answers
+ * the question people actually ask of a dashboard — is this cluster busy — which
+ * reservations cannot answer at all on a cluster whose Apps declare no `resources`. The
+ * reserved figure is kept in the sub-line, since the scheduler still places on it.
+ */
+function UsageMeter({
+  label,
+  value,
+  total,
+  format,
+  note,
+}: {
+  label: string;
+  value: number;
+  total: number;
+  format: (n: number) => string;
+  note: string;
+}) {
+  const pct = total > 0 ? Math.min(100, (value / total) * 100) : 0;
+  const tone =
+    pct >= 90 ? "from-bad/70 to-bad" : pct >= 75 ? "from-warn/70 to-warn" : "from-ok/60 to-ok";
+  return (
+    <Card className="px-4 py-3.5">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="text-xs uppercase tracking-wide text-muted">{label}</span>
+        <span className="tnum text-sm">
+          {format(value)} <span className="text-muted">of {format(total)}</span>
+        </span>
+      </div>
+      <div
+        className="mt-2.5 h-2.5 overflow-hidden rounded-full bg-surface-3"
+        role="meter"
+        aria-valuenow={Math.round(pct)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label={label}
+      >
+        <div
+          className={`h-full rounded-full bg-gradient-to-r transition-[width] duration-700 ease-out ${tone}`}
+          style={{ width: `${pct > 0 ? Math.max(pct, 2) : 0}%` }}
+        />
+      </div>
+      <div className="mt-1.5 text-xs text-muted">
+        <span className="tnum">{pct.toFixed(0)}% in use</span> · {note}
+      </div>
+    </Card>
   );
 }
 

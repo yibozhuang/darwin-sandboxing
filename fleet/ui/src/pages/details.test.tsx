@@ -206,7 +206,10 @@ describe("NodeDetail", () => {
 
     expect(await screen.findByText(/3\.0 of 8\.0 cores committed/)).toBeInTheDocument();
     expect(screen.getByText(/1\.0 GiB of 16 GiB committed/)).toBeInTheDocument();
-    expect(screen.getByText("38% (dominant resource)")).toBeInTheDocument();
+    expect(screen.getByText("38% of capacity (dominant resource)")).toBeInTheDocument();
+    // Reservations are labelled as such, and measured usage is reported separately —
+    // this node's agent sends none, so it says so rather than showing zero.
+    expect(screen.getByText(/does not measure usage/)).toBeInTheDocument();
 
     const nodeGet = fetchMock.mock.calls
       .map((c) => String(c[0]))
@@ -257,11 +260,71 @@ describe("NodeDetail", () => {
     render();
 
     // Two replicas at 1 core each = 2 cores of the node's 8 = 25%. Scoped to the row,
-    // since a bare "2" appears in several places on this page.
+    // since a bare "2" appears in several places on this page. Nothing measured these
+    // replicas, so the share falls back to what they reserve.
     const row = (await screen.findByText("web-0, web-1")).closest("tr") as HTMLElement;
     expect(within(row).getByText("2")).toBeInTheDocument(); // replica count
-    expect(within(row).getByText("2.0")).toBeInTheDocument(); // cores
+    expect(within(row).getByText("2.0 reserved")).toBeInTheDocument(); // cores
     expect(within(row).getByText("25%")).toBeInTheDocument();
+  });
+
+  /**
+   * The row's headline number is what the sandboxes are USING; the reservation sits under
+   * it as context. A cluster whose Apps declare no `resources` reserves nothing and can
+   * still be flat out, and the row that shows only the reservation says the opposite.
+   */
+  it("leads a node's app row with measured usage, not the reservation", async () => {
+    mockApi({
+      "/api/v1/nodes//node-a": NODE_A, // 8 cores
+      "/api/v1/apps": list([
+        {
+          ...WEB,
+          spec: { image: "web:1", replicas: 2 }, // reserves nothing
+          status: {
+            placement: { "web-0": "node-a", "web-1": "node-a" },
+            // 4 cores' worth between them, on a node advertising 8.
+            usage: {
+              "web-0": { cpu_percent: 300, memory_bytes: 1024 ** 3, processes: 5 },
+              "web-1": { cpu_percent: 100, memory_bytes: 1024 ** 3, processes: 2 },
+            },
+          },
+        },
+      ]),
+    });
+    render();
+
+    const row = (await screen.findByText("web-0, web-1")).closest("tr") as HTMLElement;
+    expect(within(row).getByText("4.0")).toBeInTheDocument(); // measured cores
+    expect(within(row).getByText("2.0 GiB")).toBeInTheDocument();
+    expect(within(row).queryByText(/reserved/)).not.toBeInTheDocument();
+    // The share is of what is being used — 4 of 8 cores — not of the (zero) reservation.
+    expect(within(row).getByText("50%")).toBeInTheDocument();
+  });
+
+  /**
+   * The two numbers answer different questions, and a cluster whose Apps declare no
+   * resources can only answer one of them. They must never be shown as the same thing.
+   */
+  it("separates what is measured from what was reserved", async () => {
+    const measured = {
+      ...NODE_A,
+      status: {
+        ...NODE_A.status,
+        allocated: { cpu_cores: 4, memory_bytes: 2 * 1024 ** 3 },
+        used: { cpu_percent: 250, memory_bytes: 1024 ** 3, sampled: 2 },
+      },
+    };
+    mockApi({
+      "/api/v1/nodes/default/node-a": measured,
+      "/api/v1/nodes//node-a": measured,
+      "/api/v1/apps": list([]),
+    });
+    render();
+
+    // 250% of one core = 2.5 cores actually busy, over 2 sampled sandboxes.
+    expect(await screen.findByText(/2\.5 cores · 1\.0 GiB across 2 sampled sandboxes/)).toBeInTheDocument();
+    // …and the reservation is still shown, separately and labelled.
+    expect(screen.getByText(/4\.0 of 8\.0 cores committed/)).toBeInTheDocument();
   });
 
   /**
@@ -284,7 +347,9 @@ describe("NodeDetail", () => {
     });
     render();
 
-    expect((await screen.findAllByText("not set")).length).toBeGreaterThan(0);
+    // Nothing reserved and nothing measured: an em dash, never a 0 that would read as
+    // "this app is idle".
+    expect((await screen.findAllByText("—")).length).toBeGreaterThan(0);
     // The panel explains the blanks, and the 0% gauge explains itself too — both, since
     // a reader may look at either first.
     expect(screen.getByText(/do not appear in the committed totals/)).toBeInTheDocument();

@@ -823,6 +823,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "dsbx",
  "fleet-api",
  "fleet-server",
  "futures",

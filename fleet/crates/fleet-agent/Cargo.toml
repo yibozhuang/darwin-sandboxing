@@ -20,6 +20,11 @@ libc = "0.2"
 # The real node runtime wraps keg's engine (instance lifecycle over dsbx). Path
 # dep across the workspace boundary; only keg's lib is pulled, not its CLI bin.
 keg = { path = "../../../keg" }
+# dsbx's LIBRARY half only (never its CLI): the kernel-level resource sampling in
+# `dsbx::sys`, so a sandbox's usage is measured with the same accounting dsbx enforces
+# caps with, and the rusage struct has exactly one definition. Sandboxes are still
+# *started* by exec'ing the dsbx binary — see AGENTS.md.
+dsbx = { path = "../../../dsbx" }
 
 # The node's own /logs+/exec endpoint serves mTLS when it holds a certificate, reusing the
 # control plane's TLS/identity plumbing (fleet-server doesn't depend back on fleet-agent,
