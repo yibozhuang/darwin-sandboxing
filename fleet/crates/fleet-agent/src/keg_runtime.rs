@@ -3,12 +3,19 @@
 //! keg's calls are synchronous (they spawn dsbx), so they run on the blocking pool
 //! to keep the reconcile loop's async runtime responsive.
 
+use crate::usage::{Sampler, SandboxUsage, Target};
 use crate::{Running, Runtime, SandboxSpec};
 use async_trait::async_trait;
 use keg::runtime::RunOpts;
+use std::collections::BTreeMap;
 
 /// Runs App replicas as keg-managed dsbx sandboxes on this node.
-pub struct KegRuntime;
+#[derive(Default)]
+pub struct KegRuntime {
+    /// Holds the previous CPU counters so a rate can be reported. Lives as long as the
+    /// runtime; its size is bounded by the sandboxes on this node.
+    sampler: Sampler,
+}
 
 /// Recover the owning App from an instance name `"<app>-<replica>"`. Instances not
 /// matching the fleet naming convention are ignored (not fleet-managed).
@@ -29,6 +36,17 @@ fn dsbx_state_root() -> std::path::PathBuf {
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
                 .join(".dsbx")
         })
+}
+
+/// The pid dsbx recorded for a sandbox — which is also its process-GROUP id, since dsbx
+/// puts the child in its own group. Read straight from the state file, like `is_alive`:
+/// a `dsbx stats` subprocess per sandbox per heartbeat would storm the node at any real
+/// scale, which is the whole reason `dsbx::sys` is reachable as a library.
+fn sandbox_pgid_at(root: &std::path::Path, name: &str) -> Option<i32> {
+    let text = std::fs::read_to_string(root.join(name).join("state.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let pid = v.get("pid").and_then(|p| p.as_i64()).unwrap_or(0);
+    (pid > 0).then_some(pid as i32)
 }
 
 /// Is the sandbox actually alive? Reads dsbx's own state file (no subprocess).
@@ -70,6 +88,21 @@ fn is_alive_at(root: &std::path::Path, name: &str) -> bool {
 
 #[async_trait]
 impl Runtime for KegRuntime {
+    async fn usage(&self) -> BTreeMap<String, SandboxUsage> {
+        let root = dsbx_state_root();
+        let targets: Vec<Target> = keg::instance::list()
+            .into_iter()
+            .filter(|i| app_of(&i.name).is_some())
+            .filter_map(|i| sandbox_pgid_at(&root, &i.name).map(|pid| Target { name: i.name, pid }))
+            .collect();
+        if targets.is_empty() {
+            return BTreeMap::new();
+        }
+        // Blocking: walking the process table is a syscall per pid in each group.
+        let sampler = &self.sampler;
+        tokio::task::block_in_place(|| sampler.sample(&targets))
+    }
+
     async fn list(&self) -> Vec<Running> {
         // Only report sandboxes that are actually ALIVE, so the reconcile recreates any
         // whose process has died/gone (crash, host reboot, `dsbx delete`). Liveness comes

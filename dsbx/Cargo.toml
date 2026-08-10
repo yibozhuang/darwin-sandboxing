@@ -3,6 +3,12 @@ name = "dsbx"
 version.workspace = true
 edition = "2021"
 
+# A library as well as the binary, so the resource-measurement primitives in `sys` have
+# exactly one definition. See src/lib.rs for why that matters.
+[lib]
+name = "dsbx"
+path = "src/lib.rs"
+
 [[bin]]
 name = "dsbx"
 path = "src/main.rs"

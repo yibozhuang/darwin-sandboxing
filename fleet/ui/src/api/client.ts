@@ -130,19 +130,43 @@ function listQuery(opts: ListOptions = {}): string {
  */
 function normalizeSummary(raw: Partial<Summary> | undefined): Summary {
   const zero = { cpu_cores: 0, memory_bytes: 0 };
-  return {
-    nodes: { total: 0, ready: 0, not_ready: 0, unschedulable: 0, ...raw?.nodes },
-    apps: { total: 0, healthy: 0, degraded: 0, ...raw?.apps },
-    replicas: { desired: 0, scheduled: 0, ready: 0, pending: 0, ...raw?.replicas },
-    sandboxes: raw?.sandboxes ?? 0,
-    capacity: { ...zero, ...raw?.capacity },
-    allocated: { ...zero, ...raw?.allocated },
-    counts: raw?.counts ?? {},
-    degraded_apps: raw?.degraded_apps ?? [],
-    warnings: raw?.warnings ?? [],
-    busiest_nodes: raw?.busiest_nodes ?? [],
-    resource_version: raw?.resource_version ?? 0,
+  // Spread the server's response over the defaults, THEN repair any nested object it
+  // sent partially. The order matters: an earlier version enumerated the fields it
+  // returned, which made it an allowlist — and the first field added to the rollup after
+  // that (`used`) was silently dropped on its way to the page, so a working measurement
+  // looked like a missing one. A new field now reaches the UI whether or not this
+  // function has heard of it.
+  const merged: Summary = {
+    nodes: { total: 0, ready: 0, not_ready: 0, unschedulable: 0 },
+    apps: { total: 0, healthy: 0, degraded: 0 },
+    replicas: { desired: 0, scheduled: 0, ready: 0, pending: 0 },
+    sandboxes: 0,
+    capacity: zero,
+    allocated: zero,
+    counts: {},
+    degraded_apps: [],
+    warnings: [],
+    busiest_nodes: [],
+    resource_version: 0,
+    ...raw,
   };
+  // Nested objects are replaced wholesale by the spread above, so a partial one from an
+  // older server would arrive missing its own fields. `partial()` re-widens each to
+  // "some of these keys" — without it the compiler sees the defaults as redundant, which
+  // they are only when the server sent a complete object.
+  const partial = <T>(v: T) => v as Partial<T>;
+  merged.nodes = { total: 0, ready: 0, not_ready: 0, unschedulable: 0, ...partial(merged.nodes) };
+  merged.apps = { total: 0, healthy: 0, degraded: 0, ...partial(merged.apps) };
+  merged.replicas = {
+    desired: 0,
+    scheduled: 0,
+    ready: 0,
+    pending: 0,
+    ...partial(merged.replicas),
+  };
+  merged.capacity = { ...zero, ...partial(merged.capacity) };
+  merged.allocated = { ...zero, ...partial(merged.allocated) };
+  return merged;
 }
 
 export const api = {

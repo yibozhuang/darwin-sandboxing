@@ -122,6 +122,16 @@ components:
           format: uint32
           minimum: 0.0
           type: integer
+        usage:
+          additionalProperties:
+            $ref: '#/components/schemas/SandboxUsage'
+          description: |-
+            replica name -> what that sandbox is measured to be consuming right now.
+
+            Injected on read from in-memory liveness and **never stored**, exactly like a Node's `used`: it changes every few seconds for every replica in the cluster, and writing that durably is the churn the scale model exists to forbid. Bounded by this App's own replica count, so the object stays compact.
+
+            A replica missing from the map has not been measured (an older agent, a runtime that cannot sample, a sandbox that is not running) — which is not the same as idle.
+          type: object
       type: object
     ConfigSpec:
       additionalProperties: false
@@ -306,6 +316,10 @@ components:
         unschedulable:
           description: Cordoned or draining — still carrying work, taking none.
           type: boolean
+        used:
+          $ref: '#/components/schemas/NodeUsage'
+          description: What this node measures its sandboxes to be using. `None` from an agent that does not report it.
+          nullable: true
       required:
       - cpu_capacity
       - cpu_used
@@ -381,6 +395,36 @@ components:
         subnet:
           description: The node's per-sandbox IP range on the overlay.
           type: string
+        used:
+          $ref: '#/components/schemas/NodeUsage'
+          description: What this node's sandboxes are actually consuming, as its agent last reported. Absent when the agent does not measure — which must not be read as idle.
+          nullable: true
+      type: object
+    NodeUsage:
+      description: |-
+        What a node's sandboxes are MEASURED to be using, as opposed to what their Apps reserved.
+
+        The distinction is the whole point: `Allocation` is arithmetic over App specs, and an App that declares no `resources` contributes nothing to it however hard it works. This is the other number — sampled from the process groups by the node's agent and reported on its heartbeat, so it lives in memory on the control plane and is folded into a Node's status on read, never stored.
+
+        Lives here, beside the status it appears in, so the control plane and the generated API types cannot disagree about its shape.
+      properties:
+        cpu_percent:
+          description: 'Percent of ONE core, summed across the node''s sandboxes: 250.0 is two and a half cores'' worth of work, on a machine that may have far more.'
+          format: double
+          type: number
+        memory_bytes:
+          format: uint64
+          minimum: 0.0
+          type: integer
+        sampled:
+          default: 0
+          description: How many sandboxes contributed a CPU figure. A sandbox seen only once has no rate yet, so this can be lower than the sandbox count without anything being wrong.
+          format: uint32
+          minimum: 0.0
+          type: integer
+      required:
+      - cpu_percent
+      - memory_bytes
       type: object
     Object:
       description: The storage + wire form of any resource.
@@ -462,6 +506,31 @@ components:
           nullable: true
           type: integer
       type: object
+    SandboxUsage:
+      description: |-
+        What one sandbox is consuming, as its node last reported it.
+
+        The per-replica counterpart to [`NodeUsage`]: the node figure is this summed over the sandboxes on a machine, so a caller can go from "this node is busy" to "and it is this replica doing it" without a second round trip.
+      properties:
+        cpu_percent:
+          description: 'Percent of ONE core (250.0 = two and a half cores busy). Absent until the agent has two samples to measure a rate between — CPU time is cumulative, so a sandbox seen once has no rate yet. Absent is **not** zero: a replica that has just started and is pegging a core is exactly where a wrong 0% misleads most.'
+          format: double
+          nullable: true
+          type: number
+        memory_bytes:
+          description: Physical footprint summed over the sandbox's process group.
+          format: uint64
+          minimum: 0.0
+          type: integer
+        processes:
+          default: 0
+          description: Live processes in that group.
+          format: uint32
+          minimum: 0.0
+          type: integer
+      required:
+      - memory_bytes
+      type: object
     ServiceSpec:
       description: 'A Service: a stable name for an App''s replicas. The service controller keeps `status.endpoints` in sync with where the replicas actually run.'
       properties:
@@ -525,6 +594,13 @@ components:
           format: uint64
           minimum: 0.0
           type: integer
+        used:
+          $ref: '#/components/schemas/Usage'
+          description: |-
+            What the nodes MEASURE their sandboxes to be using, right now.
+
+            Distinct from `allocated`, which is what Apps *reserved*: a cluster where no App declares `resources` commits nothing no matter how busy it is, and this is the number that says so. `None` when no node reports usage — an older agent fleet — which must not read as an idle cluster.
+          nullable: true
         warnings:
           description: The most recent Warning events, newest first. Capped at [`TOP_N`].
           items:
@@ -542,6 +618,30 @@ components:
       - resource_version
       - sandboxes
       - warnings
+      type: object
+    Usage:
+      description: |-
+        Cluster-wide measured consumption.
+
+        Distinct from [`crate::liveness::NodeUsage`] by its last field, and deliberately so: a node counts the *sandboxes* it sampled, the cluster counts the *nodes* that reported. Sharing one type would have made "sampled" mean two different things.
+      properties:
+        cpu_percent:
+          description: 'Percent of ONE core, summed across sandboxes: 250.0 is two and a half cores busy.'
+          format: double
+          type: number
+        memory_bytes:
+          format: uint64
+          minimum: 0.0
+          type: integer
+        nodes_reporting:
+          description: How many nodes contributed. Reported so a partial fleet — some agents new, some old — is visible as partial rather than passed off as the whole cluster.
+          format: uint32
+          minimum: 0.0
+          type: integer
+      required:
+      - cpu_percent
+      - memory_bytes
+      - nodes_reporting
       type: object
     VolumeMount:
       additionalProperties: false

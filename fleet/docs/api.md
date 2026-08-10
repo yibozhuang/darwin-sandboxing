@@ -111,6 +111,8 @@ to render twenty numbers. So the control plane rolls it up:
   "sandboxes": 4990,
   "capacity":  { "cpu_cores": 40000.0, "memory_bytes": 10995116277760 },
   "allocated": { "cpu_cores": 12000.0, "memory_bytes": 3298534883328 },
+  "used":      { "cpu_percent": 940000.0, "memory_bytes": 2199023255552,
+                 "nodes_reporting": 4998 },
   "counts":    { "apps": 120, "nodes": 5000, "services": 40 },
   "degraded_apps": [ { "namespace": "default", "name": "api",
                        "desired": 4, "scheduled": 2, "ready": 1 } ],
@@ -134,9 +136,57 @@ what the agents report actually running and passing health checks, so `scheduled
 Only ready nodes contribute to `capacity`: headroom on a node nothing can be scheduled
 onto is not headroom.
 
+`allocated` and `used` answer different questions and must not be conflated —
+see [Measured utilization](#measured-utilization) below. `used` is **absent**, not zero,
+when no node reported a measurement.
+
 This does **not** replace `/metrics`, which is open, Prometheus-text, and
 cluster-gauges-only. The rollup is authenticated, JSON, and carries the named detail a
 human needs to act on.
+
+### Measured utilization
+
+Two different numbers, and every view that shows one has to say which it is:
+
+- **Reserved** (`status.allocated` on a Node, an App's `spec.resources`) — what the
+  scheduler has *committed*. An App with no `resources` block reserves nothing; a cluster
+  where none of them declare any reserves nothing at all, however busy it is.
+- **Measured** (`status.used` on a Node, `status.usage` on an App) — what the sandboxes
+  are *actually consuming*, sampled by each node's agent.
+
+The agent samples each sandbox's **process group** — a sandbox is a process tree, and
+sampling only the leader reports a shell at 0% while its children saturate the machine —
+using the same accounting `dsbx` enforces its CPU caps with, so the figure here and the
+figure the runtime acts on cannot disagree. It rides the heartbeat:
+
+```json
+POST /heartbeat
+{ "node": "node-a", "sandbox_count": 2, "ready": ["web-0"],
+  "usage": { "web-0": { "cpu_percent": 120.5, "memory_bytes": 314572800, "processes": 4 } } }
+```
+
+and comes back **injected on read**, never stored:
+
+```jsonc
+// GET /api/v1/nodes/default/node-a
+"status": { "used": { "cpu_percent": 120.5, "memory_bytes": 314572800, "sampled": 1 } }
+
+// GET /api/v1/apps/default/web  — the same measurement, resolved per replica
+"status": { "usage": { "web-0": { "cpu_percent": 120.5, "memory_bytes": 314572800,
+                                  "processes": 4 } } }
+```
+
+Storing it is forbidden by the [scale model](design.md#scale-model-the-load-bearing-invariant):
+it changes every few seconds for every sandbox in the cluster. It lives in the same
+in-memory liveness as the heartbeat age, and a control-plane restart re-learns it within
+one heartbeat interval.
+
+`cpu_percent` is percent of **one** core, so `250.0` is two and a half cores busy. It is
+**absent until the agent has two samples** of that sandbox — CPU time is cumulative, so a
+rate needs an interval — which is why a Node's `sampled` count can be lower than its
+sandbox count with nothing wrong. Throughout, **absent is not zero**: a missing
+measurement means nothing measured it (an older agent, a runtime that cannot sample, a
+sandbox that is not running), never that the workload is idle.
 
 ### Errors
 

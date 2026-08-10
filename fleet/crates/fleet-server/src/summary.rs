@@ -42,6 +42,14 @@ pub struct Summary {
     pub capacity: Allocation,
     /// What the scheduler has committed of that capacity.
     pub allocated: Allocation,
+    /// What the nodes MEASURE their sandboxes to be using, right now.
+    ///
+    /// Distinct from `allocated`, which is what Apps *reserved*: a cluster where no App
+    /// declares `resources` commits nothing no matter how busy it is, and this is the
+    /// number that says so. `None` when no node reports usage — an older agent fleet —
+    /// which must not read as an idle cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<Usage>,
     /// Object count per kind plural — what a nav sidebar needs without listing anything.
     pub counts: BTreeMap<String, usize>,
     /// Apps with fewer ready replicas than desired, worst first. Capped at [`TOP_N`].
@@ -98,6 +106,21 @@ pub struct DegradedApp {
     pub ready: u32,
 }
 
+/// Cluster-wide measured consumption.
+///
+/// Distinct from [`crate::liveness::NodeUsage`] by its last field, and deliberately so:
+/// a node counts the *sandboxes* it sampled, the cluster counts the *nodes* that
+/// reported. Sharing one type would have made "sampled" mean two different things.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Usage {
+    /// Percent of ONE core, summed across sandboxes: 250.0 is two and a half cores busy.
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+    /// How many nodes contributed. Reported so a partial fleet — some agents new, some
+    /// old — is visible as partial rather than passed off as the whole cluster.
+    pub nodes_reporting: u32,
+}
+
 /// One node's committed load against what it advertises.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct NodeLoad {
@@ -111,6 +134,10 @@ pub struct NodeLoad {
     pub memory_capacity: u64,
     /// Replicas the scheduler has placed here.
     pub replicas: usize,
+    /// What this node measures its sandboxes to be using. `None` from an agent that does
+    /// not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<fleet_api::kinds::NodeUsage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
@@ -282,6 +309,12 @@ pub fn build(
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0),
                 replicas: replicas_per_node.get(&name).copied().unwrap_or(0),
+                // Injected into the Node objects by `gather` from in-memory liveness,
+                // so `build` stays a pure function of the objects it is handed.
+                used: n
+                    .status
+                    .get("used")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok()),
                 name,
             }
         })
@@ -308,6 +341,20 @@ pub fn build(
             .then(dominant(b).total_cmp(&dominant(a)))
             .then(a.name.cmp(&b.name))
     });
+    // Cluster-wide measured usage, summed over the nodes that report any. Computed
+    // BEFORE the strip is truncated, so it covers the whole fleet rather than the few
+    // nodes that made the cut.
+    let reporting: Vec<&NodeLoad> = busiest_nodes.iter().filter(|n| n.used.is_some()).collect();
+    let cluster_used = (!reporting.is_empty()).then(|| {
+        reporting.iter().fold(Usage::default(), |mut acc, n| {
+            let u = n.used.unwrap_or_default();
+            acc.cpu_percent += u.cpu_percent;
+            acc.memory_bytes = acc.memory_bytes.saturating_add(u.memory_bytes);
+            acc.nodes_reporting += 1;
+            acc
+        })
+    });
+
     busiest_nodes.truncate(TOP_N);
 
     let mut warnings: Vec<Warning> = events
@@ -344,6 +391,7 @@ pub fn build(
         counts,
         degraded_apps,
         warnings,
+        used: cluster_used,
         busiest_nodes,
         resource_version,
     }
@@ -355,7 +403,14 @@ pub async fn gather(
     store: &Arc<dyn Store>,
     live: &crate::liveness::Liveness,
 ) -> Result<Summary, fleet_api::StoreError> {
-    let nodes = store.list("Node", None).await?;
+    let mut nodes = store.list("Node", None).await?;
+    // Fold each node's measured usage in from liveness, so `build` can stay a pure
+    // function of the objects it receives.
+    for n in nodes.items.iter_mut() {
+        if let Some(u) = live.node_usage(&n.metadata.name) {
+            n.status["used"] = serde_json::json!(u);
+        }
+    }
     let apps = store.list("App", None).await?;
     let events = store.list("Event", None).await?;
 
@@ -577,6 +632,88 @@ mod tests {
             TOP_N * 4,
             "the COUNT is still the true total"
         );
+    }
+
+    /// Measured usage is a different question from committed capacity, and a cluster
+    /// where no App declares `resources` answers the second with zero however busy it is.
+    /// The two must never be conflated.
+    #[test]
+    fn measured_usage_is_reported_separately_from_reservations() {
+        let mut a = node("a", true, 8.0, 1000);
+        a.status["used"] = serde_json::json!({
+            "cpu_percent": 150.0, "memory_bytes": 400, "sampled": 2,
+        });
+        let mut b = node("b", true, 8.0, 1000);
+        b.status["used"] = serde_json::json!({
+            "cpu_percent": 25.0, "memory_bytes": 100, "sampled": 1,
+        });
+        // Apps declaring nothing — exactly the case that makes `allocated` zero.
+        let apps = vec![app("web", 2, 0.0, 0, &[("web-0", "a"), ("web-1", "b")], 2)];
+        let s = build(&[a, b], &apps, &[], BTreeMap::new(), 0, 0);
+
+        assert_eq!(s.allocated.cpu_cores, 0.0, "nothing was reserved");
+        let used = s.used.expect("measured usage is reported");
+        assert_eq!(used.cpu_percent, 175.0);
+        assert_eq!(used.memory_bytes, 500);
+        assert_eq!(used.nodes_reporting, 2);
+    }
+
+    /// A fleet of agents too old to report usage must read as "not measured", never as an
+    /// idle cluster — the difference decides whether an operator goes looking for a
+    /// problem or for a missing upgrade.
+    #[test]
+    fn a_fleet_that_reports_no_usage_says_so_rather_than_zero() {
+        let s = build(
+            &[node("a", true, 8.0, 1000)],
+            &[],
+            &[],
+            BTreeMap::new(),
+            0,
+            0,
+        );
+        assert_eq!(s.used, None);
+        assert_eq!(s.busiest_nodes[0].used, None);
+    }
+
+    /// Partial rollouts are normal: some agents upgraded, some not. The total says how
+    /// many nodes it covers, so it is never mistaken for the whole fleet.
+    #[test]
+    fn a_partly_reporting_fleet_says_how_many_nodes_it_covers() {
+        let mut new = node("new", true, 8.0, 1000);
+        new.status["used"] = serde_json::json!({
+            "cpu_percent": 50.0, "memory_bytes": 10, "sampled": 1,
+        });
+        let s = build(
+            &[new, node("old", true, 8.0, 1000)],
+            &[],
+            &[],
+            BTreeMap::new(),
+            0,
+            0,
+        );
+        let used = s.used.expect("some node reported");
+        assert_eq!(used.nodes_reporting, 1, "one of two nodes reports");
+        assert_eq!(s.nodes.total, 2);
+    }
+
+    /// The cluster total covers every node, not only the few that made the bounded strip.
+    #[test]
+    fn cluster_usage_covers_nodes_beyond_the_strip() {
+        let nodes: Vec<Object> = (0..TOP_N * 2)
+            .map(|i| {
+                let mut n = node(&format!("node-{i:03}"), true, 8.0, 1000);
+                n.status["used"] = serde_json::json!({
+                    "cpu_percent": 10.0, "memory_bytes": 1, "sampled": 1,
+                });
+                n
+            })
+            .collect();
+        let s = build(&nodes, &[], &[], BTreeMap::new(), 0, 0);
+
+        assert_eq!(s.busiest_nodes.len(), TOP_N, "the strip is still bounded");
+        let used = s.used.expect("reported");
+        assert_eq!(used.nodes_reporting, (TOP_N * 2) as u32);
+        assert_eq!(used.cpu_percent, (TOP_N * 2) as f64 * 10.0);
     }
 
     /// Warnings are newest-first, and Normal events never appear.

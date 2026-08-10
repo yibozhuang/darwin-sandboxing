@@ -205,6 +205,33 @@ describe("the rollup tolerates an older control plane", () => {
     expect(s.resource_version).toBe(9);
   });
 
+  /**
+   * The normalizer must not become an allowlist. It was one once: it enumerated the
+   * fields it returned, so the next field added to the rollup (`used`) was silently
+   * dropped between the server and the page — a working measurement that looked missing.
+   */
+  it("passes through fields it was never told about", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async () =>
+        new Response(
+          JSON.stringify({
+            nodes: { total: 1, ready: 1, not_ready: 0, unschedulable: 0 },
+            used: { cpu_percent: 946.8, memory_bytes: 1234, nodes_reporting: 3 },
+            somethingAddedLater: { a: 1 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+
+    const s = (await api.summary()) as unknown as Record<string, unknown>;
+    expect(s["used"]).toEqual({ cpu_percent: 946.8, memory_bytes: 1234, nodes_reporting: 3 });
+    expect(s["somethingAddedLater"]).toEqual({ a: 1 });
+    // …while still defaulting the parts that were absent.
+    expect((s["replicas"] as Record<string, number>)["desired"]).toBe(0);
+  });
+
   /** A rollup that is empty or malformed must still produce a renderable shape rather
    *  than something every component has to guard against. */
   it("survives a rollup with nothing in it", async () => {
