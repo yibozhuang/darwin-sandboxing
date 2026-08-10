@@ -318,8 +318,8 @@ mod tests {
         assert!(base64_decode("not base64!").is_none());
     }
 
-    /// Skip on a machine without the helper built (CI without swiftc), rather than
-    /// failing a suite for a missing toolchain.
+    /// Skip on a machine where the helper hasn't been built, rather than failing a suite
+    /// for a missing Swift toolchain.
     fn helper() -> Option<PathBuf> {
         let p = locate_sekeyd();
         if !p.is_file() {
