@@ -71,15 +71,40 @@ enum Cmd {
         /// read/write within that namespace only (repeatable).
         #[arg(long = "ns-token")]
         ns_tokens: Vec<String>,
-        /// Node-agent token (`flt_node_…`): the credential joining agents authenticate
-        /// with. Least-privilege — reads cluster state, reports its own Node/App status,
-        /// never deletes — so no node needs the admin token. Repeatable.
-        #[arg(long = "node-token")]
-        node_tokens: Vec<String>,
-        /// Read node-agent token(s) from this file (one per line) instead of passing them
-        /// on the command line — keeps them out of `ps`/argv. Merged with any `--node-token`.
-        #[arg(long)]
-        node_token_file: Option<std::path::PathBuf>,
+        /// Trust OIDC bearer tokens from this issuer (its discovery + JWKS). This is the
+        /// human-login path (the CLI's `fleet login` and the browser UI); a token's group
+        /// claim maps to a role. Like a Kubernetes apiserver's `--oidc-issuer-url`.
+        #[arg(long = "oidc-issuer", env = "FLEET_OIDC_ISSUER")]
+        oidc_issuer: Option<String>,
+        /// Acceptable `aud` on OIDC tokens (typically fleet's client id). Repeatable.
+        #[arg(long = "oidc-audience")]
+        oidc_audiences: Vec<String>,
+        /// The token claim carrying the caller's groups (default `groups`).
+        #[arg(long = "oidc-groups-claim", default_value = "groups")]
+        oidc_groups_claim: String,
+        /// A group whose members are cluster admins (repeatable).
+        #[arg(long = "oidc-admin-group")]
+        oidc_admin_groups: Vec<String>,
+        /// A group whose members are read-only viewers (repeatable).
+        #[arg(long = "oidc-viewer-group")]
+        oidc_viewer_groups: Vec<String>,
+        /// The token claim used to name the caller in logs (default `preferred_username`).
+        #[arg(long = "oidc-username-claim", default_value = "preferred_username")]
+        oidc_username_claim: String,
+        /// OIDC client id for the **browser login** (the control plane's BFF). With the
+        /// secret + redirect below, this enables `/auth/*` so the dashboard signs in via the
+        /// issuer and the browser holds only a session cookie. Omit to leave the UI on
+        /// paste-a-token.
+        #[arg(long = "oidc-client-id")]
+        oidc_client_id: Option<String>,
+        /// OIDC client secret for the browser login (confidential client). Prefer the env
+        /// var so it stays out of `ps`/argv.
+        #[arg(long = "oidc-client-secret", env = "FLEET_OIDC_CLIENT_SECRET")]
+        oidc_client_secret: Option<String>,
+        /// The browser-login redirect URL registered with the issuer — this control plane's
+        /// public URL + `/auth/callback` (e.g. `https://cp.example:7070/auth/callback`).
+        #[arg(long = "oidc-redirect-url")]
+        oidc_redirect_url: Option<String>,
         /// The CA (PEM) this cluster is rooted in — served at `GET /bootstrap` so new
         /// nodes and clients can fetch and pin it. Set by `fleet bootstrap server`.
         #[arg(long)]
@@ -214,6 +239,20 @@ enum Cmd {
     Logs { app: String },
     /// Print fleet and dsbx versions.
     Version,
+    /// Sign in with OIDC (the device flow), storing the resulting token as this CLI's
+    /// credential. Run `fleet config fetch` first so the CLI knows the control plane; the
+    /// issuer/client are remembered after the first login, so later logins need no flags.
+    Login {
+        /// The OIDC issuer URL. Remembered after the first login.
+        #[arg(long = "oidc-issuer")]
+        issuer: Option<String>,
+        /// The OIDC client id for the CLI (a public client). Remembered after the first login.
+        #[arg(long = "oidc-client-id")]
+        client_id: Option<String>,
+        /// OIDC scopes to request.
+        #[arg(long, default_value = "openid profile email groups")]
+        scopes: String,
+    },
     /// Manage this machine's client config (`~/.fleet/config.toml`).
     Config {
         #[command(subcommand)]
@@ -544,8 +583,15 @@ async fn main() -> Result<()> {
             token_file,
             viewer_tokens,
             ns_tokens,
-            node_tokens,
-            node_token_file,
+            oidc_issuer,
+            oidc_audiences,
+            oidc_groups_claim,
+            oidc_admin_groups,
+            oidc_viewer_groups,
+            oidc_username_claim,
+            oidc_client_id,
+            oidc_client_secret,
+            oidc_redirect_url,
             ca,
             ca_key,
             advertise,
@@ -567,21 +613,9 @@ async fn main() -> Result<()> {
                 (None, None) => None,
                 _ => anyhow::bail!("--tls-cert and --tls-key must be given together"),
             };
-            // Node tokens can come from a file (one per line) so they stay out of argv/`ps`;
-            // merge those with any passed via --node-token.
-            let mut node_tokens = node_tokens;
-            if let Some(path) = node_token_file {
-                let contents = std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading --node-token-file {}", path.display()))?;
-                for line in contents.lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        node_tokens.push(t.to_string());
-                    }
-                }
-            }
             // API access control: admin token (--token / $FLEET_TOKEN / --token-file)
-            // + read-only viewer tokens. No tokens => open API.
+            // + read-only viewer tokens. No tokens => open API. Nodes do not use a token:
+            // each authenticates by its own client certificate (see fleet_server auth).
             let admin = token.or_else(|| {
                 token_file.and_then(|p| {
                     std::fs::read_to_string(p)
@@ -590,11 +624,8 @@ async fn main() -> Result<()> {
                         .filter(|s| !s.is_empty())
                 })
             });
-            let auth_cfg = if admin.is_some()
-                || !viewer_tokens.is_empty()
-                || !ns_tokens.is_empty()
-                || !node_tokens.is_empty()
-            {
+            let has_tokens = admin.is_some() || !viewer_tokens.is_empty() || !ns_tokens.is_empty();
+            let mut auth_cfg = if has_tokens {
                 let mut cfg = fleet_server::AuthConfig::new(admin, viewer_tokens);
                 // --ns-token <namespace>:<token> -> a tenant token scoped to that namespace.
                 for spec in ns_tokens {
@@ -611,20 +642,66 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
-                // --node-token -> what joining agents authenticate with (Role::Node).
-                for tok in &node_tokens {
-                    cfg = cfg.with_node_token(tok.clone());
-                }
                 Some(cfg)
             } else {
                 None
             };
-            // The same node token is what we present when proxying logs/exec to the
-            // loopback-only in-process dev agent (see fleet_server::proxy's module docs).
-            let node_token_for_proxy = node_tokens.first().cloned();
-            // Separate copies for the holder controller: it dials nodes exactly as the
-            // logs/exec proxy does, but lives inside the leader-gated supervisor below.
-            let holder_node_token = node_token_for_proxy.clone();
+            // OIDC: trust bearer tokens from `--oidc-issuer` (the human-login path). Attaches
+            // to the auth config — creating one if only OIDC (and no static tokens) is set, so
+            // the API is guarded rather than open. Keys load in the background (see oidc docs).
+            // A browser-login (BFF) router is built here too when its client config is present.
+            let mut webauth_router: Option<axum::Router> = None;
+            if let Some(issuer) = oidc_issuer {
+                let issuer_for_web = issuer.clone();
+                let oc = fleet_server::oidc::OidcConfig {
+                    issuer,
+                    audiences: oidc_audiences,
+                    groups_claim: oidc_groups_claim,
+                    admin_groups: oidc_admin_groups,
+                    viewer_groups: oidc_viewer_groups,
+                    username_claim: oidc_username_claim,
+                };
+                if !oc.maps_any_group() {
+                    tracing::warn!(
+                        "--oidc-issuer is set but no --oidc-admin-group/--oidc-viewer-group: \
+                         no OIDC token can authorize until at least one group is mapped"
+                    );
+                }
+                let verifier = fleet_server::oidc::Verifier::new(oc);
+                verifier
+                    .clone()
+                    .spawn_refresh(std::time::Duration::from_secs(300));
+                let mut cfg = auth_cfg
+                    .take()
+                    .unwrap_or_default()
+                    .with_oidc(verifier.clone());
+
+                // Browser login (the BFF): only when a client id + secret + redirect are all
+                // present. The control plane runs the OIDC code flow at `/auth/*` and hands
+                // the browser a session cookie; the same session key guards `/api/`.
+                match (oidc_client_id, oidc_client_secret, oidc_redirect_url) {
+                    (Some(client_id), Some(client_secret), Some(redirect_url)) => {
+                        let session = fleet_server::webauth::Session::new(12 * 3600);
+                        let wcfg = fleet_server::webauth::WebAuthConfig {
+                            issuer: issuer_for_web,
+                            client_id,
+                            client_secret,
+                            redirect_url,
+                            ..Default::default()
+                        };
+                        let wa =
+                            fleet_server::webauth::WebAuth::new(wcfg, verifier, session.clone());
+                        webauth_router = Some(fleet_server::webauth::router(wa));
+                        cfg = cfg.with_session(session);
+                    }
+                    (None, None, None) => {}
+                    _ => tracing::warn!(
+                        "browser login needs all of --oidc-client-id, --oidc-client-secret, \
+                         --oidc-redirect-url; leaving the UI on paste-a-token"
+                    ),
+                }
+                auth_cfg = Some(cfg);
+            }
             // This control plane's own identity, for a node's mTLS-only endpoint. Needs
             // the CA (to trust the node's certificate) plus our own client cert/key.
             let client_tls_for_proxy = match (&ca, &tls_client_cert, &tls_client_key) {
@@ -727,7 +804,6 @@ async fn main() -> Result<()> {
                                 running.push(tokio::spawn(fleet_server::holder::run(
                                     fleet_server::proxy::ProxyState {
                                         store: store.clone(),
-                                        node_token: holder_node_token.clone(),
                                         client_tls: holder_client_tls.clone(),
                                         liveness: liveness.clone(),
                                     },
@@ -870,14 +946,12 @@ async fn main() -> Result<()> {
                 Some(r) => r.merge(fleet_server::proxy::router(
                     fleet_server::proxy::ProxyState {
                         store: store.clone(),
-                        node_token: node_token_for_proxy.clone(),
                         client_tls: client_tls_for_proxy.clone(),
                         liveness: liveness.clone(),
                     },
                 )),
                 None => fleet_server::proxy::router(fleet_server::proxy::ProxyState {
                     store: store.clone(),
-                    node_token: node_token_for_proxy.clone(),
                     client_tls: client_tls_for_proxy.clone(),
                     liveness: liveness.clone(),
                 }),
@@ -915,6 +989,14 @@ async fn main() -> Result<()> {
                         "serving POST /api/v1/csr + /api/v1/join-tickets (per-node identity)"
                     );
                 }
+            }
+            // Browser login (the BFF), if configured — serves `/auth/*`.
+            if let Some(wa) = webauth_router {
+                extra = Some(match extra {
+                    Some(r) => r.merge(wa),
+                    None => wa,
+                });
+                tracing::info!("serving /auth/* (browser OIDC login -> session cookie)");
             }
             print_join_hints(&format!("{scheme}://{listen}"), raft);
             fleet_server::serve_with(&listen, store, extra, auth_cfg, tls, liveness).await?;
@@ -1306,6 +1388,13 @@ async fn main() -> Result<()> {
                 }
             },
         },
+        Cmd::Login {
+            issuer,
+            client_id,
+            scopes,
+        } => {
+            fleet::login::run(issuer, client_id, &scopes)?;
+        }
         Cmd::Version => {
             println!("fleet {}   (client)", env!("CARGO_PKG_VERSION"));
             // The node agent runs workloads via dsbx; show its version too (best-effort —

@@ -32,7 +32,7 @@ sudo fleet bootstrap server --advertise alpha.local
 # 2. Mint each node a one-time join ticket (run anywhere authenticated as admin):
 fleet --server https://alpha.local:7070 --token flt_admin_<…> join-ticket --node bravo.local
 
-# 3. On that node, join with both the node token and its own ticket:
+# 3. On that node, join with the node token (pins the cluster CA) and its own ticket:
 sudo fleet bootstrap agent --server https://alpha.local:7070 --token flt_node_<…> \
      --node bravo.local --join-ticket fjt_<…>
 
@@ -54,9 +54,11 @@ fleet get nodes
 `fleet bootstrap server` mints two tokens, shaped `flt_<role>_<ca-fingerprint>_<secret>`:
 
 - **`flt_admin_…`** — cluster admin, for you and your CLI. Never give it to a node.
-- **`flt_node_…`** — what agents join with. Least privilege: reads cluster state, reports
-  its own Node/App status, **cannot delete anything** or touch Namespaces /
-  ResourceDefinitions. So a compromised node can't drop your workloads.
+- **`flt_node_…`** — **not an API credential**. A node authenticates by its own
+  certificate (below), not a token. This token survives only as the artifact
+  `fleet bootstrap agent` uses to **pin the cluster CA** on first contact: its embedded
+  fingerprint (see below) is checked against the CA the new machine fetches, so an impostor
+  control plane is refused before any join proceeds.
 
 The embedded CA fingerprint solves the bootstrap chicken-and-egg. A new machine has no CA,
 so it can't verify the control plane's certificate. It fetches the CA from the open

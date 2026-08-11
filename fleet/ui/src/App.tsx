@@ -11,7 +11,7 @@ import { Navigate, Route, Routes } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, api } from "./api/client";
 import { loadError } from "./api/useWatchedList";
-import { getToken, setToken } from "./auth/session";
+import { detectAuthMode, endSession, getToken, setToken, startLogin } from "./auth/session";
 import { Layout } from "./components/Layout";
 import { Login } from "./components/Login";
 import { Mono, Spinner } from "./components/ui";
@@ -26,6 +26,40 @@ import { Events } from "./pages/Events";
 import { ResourceDetail, ResourceList } from "./pages/Resource";
 
 export default function App() {
+  // First decide *how* this control plane wants us to sign in — a paste-a-token screen,
+  // or the server-side OIDC login (the BFF). One cheap request to `/auth/me` answers it,
+  // and it gates everything below so the two flows never tangle.
+  const mode = useQuery({
+    queryKey: ["auth-mode"],
+    queryFn: detectAuthMode,
+    retry: false,
+    // Same reasoning as the token probe: reachability is answered by asking, never by the
+    // browser's guess about the internet, or an offline guess parks the whole app.
+    networkMode: "always",
+  });
+
+  // BFF configured but no session yet: hand off to the issuer. A navigation, so it lives
+  // in an effect, not in render.
+  useEffect(() => {
+    if (mode.data?.kind === "anonymous") startLogin();
+  }, [mode.data]);
+
+  if (mode.isPending) return <Connecting />;
+  switch (mode.data?.kind) {
+    case "anonymous":
+      return <Connecting label="Redirecting you to sign in" />;
+    case "session":
+      // Signed in via the session cookie; every API call carries it automatically
+      // (same-origin), so there is no token to probe — go straight in.
+      return <AppRoutes onSignOut={() => void endSession()} />;
+    default:
+      // "token" (or a transport failure that fell back to it): the paste-a-token flow.
+      return <TokenGate />;
+  }
+}
+
+/** The paste-a-token flow: probe with the stored token, show the login on a 401. */
+function TokenGate() {
   const queryClient = useQueryClient();
   // The token is mirrored into React state, not just the session module. `setToken`
   // writes to a module-level cache, which React cannot see — so without this the probe's
@@ -87,9 +121,15 @@ export default function App() {
     );
   }
 
+  return <AppRoutes onSignOut={signOut} />;
+}
+
+/** The signed-in application: the shell plus every page. Reached either with a token or
+ *  with a session cookie, so it takes only how to sign out. */
+function AppRoutes({ onSignOut }: { onSignOut: () => void }) {
   return (
     <Routes>
-      <Route element={<Layout onSignOut={signOut} />}>
+      <Route element={<Layout onSignOut={onSignOut} />}>
         <Route index element={<Overview />} />
         <Route path="apps" element={<Apps />} />
         <Route path="apps/:namespace/:name" element={<AppDetail />} />
@@ -115,7 +155,7 @@ export default function App() {
  * admits that it is taking longer than it should — an unqualified spinner gives a reader
  * nothing to act on, and this is the one screen with no navigation to escape to.
  */
-function Connecting() {
+function Connecting({ label = "Connecting to the control plane" }: { label?: string }) {
   const [slow, setSlow] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => setSlow(true), 5_000);
@@ -124,7 +164,7 @@ function Connecting() {
   return (
     <div className="grid min-h-screen place-items-center p-6">
       <div className="text-center">
-        <Spinner label="Connecting to the control plane" />
+        <Spinner label={label} />
         {slow && (
           <p className="mt-2 max-w-sm text-sm text-muted">
             Still waiting. Check that a control plane is running and that this page is

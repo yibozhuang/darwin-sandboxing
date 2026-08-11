@@ -38,9 +38,17 @@ sha2 = "0.10"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pemfile = "2"
+# OIDC bearer-token validation (the human-auth path alongside static tokens + node certs):
+# JWT signature/claims verification against the issuer's published JWKS. Well-tested rather
+# than hand-rolled — this is signature-verification code.
+jsonwebtoken = "9"
+# base64url for the PKCE S256 challenge in the browser login (webauth).
+base64 = "0.22"
 
 [dev-dependencies]
-p256.workspace = true
+# ecdsa + pkcs8 (beyond the workspace's ecdh/std) let the OIDC tests mint a real ES256 JWT
+# and publish its public key as a JWK — so verification is exercised end-to-end, not mocked.
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "pkcs8", "std"] }
 rand_core.workspace = true
 uuid.workspace = true
 ureq.workspace = true
