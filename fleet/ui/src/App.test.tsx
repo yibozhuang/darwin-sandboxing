@@ -9,6 +9,9 @@ import { getToken, setToken } from "@/auth/session";
 /** Answers `/api/v1/version` with `status`, and everything else with an empty list. */
 function mockProbe(status: number, onCall?: (init?: RequestInit) => void) {
   const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    // No browser login (BFF) configured in these tests — `/auth/me` 404s, so the app
+    // takes the paste-a-token path. The session/anonymous paths are covered separately.
+    if (url.startsWith("/auth/me")) return new Response("", { status: 404 });
     if (url.startsWith("/api/v1/version")) {
       onCall?.(init);
       return new Response(
@@ -184,5 +187,74 @@ describe("authentication gate", () => {
 
     await screen.findByLabelText("API token");
     expect(screen.queryByRole("heading", { name: /No nodes have joined/ })).not.toBeInTheDocument();
+  });
+
+  /**
+   * Browser login (the BFF) is configured but there is no session yet: the app must hand
+   * off to the control plane's `/auth/login`, never show the paste-a-token screen.
+   */
+  it("redirects to the OIDC login when a session is configured but absent", async () => {
+    const assign = vi.fn();
+    const original = window.location;
+    Object.defineProperty(window, "location", { configurable: true, value: { assign } });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.startsWith("/auth/me"))
+          return new Response(JSON.stringify({ error: "not logged in" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }),
+    );
+    try {
+      renderWithProviders(<App />);
+      await waitFor(() => expect(assign).toHaveBeenCalledWith("/auth/login"));
+      expect(screen.queryByLabelText("API token")).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "location", { configurable: true, value: original });
+    }
+  });
+
+  /** A valid session cookie: `/auth/me` answers 200, and the app goes straight in with no
+   *  token screen — the cookie rides along on every same-origin request. */
+  it("goes straight to the dashboard with a valid session cookie", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (url: string) => {
+        if (url.startsWith("/auth/me"))
+          return new Response(JSON.stringify({ user: "alice@example", role: "admin" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        if (url.includes("watch=true")) return new Response(new ReadableStream());
+        if (url.startsWith("/api/v1/kinds"))
+          return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+        const body = url.startsWith("/api/v1/summary")
+          ? {
+              nodes: { total: 0, ready: 0, not_ready: 0, unschedulable: 0 },
+              apps: { total: 0, healthy: 0, degraded: 0 },
+              replicas: { desired: 0, scheduled: 0, ready: 0, pending: 0 },
+              sandboxes: 0,
+              capacity: { cpu_cores: 0, memory_bytes: 0 },
+              allocated: { cpu_cores: 0, memory_bytes: 0 },
+              counts: {},
+              degraded_apps: [],
+              warnings: [],
+              resource_version: 0,
+            }
+          : { kind: "List", apiVersion: "core/v1", items: [], resource_version: 0 };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    renderWithProviders(<App />);
+    expect(
+      await screen.findByRole("heading", { name: /No nodes have joined/ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("API token")).not.toBeInTheDocument();
   });
 });

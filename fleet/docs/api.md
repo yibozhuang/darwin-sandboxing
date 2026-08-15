@@ -203,20 +203,21 @@ Clients never contact a node directly — a node's port is reachable on the netw
 call is itself mTLS: the control plane presents its own certificate, and a node checks the
 caller's identity is exactly the control plane's before serving anything but
 `/healthz`+`/metrics` — a node's own certificate is CA-signed too, so without this check one
-node could reach another's `/exec`. `exec` is admin-only for every role: a node token may
+node could reach another's `/exec`. `exec` is admin-only for every role: the node role may
 write App status but must never exec.
 
 ## Auth
 
 - **Bearer token** — `Authorization: Bearer <token>`, shaped `flt_<role>_<ca-fp>_<secret>`.
-  Roles: **admin** (mutate anything), **viewer** (GET only), **node** (an agent: reads
-  state, writes its own Node/App status + Events, never deletes, never execs), and
-  **namespace-scoped admin** (a tenant: full access within one namespace only). No tokens
-  configured = open.
+  Roles: **admin** (mutate anything), **viewer** (GET only), and **namespace-scoped admin**
+  (a tenant: full access within one namespace only). No tokens configured = open.
 - **mTLS** — when the server runs with `--tls-client-ca`, a client may present a cert
-  signed by that CA (optional but verified: a token-only client still works). A node's
-  certificate additionally narrows its bearer token: with one presented, it may write only
-  *its own* Node object, not any node's.
+  signed by that CA (optional but verified: a token-only client still works). This is how a
+  **node** authenticates: a certificate whose CN is a valid node name *is* the node
+  credential — the **node role** (reads state, writes its own Node/App status + Events,
+  never deletes, never execs) with no token involved, scoped to acting as *that* node so it
+  may write only its own Node object, not any node's. (The CN space reserves the control
+  plane's own client identity, so the CP's certificate is never mistaken for a node.)
 - **Join tickets** — a one-time, per-node credential (`POST /api/v1/join-tickets`, admin
   only) that authorizes obtaining a certificate for exactly the node it names. This is what
   a first-time joiner presents to `POST /api/v1/csr` in place of a bearer token or client

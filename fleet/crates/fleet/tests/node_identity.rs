@@ -18,9 +18,9 @@ fn tmp(tag: &str) -> PathBuf {
 }
 
 /// A control plane with a CA key (so it can sign), join-ticket minting, and optional
-/// client auth (so a node's certificate identifies it, while token-only clients still
-/// work for everything except `/api/v1/csr` itself — see `csr`'s module docs).
-async fn control_plane(pki: &Path, node_tok: &str, admin_tok: &str) -> String {
+/// client auth. A node authenticates purely by the certificate it is issued — there is no
+/// node token — while token-only clients (an admin, the CLI) keep working.
+async fn control_plane(pki: &Path, admin_tok: &str) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -30,8 +30,7 @@ async fn control_plane(pki: &Path, node_tok: &str, admin_tok: &str) -> String {
     );
 
     let store: Arc<dyn fleet_api::Store> = Arc::new(fleet_api::MemoryStore::new());
-    let auth = fleet_server::AuthConfig::new([admin_tok.to_string()], [])
-        .with_node_token(node_tok.to_string());
+    let auth = fleet_server::AuthConfig::new([admin_tok.to_string()], []);
     let extra = fleet_server::csr::router(fleet_server::csr::SignerState {
         ca_pem: pki.join("ca.pem"),
         ca_key_pem: pki.join("ca-key.pem"),
@@ -118,10 +117,10 @@ async fn a_node_gets_its_own_identity_and_is_held_to_it() {
     let pki = tmp("pki");
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
-    let url = control_plane(&pki, "flt_node_x_shared", "flt_admin_x_secret").await;
+    let url = control_plane(&pki, "flt_admin_x_secret").await;
 
-    // ---- 1. An operator mints bravo a join ticket, and bravo uses it (plus the shared
-    //         node token) to ask for its own certificate.
+    // ---- 1. An operator mints bravo a join ticket, and bravo uses it to ask for its own
+    //         certificate — the ticket is the only credential a first join has.
     let ticket = mint_ticket(&url, &ca, "flt_admin_x_secret", "bravo.local");
     let etc = tmp("etc");
     let etc_s = etc.to_string_lossy().to_string();
@@ -226,14 +225,14 @@ async fn a_node_gets_its_own_identity_and_is_held_to_it() {
     let _ = std::fs::remove_dir_all(&etc);
 }
 
-/// The whole point of closing the join-time gap: holding the cluster-wide node token is no
-/// longer enough, by itself, to obtain a certificate for any name.
+/// A first join needs a valid, node-specific join ticket — nothing else opens `/api/v1/csr`.
+/// No ticket, or a ticket minted for a different node, gets no certificate.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shared_node_token_alone_cannot_obtain_a_certificate() {
+async fn a_certificate_requires_a_valid_join_ticket() {
     let pki = tmp("pki-notick");
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
-    let url = control_plane(&pki, "flt_node_x_shared", "flt_admin_x_secret").await;
+    let url = control_plane(&pki, "flt_admin_x_secret").await;
 
     let (csr, _) = fleet::nodecert::make_csr("bravo.local").unwrap();
 
@@ -273,19 +272,23 @@ async fn a_shared_node_token_alone_cannot_obtain_a_certificate() {
     let _ = std::fs::remove_dir_all(&pki);
 }
 
-/// Minting a join ticket is an admin action — a node holding only its (cluster-wide, every
-/// node has it) node token must not be able to mint one for itself or anyone else.
+/// Minting a join ticket is an admin action — a node, authenticated by its own
+/// certificate, must not be able to mint one for itself or anyone else.
 #[tokio::test(flavor = "multi_thread")]
 async fn minting_a_join_ticket_requires_admin() {
     let pki = tmp("pki-mint-rbac");
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
-    let url = control_plane(&pki, "flt_node_x_shared", "flt_admin_x_secret").await;
+    let ca_key = std::fs::read_to_string(pki.join("ca-key.pem")).unwrap();
+    let url = control_plane(&pki, "flt_admin_x_secret").await;
 
-    let (u, c) = (url.clone(), ca.clone());
+    // bravo holds a real node certificate — its whole credential.
+    let (csr, key) = fleet::nodecert::make_csr("bravo.local").unwrap();
+    let cert = fleet_server::tls::sign_node_csr(&ca, &ca_key, &csr, "bravo.local").unwrap();
+    let (u, c, ct, k) = (url.clone(), ca.clone(), cert.clone(), key.clone());
     let as_node = tokio::task::spawn_blocking(move || {
         code(
-            node_client(&c, "flt_node_x_shared", None)
+            node_client(&c, "", Some((&ct, &k)))
                 .post(&format!("{u}/api/v1/join-tickets"))
                 .send_json(serde_json::json!({"node":"bravo.local"})),
         )
@@ -294,7 +297,7 @@ async fn minting_a_join_ticket_requires_admin() {
     .unwrap();
     assert_eq!(
         as_node, 403,
-        "a node token must not be able to mint a join ticket"
+        "a node identity must not be able to mint a join ticket"
     );
 
     let (u, c) = (url.clone(), ca.clone());
@@ -319,7 +322,7 @@ async fn asking_to_be_another_node_over_the_api_still_yields_your_own_identity()
     let pki = tmp("pki2");
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
-    let url = control_plane(&pki, "flt_node_x_shared", "flt_admin_x_secret").await;
+    let url = control_plane(&pki, "flt_admin_x_secret").await;
 
     // A hand-rolled CSR claiming to be charlie, submitted for bravo with bravo's ticket.
     let (csr, _key) = fleet::nodecert::make_csr("charlie.local").unwrap();
@@ -371,7 +374,7 @@ async fn a_node_with_a_certificate_can_renew_itself_but_not_become_another_node(
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
     let ca_key = std::fs::read_to_string(pki.join("ca-key.pem")).unwrap();
-    let url = control_plane(&pki, "flt_node_x_shared", "flt_admin_x_secret").await;
+    let url = control_plane(&pki, "flt_admin_x_secret").await;
 
     // bravo already has an identity.
     let (csr, key) = fleet::nodecert::make_csr("bravo.local").unwrap();
@@ -469,7 +472,7 @@ async fn an_aged_certificate_is_renewed_and_a_fresh_one_is_left_alone() {
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
     let ca_key = std::fs::read_to_string(pki.join("ca-key.pem")).unwrap();
-    let url = control_plane(&pki, "flt_node_x_shared", "flt_admin_x_secret").await;
+    let url = control_plane(&pki, "flt_admin_x_secret").await;
 
     let etc = tmp("etc4");
     let etc_s = etc.to_string_lossy().to_string();
