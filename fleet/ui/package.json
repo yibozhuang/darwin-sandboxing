@@ -1,7 +1,7 @@
 {
   "name": "fleet-ui",
   "private": true,
-  "version": "0.1.12",
+  "version": "0.1.14",
   "type": "module",
   "description": "The fleet dashboard. Built to fleet/ui/dist and embedded in the fleet binary.",
   "scripts": {
