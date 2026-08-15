@@ -13,8 +13,7 @@
 //!   both configured here from [`ProxyState::client_tls`].
 //! * `http://` — the loopback-only in-process dev agent (`fleet server --agent`): the
 //!   same OS process as this control plane, with no network hop and so no trust boundary
-//!   for mTLS to protect. `node_token` is presented here too, for the token-only auth an
-//!   operator may still have configured on that same-machine port.
+//!   for mTLS to protect, and no credential to present.
 //!
 //! Routes:
 //! ```text
@@ -47,9 +46,6 @@ pub struct ClientTls {
 #[derive(Clone)]
 pub struct ProxyState {
     pub store: Arc<dyn Store>,
-    /// The token this control plane presents to the loopback-only in-process dev agent
-    /// (its `--node-token`) — see the module docs.
-    pub node_token: Option<String>,
     /// This control plane's own client identity, for a node's mTLS endpoint. `None` when
     /// the CP has no CA key to have been issued one from (e.g. an externally-managed PKI)
     /// — proxying then only reaches nodes still advertising `http://`.
@@ -154,16 +150,14 @@ async fn placement(st: &ProxyState, ns: &str, name: &str) -> Result<BTreeMap<Str
 /// node, or — before the `/raft/*` gate — an unauthenticated writer, can set it to anything).
 /// The only addresses the control plane will dial are a CA-verified `https://` node endpoint,
 /// or a **loopback** `http://` one (the in-process dev agent on this same machine). Any other
-/// `http://` — pointing at an arbitrary internal host — is refused: dialing it would both
-/// turn the proxy into an SSRF primitive and, via [`agent`], leak the cluster `node_token` in
-/// cleartext to a host a node merely *claimed* to be.
+/// `http://` — pointing at an arbitrary internal host — is refused: dialing it would turn the
+/// proxy into an SSRF primitive, letting one compromised node point the control plane at an
+/// arbitrary host it merely *claimed* to be.
 /// Matched on the URL's **host**, never on a prefix of the raw string. In an authority,
 /// everything before an `@` is userinfo — so `http://127.0.0.1:8080@evil.com/` has the host
-/// `evil.com` and merely the *username* `127.0.0.1`. A prefix test reads that as loopback,
-/// and then [`agent`] attaches the cluster `node_token` because it believes the peer is
-/// local: one compromised node turns its own `status.address` into both an SSRF primitive
-/// and cleartext exfiltration of a cluster credential. Userinfo is therefore refused
-/// outright rather than parsed — nothing legitimate here carries any.
+/// `evil.com` and merely the *username* `127.0.0.1`. A prefix test reads that as loopback:
+/// one compromised node turns its own `status.address` into an SSRF primitive. Userinfo is
+/// therefore refused outright rather than parsed — nothing legitimate here carries any.
 fn is_loopback_http(addr: &str) -> bool {
     let Some(rest) = addr.strip_prefix("http://") else {
         return false;
@@ -242,23 +236,13 @@ fn client_tls_config(tls: &ClientTls) -> Option<rustls::ClientConfig> {
         .ok()
 }
 
-/// A ureq agent for calling `addr`. `node_token` is presented **only** to a loopback
-/// `http://` peer (the in-process dev agent's token-only auth) — never to a networked node,
-/// where it is not needed (mTLS is the auth) and sending it would risk leaking the cluster
-/// credential off-box. When `addr` is `https://` and this control plane holds its own client
-/// identity, mTLS is configured instead — trusting the node's certificate via the cluster CA
-/// and presenting `client_tls` in return. `node_address` has already restricted `addr` to
-/// exactly these two shapes.
+/// A ureq agent for calling `addr`. A networked `https://` node requires mTLS: when this
+/// control plane holds its own client identity, it is configured here — trusting the node's
+/// certificate via the cluster CA and presenting `client_tls` in return. A loopback
+/// `http://` peer (the in-process dev agent, same machine) needs no credential and gets a
+/// bare agent. `node_address` has already restricted `addr` to exactly these two shapes.
 fn agent(st: &ProxyState, addr: &str) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new();
-    if is_loopback_http(addr) {
-        if let Some(t) = &st.node_token {
-            let t = t.clone();
-            b = b.middleware(move |req: ureq::Request, next: ureq::MiddlewareNext| {
-                next.handle(req.set("Authorization", &format!("Bearer {t}")))
-            });
-        }
-    }
     if addr.starts_with("https://") {
         if let Some(cfg) = st.client_tls.as_ref().and_then(client_tls_config) {
             b = b.tls_config(Arc::new(cfg));
@@ -340,7 +324,6 @@ mod tests {
     fn state(store: Arc<dyn Store>) -> ProxyState {
         ProxyState {
             store,
-            node_token: None,
             client_tls: None,
             liveness: crate::liveness::Liveness::default(),
         }
@@ -415,11 +398,10 @@ mod tests {
     /// A URL's authority puts everything before `@` in the **userinfo**, so the host of
     /// `http://127.0.0.1:8080@evil.com/` is `evil.com` — `127.0.0.1` is only the username.
     /// A prefix check on the raw string reads that as loopback and lets it through, and the
-    /// control plane then dials the attacker's host *and* attaches the cluster `node_token`,
-    /// because that credential is sent to loopback peers.
+    /// control plane then dials the attacker's host.
     ///
-    /// A node writes its own `status.address`, so a single compromised node reaches both
-    /// SSRF and cleartext exfiltration of a cluster credential.
+    /// A node writes its own `status.address`, so a single compromised node would reach an
+    /// SSRF primitive against an arbitrary host.
     #[test]
     fn loopback_check_is_not_fooled_by_userinfo() {
         for spoof in [
@@ -457,7 +439,7 @@ mod tests {
     #[tokio::test]
     async fn node_address_refuses_a_non_loopback_plaintext_address() {
         // A node that advertises a plaintext address pointing at an arbitrary host must not
-        // be dialed: it would be an SSRF primitive and leak the node_token in cleartext.
+        // be dialed: it would be an SSRF primitive against that host.
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         node_with_address(&store, "evil", Some("http://169.254.169.254:80")).await;
         node_with_address(&store, "dev", Some("http://127.0.0.1:8080")).await;
@@ -521,12 +503,9 @@ mod tests {
     #[test]
     fn agent_builds_for_both_schemes_and_credentials() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        // No token, plain http: a bare agent.
-        let _ = agent(&state(store.clone()), "http://node-a:1");
-        // With a node token (the dev-agent path) it still builds.
-        let mut st = state(store);
-        st.node_token = Some("flt_node_x".into());
-        let _ = agent(&st, "http://node-a:1");
+        // Loopback http (the in-process dev agent): a bare agent, no credential.
+        let st = state(store);
+        let _ = agent(&st, "http://127.0.0.1:1");
         // https with no client_tls configured still builds (it will just fail the mTLS
         // handshake at call time, which is the intended clear failure, not a panic here).
         let _ = agent(&st, "https://node-a:1");

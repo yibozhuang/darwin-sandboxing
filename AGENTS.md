@@ -119,7 +119,11 @@ or the `web-ui` job fails on stale generated types.
   the heartbeat runs in its own task; `Runtime::prune` GCs stale records. Controllers are
   **leader-gated** (run only on the Raft leader).
 - **Auth**: bearer token → `{role, namespace}`. Cluster admin/viewer + `--ns-token
-  <ns>:<tok>` tenants (namespace-scoped). mTLS via `fleet gen-certs` / `--tls-*`.
+  <ns>:<tok>` tenants (namespace-scoped). mTLS via `fleet gen-certs` / `--tls-*`. **Nodes
+  carry no shared token** — each authenticates by its own per-node certificate (CN = node
+  name, issued at join via CSR + one-time join ticket); a valid node CN *is* the node
+  credential. The `flt_node_…` token survives only as a CA-pin artifact for `bootstrap
+  agent`, not an API credential.
 
 ## Running locally
 

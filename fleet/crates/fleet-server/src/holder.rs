@@ -707,7 +707,6 @@ mod tests {
         live.record("a", 0, Default::default(), Default::default());
         let st = ProxyState {
             store: store.clone(),
-            node_token: None,
             client_tls: None,
             liveness: live.clone(),
         };
@@ -817,7 +816,6 @@ mod tests {
         }
         let st = ProxyState {
             store: store.clone(),
-            node_token: None,
             client_tls: None,
             liveness: live.clone(),
         };
@@ -859,7 +857,6 @@ mod tests {
         live.record("a", 0, Default::default(), Default::default());
         let st = ProxyState {
             store: store.clone(),
-            node_token: None,
             client_tls: None,
             liveness: live.clone(),
         };
@@ -925,7 +922,6 @@ mod tests {
         live.record("a", 0, Default::default(), Default::default());
         let st = ProxyState {
             store: store.clone(),
-            node_token: None,
             client_tls: None,
             liveness: live.clone(),
         };
@@ -951,7 +947,6 @@ mod tests {
         let live = crate::liveness::Liveness::default();
         let st = ProxyState {
             store: store.clone(),
-            node_token: None,
             client_tls: None,
             liveness: live.clone(),
         };
@@ -991,7 +986,6 @@ mod tests {
         live.record("a", 0, Default::default(), Default::default());
         let st = ProxyState {
             store: store.clone(),
-            node_token: None,
             client_tls: None,
             liveness: live.clone(),
         };

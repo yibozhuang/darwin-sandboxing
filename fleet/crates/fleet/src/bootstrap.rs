@@ -195,6 +195,10 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
     let ca_pem = std::fs::read_to_string(pki.join("ca.pem")).context("reading the cluster CA")?;
 
     // 2. Tokens, pinned to that CA. Reuse if present (re-bootstrap must not break nodes).
+    // The admin token is the cluster credential. The "node" token is no longer an API
+    // credential — a node authenticates by its own certificate — it survives only as the
+    // artifact `fleet bootstrap agent` uses to pin this CA on first contact (its embedded
+    // fingerprint is checked against the fetched CA; see `config::fetch_ca`).
     let tokens: Tokens = match std::fs::read_to_string(&tokens_path)
         .ok()
         .and_then(|s| toml::from_str(&s).ok())
@@ -222,8 +226,6 @@ pub fn server(advertise: &str, listen: &str, port: u16) -> Result<Tokens> {
         VAR.to_string(),
         "--token".into(),
         tokens.admin.clone(),
-        "--node-token".into(),
-        tokens.node.clone(),
         "--tls-cert".into(),
         pki.join("server.pem").to_string_lossy().to_string(),
         "--tls-key".into(),
@@ -358,12 +360,12 @@ pub fn agent(
         args.push("--dns".into());
         args.push(d.to_string());
     }
-    // The agent authenticates exactly like the CLI: bearer token + pinned CA, from env.
-    // The certificate rides along too — the agent presents it on every call, so the
-    // control plane knows *which* node is talking and can hold it to acting as itself, and
-    // its own /logs+/exec endpoint (mandatory mTLS, no fallback) needs it to serve at all.
+    // The agent authenticates by its own certificate — no shared token. It presents the
+    // certificate on every call, so the control plane knows *which* node is talking and
+    // holds it to acting as itself, and the node's own /logs+/exec endpoint (mandatory
+    // mTLS, no fallback) needs it to serve at all. The pinned CA lets it trust the control
+    // plane's server certificate in return.
     let mut envs = vec![
-        ("FLEET_TOKEN".to_string(), token_str.trim().to_string()),
         ("FLEET_CA".to_string(), ca.to_string_lossy().to_string()),
         (
             "FLEET_CLIENT_CERT".to_string(),

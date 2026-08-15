@@ -24,7 +24,7 @@ fn tmp(tag: &str) -> PathBuf {
 }
 
 /// Start a TLS apiserver with `/bootstrap` + token auth; returns its base URL.
-async fn serve(pki: &Path, ca_pem: &str, node_tok: &str, admin_tok: &str) -> String {
+async fn serve(pki: &Path, ca_pem: &str, admin_tok: &str) -> String {
     // Port 0 -> let the OS pick, then hand the real port back.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -33,8 +33,7 @@ async fn serve(pki: &Path, ca_pem: &str, node_tok: &str, admin_tok: &str) -> Str
     let url = format!("https://localhost:{port}");
 
     let store: Arc<dyn fleet_api::Store> = Arc::new(fleet_api::MemoryStore::new());
-    let auth = fleet_server::AuthConfig::new([admin_tok.to_string()], [])
-        .with_node_token(node_tok.to_string());
+    let auth = fleet_server::AuthConfig::new([admin_tok.to_string()], []);
     let extra = fleet_server::bootstrap::router(fleet_server::bootstrap::BootstrapInfo {
         ca_pem: ca_pem.to_string(),
         server: url.clone(),
@@ -71,9 +70,11 @@ async fn bootstrap_pins_the_ca_and_rejects_an_impostor() {
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca_pem = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
 
+    // The node token survives only as a CA-pinning artifact for `fleet bootstrap agent` —
+    // it carries the cluster's CA fingerprint. It is no longer an API credential.
     let node = Token::mint(TokenRole::Node, &ca_pem).unwrap();
     let admin = Token::mint(TokenRole::Admin, &ca_pem).unwrap();
-    let url = serve(&pki, &ca_pem, &node.to_string(), &admin.to_string()).await;
+    let url = serve(&pki, &ca_pem, &admin.to_string()).await;
 
     // The real bootstrap: fetch the CA over an UNVERIFIED connection (we have no CA yet),
     // then prove it against the fingerprint carried in the token.
@@ -105,9 +106,8 @@ async fn config_fetch_writes_a_usable_config() {
     let pki = tmp("pki2");
     fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
     let ca_pem = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
-    let node = Token::mint(TokenRole::Node, &ca_pem).unwrap();
     let admin = Token::mint(TokenRole::Admin, &ca_pem).unwrap();
-    let url = serve(&pki, &ca_pem, &node.to_string(), &admin.to_string()).await;
+    let url = serve(&pki, &ca_pem, &admin.to_string()).await;
 
     // Point $FLEET_HOME at a scratch dir so the test never touches a real ~/.fleet.
     let home = tmp("home");
@@ -144,95 +144,6 @@ async fn config_fetch_writes_a_usable_config() {
     std::env::remove_var("FLEET_CA");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_token_can_run_a_node_but_not_wreck_the_cluster() {
-    let _env = ENV.lock().await;
-    let pki = tmp("pki3");
-    fleet_server::tls::gen_certs(&pki, &["localhost".into()]).unwrap();
-    let ca_pem = std::fs::read_to_string(pki.join("ca.pem")).unwrap();
-    let node = Token::mint(TokenRole::Node, &ca_pem).unwrap();
-    let admin = Token::mint(TokenRole::Admin, &ca_pem).unwrap();
-    let url = serve(&pki, &ca_pem, &node.to_string(), &admin.to_string()).await;
-    let ca_path = pki.join("ca.pem");
-
-    let call = move |tok: String, method: &'static str, path: String, body: Option<String>| {
-        let (url, ca) = (url.clone(), ca_path.clone());
-        tokio::task::spawn_blocking(move || {
-            std::env::set_var("FLEET_CA", &ca);
-            std::env::set_var("FLEET_TOKEN", &tok);
-            let a = fleet_api::client::build_agent();
-            let r = a.request(method, &format!("{url}{path}"));
-            let resp = match body {
-                Some(b) => r.set("content-type", "application/json").send_string(&b),
-                None => r.call(),
-            };
-            match resp {
-                Ok(r) => r.status(),
-                Err(ureq::Error::Status(c, _)) => c,
-                Err(e) => panic!("transport error: {e}"),
-            }
-        })
-    };
-    let nt = node.to_string();
-
-    // A node registers itself and reports status — it must be able to do its job.
-    let reg = r#"{"kind":"Node","metadata":{"name":"alpha"},"spec":{},"status":{}}"#;
-    assert_eq!(
-        call(nt.clone(), "POST", "/api/v1/nodes".into(), Some(reg.into()))
-            .await
-            .unwrap(),
-        201,
-        "a node must be able to register"
-    );
-    assert_eq!(
-        call(nt.clone(), "GET", "/api/v1/apps".into(), None)
-            .await
-            .unwrap(),
-        200,
-        "a node must be able to read its work"
-    );
-
-    // ...but it must NOT be able to delete workloads or reshape the cluster, so a
-    // compromised node can't take the cluster down.
-    assert_eq!(
-        call(
-            nt.clone(),
-            "DELETE",
-            "/api/v1/nodes/default/alpha".into(),
-            None
-        )
-        .await
-        .unwrap(),
-        403,
-        "a node must not delete"
-    );
-    let ns = r#"{"kind":"Namespace","metadata":{"name":"evil"},"spec":{},"status":{}}"#;
-    assert_eq!(
-        call(
-            nt.clone(),
-            "POST",
-            "/api/v1/namespaces".into(),
-            Some(ns.into())
-        )
-        .await
-        .unwrap(),
-        403,
-        "a node must not reshape the cluster"
-    );
-    // The admin token, by contrast, can.
-    assert_eq!(
-        call(
-            admin.to_string(),
-            "DELETE",
-            "/api/v1/nodes/default/alpha".into(),
-            None
-        )
-        .await
-        .unwrap(),
-        200,
-        "admin may delete"
-    );
-
-    std::env::remove_var("FLEET_CA");
-    std::env::remove_var("FLEET_TOKEN");
-}
+// A node's RBAC boundary (register/report but never delete or reshape the cluster) is
+// authenticated by its certificate now, not a token, so it is covered end-to-end over a
+// real mTLS handshake in `node_identity.rs` rather than here.

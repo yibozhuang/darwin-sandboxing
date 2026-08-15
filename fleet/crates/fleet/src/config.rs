@@ -28,6 +28,12 @@ pub struct Config {
     /// Path to the cluster CA PEM, verified against the token's fingerprint on fetch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca: Option<PathBuf>,
+    /// OIDC issuer remembered by `fleet login`, so a bare re-login needs no flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_issuer: Option<String>,
+    /// OIDC client id remembered by `fleet login` (a public client — no secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_client_id: Option<String>,
 }
 
 /// `~/.fleet` (honours `$FLEET_HOME` for tests and for running several clusters).
@@ -151,6 +157,7 @@ pub fn fetch(server: &str, token_str: &str) -> Result<Config> {
         },
         token: token_str.trim().to_string(),
         ca: Some(ca),
+        ..Default::default()
     };
     cfg.save()?;
     Ok(cfg)
@@ -174,6 +181,7 @@ mod tests {
             server: "https://alpha.local:7070".into(),
             token: "flt_admin_abc_def".into(),
             ca: Some(PathBuf::from("/x/ca.pem")),
+            ..Default::default()
         };
         c.save_to(&p).unwrap();
         assert_eq!(Config::load_from(&p).unwrap(), c, "round-trips");
@@ -189,6 +197,7 @@ mod tests {
             server: "https://from-file:7070".into(),
             token: "file-token".into(),
             ca: None,
+            ..Default::default()
         };
         std::env::set_var("FLEET_SERVER", "https://from-env:7070");
         std::env::remove_var("FLEET_TOKEN");

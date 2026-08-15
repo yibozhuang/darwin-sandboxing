@@ -17,6 +17,7 @@ pub mod liveness;
 pub mod metrics;
 pub mod namespace;
 pub mod network;
+pub mod oidc;
 pub mod openapi;
 pub mod peercert;
 pub mod placement;
@@ -30,6 +31,7 @@ pub mod tls;
 pub mod token;
 pub mod ui;
 pub mod volume;
+pub mod webauth;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -184,7 +186,7 @@ pub struct TlsOpts {
 
 /// A token's access level. Admin may mutate; Viewer is read-only (GET); Node is what a
 /// node agent gets — see [`Role::Node`].
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Role {
     Admin,
     /// A node agent. It reads cluster state and writes back only what it *owns*: its own
@@ -221,9 +223,19 @@ pub struct Principal {
 pub struct TenantScoped;
 
 /// API access control: bearer token -> principal. Empty means no auth (open).
+///
+/// A bearer token is resolved to a [`Principal`] two ways, in order: a **static token**
+/// (admin/viewer/tenant, configured here) or, if that misses, a validated **OIDC** token
+/// (`oidc`). A node presents no token at all — it authenticates by its certificate, handled
+/// in [`decide_as`](Self::decide_as).
 #[derive(Clone, Default)]
 pub struct AuthConfig {
     tokens: std::collections::HashMap<String, Principal>,
+    /// OIDC bearer validation (the human auth path). `None` = OIDC not configured.
+    oidc: Option<std::sync::Arc<crate::oidc::Verifier>>,
+    /// Browser session-cookie validation (the BFF login path — see [`crate::webauth`]).
+    /// `None` = no browser login configured. Shares its key with the `/auth/*` handlers.
+    session: Option<std::sync::Arc<crate::webauth::Session>>,
 }
 
 impl AuthConfig {
@@ -261,20 +273,30 @@ impl AuthConfig {
         );
         self
     }
-    /// Add a node-agent token ([`Role::Node`]): what every joining agent authenticates
-    /// with, so no node ever needs the cluster admin token.
-    pub fn with_node_token(mut self, token: impl Into<String>) -> Self {
-        self.tokens.insert(
-            token.into(),
-            Principal {
-                role: Role::Node,
-                namespace: None,
-            },
-        );
+    /// Enable OIDC bearer-token validation (see [`crate::oidc`]).
+    pub fn with_oidc(mut self, verifier: std::sync::Arc<crate::oidc::Verifier>) -> Self {
+        self.oidc = Some(verifier);
+        self
+    }
+    /// Enable browser session-cookie validation (see [`crate::webauth`]). Pass the same
+    /// [`Session`](crate::webauth::Session) the `/auth/*` handlers mint with.
+    pub fn with_session(mut self, session: std::sync::Arc<crate::webauth::Session>) -> Self {
+        self.session = Some(session);
         self
     }
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
+        self.tokens.is_empty() && self.oidc.is_none() && self.session.is_none()
+    }
+
+    /// Resolve a bearer token to a principal: a static token first, then a validated OIDC
+    /// token. `None` if the token names no one (or there is no token). Node identity does
+    /// not come through here — it is proven by a client certificate in [`decide_as`].
+    fn resolve(&self, token: Option<&str>) -> Option<Principal> {
+        let t = token?;
+        if let Some(p) = self.tokens.get(t) {
+            return Some(p.clone());
+        }
+        self.oidc.as_ref().and_then(|v| v.verify(t))
     }
 
     /// Pure authorization decision for a caller with no proven certificate identity.
@@ -294,14 +316,20 @@ impl AuthConfig {
     /// As [`decide`](Self::decide), plus the identity the caller's client certificate
     /// proved (`peer`), if any.
     ///
-    /// This is what turns "some node" into "*this* node". With only a shared token every
-    /// agent is indistinguishable, so any node could write any other node's status. A
-    /// certificate is proof of possession — rustls validated it against the cluster CA —
-    /// so when one is present we hold a `Role::Node` to acting **as itself**.
+    /// A node authenticates by that certificate **alone**: rustls validated it against the
+    /// cluster CA, and `valid_node_name` keeps a node's CN from ever colliding with the
+    /// control plane's own client identity, so a valid node CN *is* the node credential —
+    /// there is no shared node token. The same CN turns "some node" into "*this* node", so
+    /// a node may write only its own status (see the `nodes` arm below).
     ///
-    /// Absent a certificate, a node token still works cluster-wide for node-writable
-    /// kinds, unscoped to any one node — the bearer token alone proves "a node", not
-    /// "which node".
+    /// A static bearer token is how everyone who holds one — admin, viewer, a namespace
+    /// tenant — authenticates; it is matched first, and only falls through to the
+    /// certificate when it names no principal.
+    ///
+    /// The request path resolves the caller itself (bearer *or* session cookie) and calls
+    /// [`decide_with`](Self::decide_with) directly; this token-only wrapper is the surface
+    /// the auth tests are written against.
+    #[cfg(test)]
     fn decide_as(
         &self,
         path: &str,
@@ -310,11 +338,33 @@ impl AuthConfig {
         target: Option<&str>,
         peer: Option<&str>,
     ) -> AuthOutcome {
+        self.decide_with(path, method, self.resolve(token), target, peer)
+    }
+
+    /// The authorization decision for an already-resolved caller. `principal` is whoever a
+    /// bearer token (static or OIDC) *or* a browser session cookie resolved to; the request
+    /// middleware supplies it. A `None` principal still authenticates as a node when a valid
+    /// node client certificate is present (`peer`) — nothing else is anyone.
+    fn decide_with(
+        &self,
+        path: &str,
+        method: &str,
+        principal: Option<Principal>,
+        target: Option<&str>,
+        peer: Option<&str>,
+    ) -> AuthOutcome {
         if is_open_path(path) {
             return AuthOutcome::Allow;
         }
-        let Some(p) = token.and_then(|t| self.tokens.get(t)) else {
-            return AuthOutcome::Unauthorized;
+        let p = match principal {
+            Some(p) => p,
+            None => match peer {
+                Some(cn) if crate::csr::valid_node_name(cn) => Principal {
+                    role: Role::Node,
+                    namespace: None,
+                },
+                _ => return AuthOutcome::Unauthorized,
+            },
         };
         let is_get = method == "GET";
         // `…/exec` runs arbitrary commands inside a sandbox. The flag exists to keep a NODE
@@ -537,6 +587,26 @@ pub async fn shutdown_signal() {
     tracing::info!("shutdown signal received; draining apiserver");
 }
 
+/// The BFF session cookie's value from a request, if present (set by `webauth`'s
+/// `/auth/callback`). Same-origin, so the browser sends it automatically on `/api/` calls.
+fn session_cookie(req: &axum::extract::Request) -> Option<String> {
+    let raw = req
+        .headers()
+        .get(axum::http::header::COOKIE)?
+        .to_str()
+        .ok()?;
+    for pair in raw.split(';') {
+        if let Some(v) = pair
+            .trim()
+            .strip_prefix(crate::webauth::SESSION_COOKIE)
+            .and_then(|r| r.strip_prefix('='))
+        {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
 /// Enforce token auth + RBAC on `/api/v1/*`; leaves the dashboard, health, and Raft
 /// RPCs open. Viewer may only read (GET); Node may read + write the kinds it reports on
 /// but never delete; mutations otherwise require Admin.
@@ -560,17 +630,22 @@ async fn auth(
         .extensions()
         .get::<crate::peercert::PeerIdentity>()
         .map(|p| p.0.clone());
-    // Is this a namespace-scoped (tenant) token? Handlers use it to gate fields that
-    // only a cluster admin may set — the decision above answers "may you touch this
+    // Resolve the caller once, from a bearer token (static or OIDC) or, failing that, a
+    // browser session cookie set by the BFF login (see `webauth`). A node presents neither
+    // — its certificate (`peer`) is handled in `decide_with`.
+    let principal = cfg.resolve(token.as_deref()).or_else(|| {
+        cfg.session
+            .as_ref()
+            .and_then(|s| session_cookie(&req).and_then(|c| s.verify(&c)))
+    });
+    // Is this a namespace-scoped (tenant) caller? Handlers use it to gate fields that
+    // only a cluster admin may set — the decision below answers "may you touch this
     // namespace", not "are you the operator of this cluster".
-    let tenant = token
-        .as_deref()
-        .and_then(|t| cfg.tokens.get(t))
-        .is_some_and(|p| p.namespace.is_some());
-    match cfg.decide_as(
+    let tenant = principal.as_ref().is_some_and(|p| p.namespace.is_some());
+    match cfg.decide_with(
         &path,
         &method,
-        token.as_deref(),
+        principal,
         target.as_deref(),
         peer.as_deref(),
     ) {
@@ -2092,14 +2167,18 @@ mod tests {
     #[test]
     fn only_a_cluster_admin_can_take_a_snapshot() {
         let cfg = AuthConfig::new(["admin".to_string()], ["viewer".to_string()])
-            .with_node_token("flt_node_x")
             .with_ns_token("team-a", "tenant");
         let none: Option<&str> = None;
         let d = |tok: &str| cfg.decide_as("/api/v1/snapshot", "GET", Some(tok), None, none);
 
         assert_eq!(d("admin"), AuthOutcome::Allow);
         assert_eq!(d("viewer"), AuthOutcome::Forbidden, "a viewer must not");
-        assert_eq!(d("flt_node_x"), AuthOutcome::Forbidden, "a node must not");
+        // A node — authenticated by its certificate — must not either.
+        assert_eq!(
+            cfg.decide_as("/api/v1/snapshot", "GET", None, None, Some("node-a")),
+            AuthOutcome::Forbidden,
+            "a node must not"
+        );
         assert_eq!(d("tenant"), AuthOutcome::Forbidden, "a tenant must not");
         assert_eq!(
             cfg.decide_as("/api/v1/snapshot", "GET", None, None, none),
@@ -2118,7 +2197,6 @@ mod tests {
     #[test]
     fn a_tenant_cannot_read_the_cluster_summary() {
         let cfg = AuthConfig::new(["admin".to_string()], ["viewer".to_string()])
-            .with_node_token("flt_node_x")
             .with_ns_token("team-a", "tenant");
         let none: Option<&str> = None;
         let d = |tok: &str| cfg.decide_as("/api/v1/summary", "GET", Some(tok), None, none);
@@ -3111,10 +3189,12 @@ mod tests {
     }
 
     #[test]
-    fn node_token_reads_all_writes_only_what_it_reports_never_deletes() {
-        let cfg = AuthConfig::new(["admin-tok".to_string()], []).with_node_token("node-tok");
+    fn a_node_certificate_reads_all_writes_only_what_it_reports_never_deletes() {
+        // No node token exists: a node is authenticated purely by its client certificate,
+        // whose CN ("alpha") is both the credential and the node it may write.
+        let cfg = AuthConfig::new(["admin-tok".to_string()], []);
         let n: Option<&str> = None;
-        let d = |path: &str, m: &str| cfg.decide(path, m, Some("node-tok"), n);
+        let d = |path: &str, m: &str| cfg.decide_as(path, m, None, n, Some("alpha"));
 
         // Reads: an agent needs the whole cluster picture.
         for p in [
@@ -3173,20 +3253,20 @@ mod tests {
     #[test]
     fn exec_subresource_is_admin_only() {
         let cfg = AuthConfig::new(["admin-tok".to_string()], ["view-tok".to_string()])
-            .with_node_token("node-tok")
             .with_ns_token("team-a", "a-tok");
         let n: Option<&str> = None;
         let exec = "/api/v1/apps/default/web/exec";
-        // A node token may NOT write Apps at all: a full-object PUT carries a spec, and
-        // letting a node overwrite an App's image/command would turn one compromised node
-        // into fleet-wide code execution. Readiness flows via the heartbeat, not an App PUT.
+        // A node (authenticated by its certificate) may NOT write Apps at all: a full-object
+        // PUT carries a spec, and letting a node overwrite an App's image/command would turn
+        // one compromised node into fleet-wide code execution. Readiness flows via the
+        // heartbeat, not an App PUT.
         assert_eq!(
-            cfg.decide("/api/v1/apps/default/web", "PUT", Some("node-tok"), n),
+            cfg.decide_as("/api/v1/apps/default/web", "PUT", None, n, Some("node-a")),
             AuthOutcome::Forbidden,
             "a node must not write Apps (spec-overwrite escalation)"
         );
         assert_eq!(
-            cfg.decide(exec, "POST", Some("node-tok"), n),
+            cfg.decide_as(exec, "POST", None, n, Some("node-a")),
             AuthOutcome::Forbidden,
             "a node must never exec"
         );
@@ -3228,10 +3308,9 @@ mod tests {
     /// able from the real thing, because every agent presents the same secret.
     #[test]
     fn a_node_with_a_proven_identity_can_only_write_itself() {
-        let cfg = AuthConfig::new(["admin-tok".to_string()], []).with_node_token("node-tok");
+        let cfg = AuthConfig::new(["admin-tok".to_string()], []);
         let n: Option<&str> = None;
-        let as_bravo =
-            |path: &str, m: &str| cfg.decide_as(path, m, Some("node-tok"), n, Some("bravo.local"));
+        let as_bravo = |path: &str, m: &str| cfg.decide_as(path, m, None, n, Some("bravo.local"));
 
         // Its own Node object: allowed.
         assert_eq!(
@@ -3284,29 +3363,58 @@ mod tests {
         );
     }
 
-    /// Certificates are being rolled out; agents that have not been issued one yet present
-    /// only a token. They must keep working — this cannot be a flag day — but they get the
-    /// old, unscoped behaviour, which is exactly why the certificate is the upgrade.
+    /// There is no shared node token: a node authenticates only by its certificate. A
+    /// caller with no certificate (and no other credential) is nobody, even on a
+    /// node-writable path — the pre-certificate token fallback is gone, not bypassed.
     #[test]
-    fn a_node_without_a_certificate_keeps_the_old_unscoped_behaviour() {
-        let cfg = AuthConfig::new(["admin".to_string()], []).with_node_token("node-tok");
+    fn without_a_certificate_a_caller_is_not_a_node() {
+        let cfg = AuthConfig::new(["admin".to_string()], []);
         let n: Option<&str> = None;
+        // No certificate, no matching token: unauthorized.
+        assert_eq!(
+            cfg.decide_as("/api/v1/nodes/default/charlie", "PUT", None, n, None),
+            AuthOutcome::Unauthorized
+        );
+        // An unknown bearer token with no certificate is equally nobody.
         assert_eq!(
             cfg.decide_as(
                 "/api/v1/nodes/default/charlie",
                 "PUT",
-                Some("node-tok"),
+                Some("flt_node_x"),
                 n,
                 None
             ),
-            AuthOutcome::Allow,
-            "no certificate -> unchanged behaviour (no flag day)"
+            AuthOutcome::Unauthorized,
+            "a bare token proves nothing now that node identity is the certificate"
         );
-        // ...and `decide` (no peer at all) must behave identically to passing None.
+    }
+
+    /// The control plane presents its own client certificate (`CP_CLIENT_CN`). That CN is
+    /// reserved out of the node name space (`valid_node_name`), so it must never be mistaken
+    /// for a node — otherwise the CP's client identity would silently gain `Role::Node`.
+    #[test]
+    fn the_control_plane_client_identity_is_not_a_node() {
+        let cfg = AuthConfig::new(["admin-tok".to_string()], []);
+        let n: Option<&str> = None;
         assert_eq!(
-            cfg.decide("/api/v1/nodes/default/charlie", "PUT", Some("node-tok"), n),
-            AuthOutcome::Allow
+            cfg.decide_as(
+                "/api/v1/nodes/default/x",
+                "PUT",
+                None,
+                n,
+                Some(crate::tls::CP_CLIENT_CN)
+            ),
+            AuthOutcome::Unauthorized,
+            "the CP client CN is reserved and is not a node credential"
         );
+        // And an invalid CN (empty, path-like, `..`) is nobody either.
+        for bad in ["", "../evil", "a/b", "a..b"] {
+            assert_eq!(
+                cfg.decide_as("/api/v1/nodes/default/x", "PUT", None, n, Some(bad)),
+                AuthOutcome::Unauthorized,
+                "an invalid CN {bad:?} must not authenticate as a node"
+            );
+        }
     }
 
     #[test]
