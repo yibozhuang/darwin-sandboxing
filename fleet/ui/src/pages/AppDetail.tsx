@@ -52,6 +52,24 @@ export function AppDetail() {
   const pending = desired - placed.length;
   const spec = app.spec;
 
+  // A roll in flight, or a canary holding one part-way. `updatedReplicas` is what the
+  // nodes report running the current spec, so "3/4 rolled" is observed, not assumed —
+  // and an App stuck below its target is exactly what an operator opens this page for.
+  const updated = app.status?.updatedReplicas ?? 0;
+  const rolling = app.status?.rolling ?? [];
+  const canaryLimit =
+    spec?.canary == null || spec.canary >= 100
+      ? desired
+      : Math.min(desired, Math.ceil((desired * spec.canary) / 100));
+  const rollout =
+    desired > 0 && updated < desired
+      ? rolling.length > 0
+        ? `rolling ${updated}/${desired}`
+        : updated >= canaryLimit && canaryLimit < desired
+          ? `canary held ${updated}/${desired}`
+          : `${updated}/${desired} on this spec`
+      : null;
+
   return (
     <div className="grid gap-4">
       <Breadcrumb to="/apps" label="Apps" />
@@ -64,9 +82,12 @@ export function AppDetail() {
           </>
         }
         actions={
-          <Pill tone={healthy ? "ok" : ready === 0 ? "bad" : "warn"}>
-            {ready}/{desired} ready
-          </Pill>
+          <div className="flex items-center gap-2">
+            {rollout && <Pill tone="warn">{rollout}</Pill>}
+            <Pill tone={healthy ? "ok" : ready === 0 ? "bad" : "warn"}>
+              {ready}/{desired} ready
+            </Pill>
+          </div>
         }
       />
 
@@ -92,8 +113,27 @@ export function AppDetail() {
                   .join(", ") || "anywhere",
                 true,
               ],
+              [
+                "Affinity",
+                [
+                  (spec?.affinity?.with ?? []).length
+                    ? `with ${spec!.affinity!.with!.join(", ")}`
+                    : "",
+                  (spec?.affinity?.awayFrom ?? []).length
+                    ? `away from ${spec!.affinity!.awayFrom!.join(", ")}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ") + (spec?.affinity?.required ? " (required)" : "") || "none",
+                true,
+              ],
               ["Priority", spec?.priority ?? 0],
-              ["Max unavailable", spec?.max_unavailable ?? 1],
+              [
+                "Rollout",
+                `max_unavailable ${spec?.max_unavailable ?? 1} · max_surge ${
+                  spec?.max_surge ?? 0
+                }${spec?.canary != null ? ` · canary ${spec.canary}%` : ""}`,
+              ],
               [
                 "Health probe",
                 spec?.health

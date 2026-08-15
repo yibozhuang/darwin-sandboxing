@@ -275,6 +275,11 @@ enum Cmd {
     Delete { kind: String, name: String },
     /// Set an App's replica count.
     Scale { app: String, replicas: u32 },
+    /// Inspect or steer an App's rolling update.
+    Rollout {
+        #[command(subcommand)]
+        action: RolloutAction,
+    },
     /// Mark a node unschedulable (keeps its existing replicas).
     Cordon { node: String },
     /// Make a cordoned/draining node schedulable again.
@@ -439,6 +444,24 @@ enum SecretAction {
         #[arg(long = "from-file")]
         from_file: Vec<String>,
     },
+}
+
+/// `fleet rollout …` — the imperative half of a rolling update.
+///
+/// `spec.canary` declares *how far* a roll may advance on its own; promoting is a separate,
+/// deliberate act on the live object, the same shape as `fleet cordon` flipping a Node's
+/// `spec.unschedulable`. Re-applying the manifest re-arms the canary, which is what an
+/// operator wants: a new spec is a new rollout, and it should stop at the gate again.
+#[derive(Subcommand)]
+enum RolloutAction {
+    /// How far an App's roll has got: replicas updated, and what is holding the rest.
+    Status { app: String },
+    /// Open a canary gate: let the roll advance to every replica.
+    Promote { app: String },
+    /// Hold a roll where it is (`canary: 0`) — nothing more is recreated until it is
+    /// promoted. Replicas already on the new spec stay on it; this stops the roll, it
+    /// does not undo it.
+    Pause { app: String },
 }
 
 #[derive(Subcommand)]
@@ -904,27 +927,32 @@ async fn main() -> Result<()> {
                 let live = liveness.clone();
                 let hb: fleet_agent::Heartbeat =
                     std::sync::Arc::new(move |b: fleet_agent::Beat| {
-                        live.record_with_usage(
+                        live.record_report(
                             &b.node,
-                            b.sandbox_count,
-                            b.sandbox_ips,
-                            b.ready.into_iter().collect(),
-                            // The in-process dev agent's sampler and the control plane's
-                            // wire type are the same shape; convert rather than couple the
-                            // crates.
-                            b.usage
-                                .into_iter()
-                                .map(|(k, u)| {
-                                    (
-                                        k,
-                                        fleet_server::liveness::SandboxUsage {
-                                            cpu_percent: u.cpu_percent,
-                                            memory_bytes: u.memory_bytes,
-                                            processes: u.processes,
-                                        },
-                                    )
-                                })
-                                .collect(),
+                            fleet_server::liveness::Report {
+                                sandbox_count: b.sandbox_count,
+                                sandbox_ips: b.sandbox_ips,
+                                ready: b.ready.into_iter().collect(),
+                                // The in-process dev agent's sampler and the control
+                                // plane's wire type are the same shape; convert rather
+                                // than couple the crates.
+                                usage: b
+                                    .usage
+                                    .into_iter()
+                                    .map(|(k, u)| {
+                                        (
+                                            k,
+                                            fleet_server::liveness::SandboxUsage {
+                                                cpu_percent: u.cpu_percent,
+                                                memory_bytes: u.memory_bytes,
+                                                processes: u.processes,
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                                updated: b.updated,
+                                stale: b.stale,
+                            },
                         )
                     });
                 tokio::spawn(fleet_agent::run(
@@ -1146,6 +1174,10 @@ async fn main() -> Result<()> {
                             // What each sandbox is actually using. An older control plane
                             // ignores the field; a newer one reports it.
                             "usage": b.usage,
+                            // Which replicas are on the current spec and which are not —
+                            // the input to the control plane's rolling-update budget.
+                            "updated": b.updated,
+                            "stale": b.stale,
                         }));
             });
             tracing::info!(node = %name, server = %cli.server, "node agent starting");
@@ -1432,6 +1464,14 @@ async fn main() -> Result<()> {
         }
         Cmd::Scale { app, replicas } => {
             Client::new(&cli.server).scale(&app, replicas, &cli.namespace)?
+        }
+        Cmd::Rollout { action } => {
+            let c = Client::new(&cli.server);
+            match action {
+                RolloutAction::Status { app } => c.rollout_status(&app, &cli.namespace)?,
+                RolloutAction::Promote { app } => c.set_canary(&app, 100, &cli.namespace)?,
+                RolloutAction::Pause { app } => c.set_canary(&app, 0, &cli.namespace)?,
+            }
         }
         Cmd::Cordon { node } => {
             Client::new(&cli.server).cordon(&node, true, false)?;

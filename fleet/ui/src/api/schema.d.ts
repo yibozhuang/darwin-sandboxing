@@ -455,6 +455,23 @@ export interface components {
             /** Format: uint64 */
             memory_bytes: number;
         };
+        /**
+         * @description Placement of an App's replicas relative to **other Apps** — the cross-App counterpart of the scheduler's built-in same-App anti-affinity (which spreads one App's own replicas and needs no declaration).
+         *
+         *     Names are resolved **in the App's own namespace**. A relationship can therefore only be expressed toward something the author can already see, and two Apps that happen to share a name in different namespaces never perturb each other's placement.
+         */
+        AppAffinity: {
+            /** @description Spread apart: prefer nodes running **none** of these Apps — two Apps that must not share a failure domain, or that would compete for the same node-local resource. */
+            awayFrom?: string[];
+            /**
+             * @description Make both lists **hard** constraints: a node that doesn't satisfy them is infeasible, and a replica that finds no such node stays pending instead of landing somewhere that merely scores worse. Default false (a preference).
+             *
+             *     `required` + `with` is order-sensitive by nature — the App it names has to be placed before this one can follow it. Placement is level-triggered, so that resolves on a later pass rather than deadlocking, but a *pair* of Apps that each require the other can never start.
+             */
+            required?: boolean;
+            /** @description Co-locate: prefer nodes already running a replica of one of these Apps — a cache beside the workload that reads it, two Apps that talk over the node's loopback. */
+            with?: string[];
+        };
         AppCounts: {
             /**
              * Format: uint
@@ -475,13 +492,29 @@ export interface components {
          *     Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence, and the App would run without the setting its author believed they had asked for (a missed `max_unavailable` costs a rollout budget; a missed volume setting can cost data). Admission parses this type, so the author sees the bad key by name.
          */
         AppSpec: {
+            /** @description Where this App's replicas sit relative to **other Apps** — co-locate with them, or stay off the nodes they run on. Like `placement`, this constrains *eligibility*, not strategy. */
+            affinity?: components["schemas"]["AppAffinity"];
+            /**
+             * Format: uint32
+             * @description Canary: the **percentage of replicas allowed onto a new spec**, 0..=100 (default: all of them). A roll advances to `ceil(replicas × canary / 100)` replicas — the lowest indices — and then holds; `fleet rollout promote` opens the gate.
+             *
+             *     This is a rate limit on *deliberate* rolls, not a version pin. A canaried App's remaining replicas keep the sandbox they already have, but a replica that dies and is restarted comes back on the current spec — the spec is the desired state, and nothing here stores the previous one.
+             */
+            canary?: number | null;
             env?: string[];
             /** @description Readiness/liveness probe: the agent checks each replica, gates its Service endpoint on readiness, and restarts a replica that fails repeatedly. */
             health?: components["schemas"]["Probe"];
             image: string;
             /**
              * Format: uint32
-             * @description Rolling-update budget: how many of an App's replicas may be unavailable at once during an image roll (default 1). Larger = faster rollout, less headroom.
+             * @description Rolling-update headroom: how many **extra** replicas may run while a roll is in progress (default 0). With `max_surge: 1, max_unavailable: 0` the replacement is placed and ready *before* an outdated replica is taken down, so serving capacity never dips below `replicas` — at the cost of one replica's resources for the roll.
+             *
+             *     Surge replicas are ordinary replicas at the indices just past `replicas` (`<app>-<replicas>` …), so they get an IP, a Service endpoint and a health probe like any other; the scheduler withdraws them once the roll finishes.
+             */
+            max_surge?: number | null;
+            /**
+             * Format: uint32
+             * @description Rolling-update budget: how many of an App's replicas may be unavailable at once during a roll (default 1). Larger = faster rollout, less headroom. **Cluster-wide** — the control plane, not each node, decides which replicas may go down (see `AppStatus::rolling`), so the budget holds across nodes rather than per node.
              */
             max_unavailable?: number | null;
             networks?: string[];
@@ -526,10 +559,22 @@ export interface components {
              */
             replicas: number;
             /**
+             * @description The replicas the control plane authorizes to be recreated **right now**.
+             *
+             *     The rolling-update budget (`max_unavailable` / `max_surge`) is a property of the App, not of any one machine, so the decision is made here — once, against the whole cluster's readiness — and the agents only execute it. A node that owns a replica named here stops it; the next reconcile starts it again on the current spec.
+             */
+            rolling?: string[];
+            /**
              * Format: uint32
              * @default 0
              */
             scheduledReplicas: number;
+            /**
+             * Format: uint32
+             * @description Replicas the nodes report running the **current** spec. `updatedReplicas < replicas` is a roll in flight — or a canary deliberately holding the rest back.
+             * @default 0
+             */
+            updatedReplicas: number;
             /**
              * @description replica name -> what that sandbox is measured to be consuming right now.
              *

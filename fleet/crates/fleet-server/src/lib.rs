@@ -126,6 +126,14 @@ struct Heartbeat {
     /// simply means this node reports no usage — never that it is idle.
     #[serde(default)]
     usage: BTreeMap<String, crate::liveness::SandboxUsage>,
+    /// Replicas running the current spec here, and replicas running an outdated one.
+    /// Only the node can compute this (the fingerprint is built from what it resolved for
+    /// the replica), and the rolling-update budget is decided from it — see
+    /// `crate::scheduler`.
+    #[serde(default)]
+    updated: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    stale: std::collections::BTreeSet<String>,
 }
 
 /// Record a node heartbeat in memory (never the durable store).
@@ -162,12 +170,16 @@ async fn heartbeat(
     // Only after the name is authorized above: measured usage is recorded under the node
     // name, so accepting it from an unverified body would let one node's identity carry
     // another's figures.
-    st.liveness.record_with_usage(
+    st.liveness.record_report(
         &hb.node,
-        hb.sandbox_count,
-        hb.sandbox_ips,
-        hb.ready,
-        hb.usage,
+        crate::liveness::Report {
+            sandbox_count: hb.sandbox_count,
+            sandbox_ips: hb.sandbox_ips,
+            ready: hb.ready,
+            usage: hb.usage,
+            updated: hb.updated,
+            stale: hb.stale,
+        },
     );
     StatusCode::OK
 }
@@ -1094,6 +1106,36 @@ fn validate_spec(kind: &str, obj: &Object, tenant: bool) -> Result<(), ApiError>
     // on a host path is not a field that exists, so it is refused here).
     let spec: fleet_api::kinds::AppSpec = serde_json::from_value(obj.spec.clone())
         .map_err(|e| err(StoreError::Invalid(format!("invalid App spec: {e}"))))?;
+
+    // A canary is a percentage. Anything above 100 would silently mean "all of them",
+    // which is the opposite of what someone writing `canary: 250` meant to say.
+    if let Some(pct) = spec.canary {
+        if pct > 100 {
+            return Err(err(StoreError::Invalid(format!(
+                "spec.canary is a percentage of replicas: {pct} is not in 0..=100"
+            ))));
+        }
+    }
+    // Affinity names another App in this namespace, and the name reaches the scheduler's
+    // per-node bookkeeping key — hold it to the same rule as any other resource name.
+    if let Some(af) = &spec.affinity {
+        for name in af.with.iter().chain(&af.away_from) {
+            check_name("spec.affinity", name)?;
+        }
+        // Naming yourself is a contradiction either way: every node running this App
+        // already runs it (so `awayFrom` can never be satisfied), and `with` would require
+        // the App to already be somewhere before it can be placed anywhere.
+        if af
+            .with
+            .iter()
+            .chain(&af.away_from)
+            .any(|n| *n == obj.metadata.name)
+        {
+            return Err(err(StoreError::Invalid(
+                "spec.affinity must name other Apps, not this one".into(),
+            )));
+        }
+    }
 
     for v in &spec.volumes {
         // A volume name becomes a directory the agent creates and shares into the
@@ -2282,6 +2324,68 @@ mod tests {
         assert!(body.get("continue").is_none());
     }
 
+    /// The rollout signal over the WIRE: an agent POSTs which of its replicas are on the
+    /// current spec and which are outdated, and a scheduling pass turns that into the
+    /// budget the agents then execute.
+    ///
+    /// The unit tests either side of this cover the decision itself; what only a real POST
+    /// can catch is the two ends spelling the payload differently — a field the server
+    /// never reads is silently `Default`, which reads as "nothing is stale" and simply
+    /// stops every rollout in the cluster with no error anywhere.
+    #[tokio::test]
+    async fn a_heartbeat_carries_the_rollout_signal() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let live = crate::liveness::Liveness::default();
+        let mut n = Object::new("Node", "node-a");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        n.status = serde_json::json!({ "ready": true, "heartbeat": now });
+        store.create(n).await.unwrap();
+        let mut a = Object::new("App", "web");
+        a.spec = serde_json::json!({ "image": "web:2", "replicas": 2 });
+        a.status = serde_json::json!({
+            "placement": { "web-0": "node-a", "web-1": "node-a" },
+        });
+        store.create(a).await.unwrap();
+        let app = router_with(store.clone(), live.clone());
+
+        let res = app
+            .oneshot(
+                Request::post("/heartbeat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "node": "node-a",
+                            "sandbox_count": 2,
+                            "ready": ["web-0", "web-1"],
+                            "updated": ["web-0"],
+                            "stale": ["web-1"],
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        crate::scheduler::schedule(&store, &live, &crate::placement::SchedulerConfig::default())
+            .await
+            .unwrap();
+        let web = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(
+            web.status["updatedReplicas"], 1,
+            "the `updated` set reached the scheduler"
+        );
+        assert_eq!(
+            web.rolling().into_iter().collect::<Vec<_>>(),
+            ["web-1"],
+            "and the `stale` one was authorized to be recreated"
+        );
+    }
+
     /// The whole path a measurement takes: an agent POSTs it on the heartbeat, it lives
     /// only in memory, and it comes back folded into the Node's status on read.
     #[tokio::test]
@@ -2964,6 +3068,37 @@ mod tests {
         let mut ok = Object::new("Config", "c");
         ok.spec = serde_json::json!({ "data": { "small": "x".repeat(1024) } });
         assert!(validate_spec("Config", &ok, false).is_ok());
+    }
+
+    /// The rollout + affinity fields are admitted like everything else: a bad value is
+    /// refused with the field named, not quietly reinterpreted.
+    #[test]
+    fn rollout_and_affinity_fields_are_validated() {
+        let app = |spec: serde_json::Value| {
+            let mut o = Object::new("App", "web");
+            o.spec = spec;
+            validate_spec("App", &o, false)
+        };
+        // A canary is a percentage; 250 is a typo, not "all of them".
+        assert!(app(serde_json::json!({ "image": "web:1", "canary": 250 })).is_err());
+        assert!(app(serde_json::json!({ "image": "web:1", "canary": 25 })).is_ok());
+        assert!(app(serde_json::json!({ "image": "web:1", "canary": 0 })).is_ok());
+        // An affinity names another App, and the name becomes a scheduler key.
+        assert!(app(serde_json::json!({
+            "image": "web:1", "affinity": { "with": ["../other"] }
+        }))
+        .is_err());
+        assert!(app(serde_json::json!({
+            "image": "web:1", "affinity": { "awayFrom": ["noisy"], "required": true }
+        }))
+        .is_ok());
+        // Naming yourself can never be satisfied either way.
+        assert!(app(serde_json::json!({
+            "image": "web:1", "affinity": { "with": ["web"] }
+        }))
+        .is_err());
+        // And a mistyped rollout key is an error, not a silently ignored setting.
+        assert!(app(serde_json::json!({ "image": "web:1", "maxSurge": 1 })).is_err());
     }
 
     /// A projected Config is looked up by name on the node; a crafted reference must not

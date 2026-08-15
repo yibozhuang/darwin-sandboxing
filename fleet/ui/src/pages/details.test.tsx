@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Route, Routes } from "react-router-dom";
 import { renderWithProviders } from "@/test/render";
@@ -33,6 +33,7 @@ const WEB: App = {
     replicas: 3,
     readyReplicas: 2,
     scheduledReplicas: 2,
+    updatedReplicas: 3,
     placement: { "web-0": "node-a", "web-1": "node-b" },
   },
 };
@@ -95,6 +96,33 @@ describe("AppDetail", () => {
     expect(screen.getByText("1 cpu · 512 MiB")).toBeInTheDocument();
     expect(screen.getByText("/healthz on :8080")).toBeInTheDocument();
     expect(screen.getByText("100")).toBeInTheDocument(); // priority
+  });
+
+  /**
+   * `updatedReplicas` is what the nodes report running the CURRENT spec, so an App
+   * part-way through a roll — or held at a canary — is visible without reading events.
+   */
+  it("shows how far a roll has got", async () => {
+    const rolling: App = {
+      ...WEB,
+      spec: { ...WEB.spec, canary: 34 } as App["spec"], // ceil(3 * 34%) = 2
+      status: { ...WEB.status!, updatedReplicas: 1, rolling: ["web-1"] },
+    };
+    mockApi({ "/api/v1/apps/default/web": rolling, "/api/v1/events": list([]) });
+    render();
+    expect(await screen.findByText("rolling 1/3")).toBeInTheDocument();
+
+    // Nothing authorized any more, and the canary's share is done: it is held, not stuck.
+    cleanup();
+    mockApi({
+      "/api/v1/apps/default/web": {
+        ...rolling,
+        status: { ...WEB.status!, updatedReplicas: 2, rolling: [] },
+      },
+      "/api/v1/events": list([]),
+    });
+    render();
+    expect(await screen.findByText("canary held 2/3")).toBeInTheDocument();
   });
 
   /**

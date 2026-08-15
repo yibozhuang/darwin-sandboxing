@@ -138,6 +138,11 @@ pub struct AppSpec {
     /// the scheduler's `SchedulerConfig`); an App only constrains *where* it's eligible.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placement: BTreeMap<String, String>,
+    /// Where this App's replicas sit relative to **other Apps** — co-locate with them, or
+    /// stay off the nodes they run on. Like `placement`, this constrains *eligibility*,
+    /// not strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<AppAffinity>,
     /// Scheduling priority (default 0). When capacity is scarce, higher-priority Apps
     /// are placed first, so they claim scarce nodes before lower-priority ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,11 +156,85 @@ pub struct AppSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<Probe>,
     /// Rolling-update budget: how many of an App's replicas may be unavailable at once
-    /// during an image roll (default 1). Larger = faster rollout, less headroom.
+    /// during a roll (default 1). Larger = faster rollout, less headroom. **Cluster-wide**
+    /// — the control plane, not each node, decides which replicas may go down (see
+    /// `AppStatus::rolling`), so the budget holds across nodes rather than per node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_unavailable: Option<u32>,
+    /// Rolling-update headroom: how many **extra** replicas may run while a roll is in
+    /// progress (default 0). With `max_surge: 1, max_unavailable: 0` the replacement is
+    /// placed and ready *before* an outdated replica is taken down, so serving capacity
+    /// never dips below `replicas` — at the cost of one replica's resources for the roll.
+    ///
+    /// Surge replicas are ordinary replicas at the indices just past `replicas`
+    /// (`<app>-<replicas>` …), so they get an IP, a Service endpoint and a health probe
+    /// like any other; the scheduler withdraws them once the roll finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_surge: Option<u32>,
+    /// Canary: the **percentage of replicas allowed onto a new spec**, 0..=100 (default:
+    /// all of them). A roll advances to `ceil(replicas × canary / 100)` replicas — the
+    /// lowest indices — and then holds; `fleet rollout promote` opens the gate.
+    ///
+    /// This is a rate limit on *deliberate* rolls, not a version pin. A canaried App's
+    /// remaining replicas keep the sandbox they already have, but a replica that dies and
+    /// is restarted comes back on the current spec — the spec is the desired state, and
+    /// nothing here stores the previous one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<String>,
+}
+
+impl AppSpec {
+    /// How many replicas a roll may advance to right now: `ceil(replicas × canary / 100)`,
+    /// or every replica when no canary is set. The eligible replicas are the **lowest
+    /// indices** — a pure function of the spec, so the scheduler and every agent agree on
+    /// the same set without coordinating.
+    pub fn canary_limit(&self) -> u32 {
+        match self.canary {
+            None => self.replicas,
+            Some(pct) if pct >= 100 => self.replicas,
+            Some(pct) => {
+                let n = (self.replicas as u64 * pct as u64).div_ceil(100);
+                (n as u32).min(self.replicas)
+            }
+        }
+    }
+
+    /// Whether a canary is holding part of this App back (i.e. `canary` bites).
+    pub fn canary_holds(&self) -> bool {
+        self.canary_limit() < self.replicas
+    }
+}
+
+/// Placement of an App's replicas relative to **other Apps** — the cross-App counterpart
+/// of the scheduler's built-in same-App anti-affinity (which spreads one App's own
+/// replicas and needs no declaration).
+///
+/// Names are resolved **in the App's own namespace**. A relationship can therefore only be
+/// expressed toward something the author can already see, and two Apps that happen to share
+/// a name in different namespaces never perturb each other's placement.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AppAffinity {
+    /// Co-locate: prefer nodes already running a replica of one of these Apps — a cache
+    /// beside the workload that reads it, two Apps that talk over the node's loopback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
+    /// Spread apart: prefer nodes running **none** of these Apps — two Apps that must not
+    /// share a failure domain, or that would compete for the same node-local resource.
+    #[serde(default, rename = "awayFrom", skip_serializing_if = "Vec::is_empty")]
+    pub away_from: Vec<String>,
+    /// Make both lists **hard** constraints: a node that doesn't satisfy them is
+    /// infeasible, and a replica that finds no such node stays pending instead of landing
+    /// somewhere that merely scores worse. Default false (a preference).
+    ///
+    /// `required` + `with` is order-sensitive by nature — the App it names has to be
+    /// placed before this one can follow it. Placement is level-triggered, so that
+    /// resolves on a later pass rather than deadlocking, but a *pair* of Apps that each
+    /// require the other can never start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
 }
 
 /// A health probe against a replica's own IP. A TCP connect to `port` is the readiness
@@ -448,6 +527,24 @@ pub fn volume_object_name(app: &str, volume: &str) -> String {
     format!("{app}.{volume}")
 }
 
+/// A replica's name: `<app>-<index>`. Spelled once here because the scheduler, the
+/// agents, the rollout budget and the CLI all have to agree on it — an index is an App's
+/// only per-replica identity, and everything from volume directories to Service endpoints
+/// is keyed by the name it produces.
+pub fn replica_name(app: &str, index: u32) -> String {
+    format!("{app}-{index}")
+}
+
+/// The index in `<app>-<index>`, or `None` when `replica` is not one of `app`'s. The
+/// inverse of [`replica_name`]; an App name may itself contain `-`, so the app prefix is
+/// matched explicitly rather than split off the last `-`.
+pub fn replica_index(app: &str, replica: &str) -> Option<u32> {
+    replica
+        .strip_prefix(app)
+        .and_then(|r| r.strip_prefix('-'))
+        .and_then(|i| i.parse().ok())
+}
+
 /// A Service: a stable name for an App's replicas. The service controller keeps
 /// `status.endpoints` in sync with where the replicas actually run.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
@@ -610,6 +707,18 @@ pub struct AppStatus {
     pub ready_replicas: u32,
     #[serde(default, rename = "scheduledReplicas")]
     pub scheduled_replicas: u32,
+    /// Replicas the nodes report running the **current** spec. `updatedReplicas <
+    /// replicas` is a roll in flight — or a canary deliberately holding the rest back.
+    #[serde(default, rename = "updatedReplicas")]
+    pub updated_replicas: u32,
+    /// The replicas the control plane authorizes to be recreated **right now**.
+    ///
+    /// The rolling-update budget (`max_unavailable` / `max_surge`) is a property of the
+    /// App, not of any one machine, so the decision is made here — once, against the whole
+    /// cluster's readiness — and the agents only execute it. A node that owns a replica
+    /// named here stops it; the next reconcile starts it again on the current spec.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rolling: Vec<String>,
     /// replica name (`<app>-<index>`) -> node it is placed on. One compact map per
     /// App is how placement stays off the object count — there is no per-sandbox object.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -625,4 +734,45 @@ pub struct AppStatus {
     /// that cannot sample, a sandbox that is not running) — which is not the same as idle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage: BTreeMap<String, SandboxUsage>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The canary gate is a percentage rounded UP, so any non-zero percentage always lets
+    /// at least one replica through — a canary that rolled nothing would be indistinguishable
+    /// from a paused rollout, and 0 already means exactly that.
+    #[test]
+    fn canary_limit_rounds_up_and_clamps() {
+        let at = |replicas, canary| {
+            AppSpec {
+                replicas,
+                canary,
+                ..Default::default()
+            }
+            .canary_limit()
+        };
+        assert_eq!(at(4, None), 4, "no canary -> every replica");
+        assert_eq!(at(4, Some(100)), 4);
+        assert_eq!(at(4, Some(25)), 1);
+        assert_eq!(at(4, Some(50)), 2);
+        assert_eq!(at(3, Some(50)), 2, "ceil(1.5)");
+        assert_eq!(at(10, Some(1)), 1, "1% of 10 still rolls one");
+        assert_eq!(at(4, Some(0)), 0, "0 pauses the roll");
+        assert_eq!(at(0, Some(50)), 0, "no replicas, nothing to roll");
+    }
+
+    /// `<app>-<index>` round-trips, and a name that merely starts with the App's is not
+    /// one of its replicas — App names may contain `-`, so `web-api-0` belongs to
+    /// `web-api`, never to `web`.
+    #[test]
+    fn replica_names_round_trip() {
+        assert_eq!(replica_name("web", 3), "web-3");
+        assert_eq!(replica_index("web", "web-3"), Some(3));
+        assert_eq!(replica_index("web", "web-api-0"), None);
+        assert_eq!(replica_index("web-api", "web-api-0"), Some(0));
+        assert_eq!(replica_index("web", "web"), None);
+        assert_eq!(replica_index("web", "other-0"), None);
+    }
 }

@@ -24,8 +24,16 @@ The e2e loop is: `keg build` → `keg push 127.0.0.1:5001/<img>` → `fleet appl
 fleet get apps|services|nodes|events|cronjobs        # -n <ns> to scope
 fleet describe app <name>       fleet logs <app>      fleet exec <app> -- <cmd>
 fleet scale <app> N             fleet drain <node>    fleet get apps  # READY = replicas
+fleet rollout status <app>      # replicas on the current spec + what holds the rest
 fleet get volumes    # stateful data lifecycle: Bound / Released (retained) / Available
 ```
+
+**Rolling updates are decided by the control plane, not the agents.** The scheduler
+republishes `status.rolling` (the replicas an agent may recreate now) from what the nodes
+report on their heartbeats — which replicas are on the current spec (`updated`), which on
+an outdated one (`stale`), which are ready — so `max_unavailable` / `max_surge` / `canary`
+hold *across* nodes. `status.updatedReplicas` is how far the roll has got.
+`fleet rollout promote <app>` opens a canary gate (writes `canary: 100`), `pause` writes 0.
 
 Volume data lives at `~/.fleet/volumes/<ns>~<app>-<replica>/<name>`. Deleting an App
 reclaims it (default); `source: { managed: { reclaim: retain } }` keeps it as a
@@ -75,6 +83,9 @@ keg ps -a                         # keg container records
 - **App stuck 0/N, no sandboxes:** the node is likely NotReady (heartbeat) or an image can't be pulled. Check `fleet get nodes` and the app's image ref resolves to the running registry (`curl 127.0.0.1:5001/v2/`).
 - **`Address already in use` on a port:** something else holds it (port **5000 = macOS AirPlay**), or a leftover **detached** sandbox from a previous run — `./down.sh` (kills detached dsbx sandboxes), or `dsbx delete <id> --force`.
 - **Rebuilt an image but the old code runs:** the agent **caches a pulled tag** and won't re-pull the same tag; clear it with `keg rmi 127.0.0.1:5001/<img>` (or use a new tag), then delete + re-apply the App to restart it.
+- **A roll never starts / stalls:** the authorization comes from the control plane, so check `fleet get app <name> -o yaml` for `status.rolling` and `status.updatedReplicas`. Empty `rolling` with `updatedReplicas < replicas` is either the budget waiting on a replica to come back ready, or a `canary` holding on purpose (`fleet rollout status` says which).
+- **Extra replicas appear during a roll:** that's `max_surge` — ordinary replicas at the indices past `replicas`, withdrawn when the roll finishes. `status.scheduledReplicas > spec.replicas` while it lasts.
+- **Nothing places despite free capacity:** a `required` cross-App `affinity` is a hard filter like the node selector — `with: [x]` needs `x` already placed somewhere, `awayFrom: [y]` needs a node without `y`. Soft (the default) always places.
 - **Self-heal is automatic:** the agent recreates a sandbox whose process died, starts replicas concurrently (one failing pull won't block others), and `prune`s records for deleted Apps. A stalled reconcile no longer starves heartbeats (heartbeat runs in its own task).
 
 See `fleet/docs/design.md` (architecture) and `fleet/docs/networking.md` (the IP model).

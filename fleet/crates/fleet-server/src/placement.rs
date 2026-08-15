@@ -12,7 +12,9 @@
 //!     minimize stranded, unusable space);
 //!   - **balanced allocation**: keep each node's CPU and memory utilization even, so a
 //!     node doesn't fill up on one resource and strand the other (fragmentation);
-//!   - **app anti-affinity**: spread an App's own replicas across nodes for availability.
+//!   - **app anti-affinity**: spread an App's own replicas across nodes for availability;
+//!   - **cross-App affinity**: honour an App's declared relationship to *other* Apps —
+//!     co-locate with them, or stay off the nodes they run on ([`Affinity`]).
 //!
 //! The blend is **load-adaptive**: with spare capacity, availability (spread) is weighted
 //! up; as the cluster fills, packing dominates so everything still fits. The bin-pack
@@ -22,9 +24,21 @@
 //! Extending / tuning:
 //!   - a scoring dimension → `impl Scorer`, add it with a weight in [`SchedulerConfig::profile`];
 //!   - a hard constraint (labels, GPU, zones) → `impl Filter`;
-//!   - the weights → [`SchedulerConfig`] (env `FLEET_SCHED_PACK` / `_BALANCE` / `_SPREAD`).
+//!   - the weights → [`SchedulerConfig`] (env `FLEET_SCHED_PACK` / `_BALANCE` / `_SPREAD` /
+//!     `_AFFINITY`).
 
 use std::collections::BTreeMap;
+
+/// How an App is identified while placing: `<namespace>/<name>`.
+///
+/// Everything here counts replicas *per App per node* — the same-App spread scorer, and
+/// the cross-App relationships an App declares. A bare name would make two Apps that
+/// happen to share one in different namespaces the same App to the scheduler: their
+/// replicas would spread against each other, and a tenant could steer (or repel) its
+/// workload using another tenant's App name. The qualified key removes both.
+pub fn app_key(namespace: &str, name: &str) -> String {
+    format!("{namespace}/{name}")
+}
 
 /// CPU (cores) + memory (bytes), for both a request and a node's capacity.
 #[derive(Clone, Copy, Default)]
@@ -41,6 +55,7 @@ pub struct NodeInfo {
     pub cap: Load,
     pub used: Load,
     pub replicas: usize,
+    /// Replicas here per App, keyed by [`app_key`] (`<namespace>/<name>`).
     pub app_replicas: BTreeMap<String, usize>,
 }
 
@@ -62,6 +77,24 @@ impl NodeInfo {
         self.used.mem = self.used.mem.saturating_add(req.mem);
         self.replicas += 1;
         *self.app_replicas.entry(app.to_string()).or_insert(0) += 1;
+    }
+
+    /// Undo a [`place`](Self::place) — the preemption path evicting a victim.
+    ///
+    /// It must undo the App's replica count too, not just the resources: that count is
+    /// what the same-App spread scorer and a `required` cross-App affinity read, so a node
+    /// left holding a phantom replica of an evicted App would repel (or attract) later
+    /// placements on the strength of something that is no longer there.
+    pub fn unplace(&mut self, app: &str, req: Load) {
+        self.used.cpu -= req.cpu;
+        self.used.mem = self.used.mem.saturating_sub(req.mem);
+        self.replicas = self.replicas.saturating_sub(1);
+        if let Some(n) = self.app_replicas.get_mut(app) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.app_replicas.remove(app);
+            }
+        }
     }
 
     /// Dominant resource utilization now, 0.0..=1.0 (unknown/unlimited capacity = 0).
@@ -94,10 +127,51 @@ fn util(used: f64, cap: f64) -> f64 {
 
 /// One replica being placed.
 pub struct Replica<'a> {
+    /// The owning App's [`app_key`].
     pub app: &'a str,
     pub req: Load,
     /// Node label selector (all must match); empty = no constraint.
     pub selector: &'a BTreeMap<String, String>,
+    /// This App's declared relationship to *other* Apps.
+    pub affinity: &'a Affinity,
+}
+
+/// An App's cross-App placement relationship, resolved to [`app_key`]s.
+///
+/// The scheduler qualifies `AppSpec.affinity`'s names with the App's own namespace once
+/// per pass and hands the result here, so nothing in this module has to know how a name
+/// becomes a key — or can forget to.
+#[derive(Default)]
+pub struct Affinity {
+    /// Apps to sit beside.
+    pub with: Vec<String>,
+    /// Apps to stay off the nodes of.
+    pub away_from: Vec<String>,
+    /// Hard constraint rather than a preference.
+    pub required: bool,
+}
+
+impl Affinity {
+    fn declared(&self) -> bool {
+        !self.with.is_empty() || !self.away_from.is_empty()
+    }
+
+    /// Whether a node running `node_apps` satisfies this affinity as a **hard**
+    /// constraint. Always true when it is only a preference — a soft affinity narrows
+    /// nothing, it only re-ranks.
+    pub fn satisfied_by(&self, node_apps: &BTreeMap<String, usize>) -> bool {
+        if !self.required {
+            return true;
+        }
+        (self.with.is_empty() || any_here(&self.with, node_apps))
+            && !any_here(&self.away_from, node_apps)
+    }
+}
+
+/// Does a node running `node_apps` hold a replica of any App in `apps`?
+fn any_here(apps: &[String], node_apps: &BTreeMap<String, usize>) -> bool {
+    apps.iter()
+        .any(|a| node_apps.get(a).is_some_and(|n| *n > 0))
 }
 
 /// Hard constraint — every filter must pass for a node to be feasible.
@@ -141,6 +215,18 @@ impl Filter for NodeSelector {
     }
 }
 
+/// A `required` cross-App affinity is a hard constraint: the node must run one of the
+/// `with` Apps and none of the `away_from` ones, or it is not a candidate at all.
+/// [`Affinity::satisfied_by`] is the shared answer — the scheduler's preemption path asks
+/// it too, so a high-priority replica cannot preempt its way onto a node its own affinity
+/// forbids (the same rule [`matches_selector`] already gets).
+struct RequiredAffinity;
+impl Filter for RequiredAffinity {
+    fn feasible(&self, replica: &Replica, node: &NodeInfo) -> bool {
+        replica.affinity.satisfied_by(&node.app_replicas)
+    }
+}
+
 // ---- built-in scorers ---------------------------------------------------------
 
 /// Best-fit bin-pack: prefer the node most utilized *after* placing this replica, so
@@ -174,6 +260,34 @@ impl Scorer for SpreadByApp {
     }
 }
 
+/// Cross-App affinity: how well a node satisfies what the App asked for *relative to other
+/// Apps* — 1.0 when every declared clause holds, 0.0 when none does, and the fraction in
+/// between when an App declares both and only one is satisfiable.
+///
+/// Constant (0.0) for an App that declares nothing, which leaves the ranking of every
+/// other App untouched: adding the same number to every candidate cannot change which one
+/// wins.
+struct CrossAppAffinity;
+impl Scorer for CrossAppAffinity {
+    fn score(&self, r: &Replica, n: &NodeInfo) -> f64 {
+        let a = r.affinity;
+        if !a.declared() {
+            return 0.0;
+        }
+        let mut clauses = 0.0;
+        let mut met = 0.0;
+        if !a.with.is_empty() {
+            clauses += 1.0;
+            met += any_here(&a.with, &n.app_replicas) as u8 as f64;
+        }
+        if !a.away_from.is_empty() {
+            clauses += 1.0;
+            met += !any_here(&a.away_from, &n.app_replicas) as u8 as f64;
+        }
+        met / clauses
+    }
+}
+
 // ---- cluster scheduler config -------------------------------------------------
 
 /// Cluster-wide, operator-tunable scheduler weights. The defaults maximize capacity out
@@ -187,6 +301,8 @@ pub struct SchedulerConfig {
     pub balance: f64,
     /// App anti-affinity: spread an App's replicas for availability.
     pub spread: f64,
+    /// Cross-App affinity: honour what an App declared about *other* Apps.
+    pub affinity: f64,
 }
 
 impl Default for SchedulerConfig {
@@ -195,10 +311,16 @@ impl Default for SchedulerConfig {
         // out across nodes (spread breaks the choice when a node already holds one of
         // them), while pack + balance decide which of the otherwise-equal nodes to
         // consolidate different Apps onto.
+        //
+        // `affinity` outweighs the other three **combined** (1.0 + 0.5 + 1.0) on purpose:
+        // it is the only dimension an App declares for itself, so a soft affinity should
+        // lose only when it cannot be satisfied at all — never to a marginally better
+        // pack. It stays soft: an unsatisfiable preference still places the replica.
         SchedulerConfig {
             pack: 1.0,
             balance: 0.5,
             spread: 1.0,
+            affinity: 3.0,
         }
     }
 }
@@ -218,6 +340,9 @@ impl SchedulerConfig {
         if let Some(v) = g("FLEET_SCHED_SPREAD") {
             c.spread = v;
         }
+        if let Some(v) = g("FLEET_SCHED_AFFINITY") {
+            c.affinity = v;
+        }
         c
     }
 
@@ -227,13 +352,21 @@ impl SchedulerConfig {
     pub fn profile(&self, cluster_util: f64) -> Profile {
         let slack = (1.0 - cluster_util).clamp(0.0, 1.0);
         Profile {
-            filters: vec![Box::new(FitsResources), Box::new(NodeSelector)],
+            filters: vec![
+                Box::new(FitsResources),
+                Box::new(NodeSelector),
+                Box::new(RequiredAffinity),
+            ],
             scorers: vec![
                 (Box::new(BinPack), self.pack),
                 (Box::new(BalancedAllocation), self.balance),
                 // Availability costs capacity, so weight it by how much slack we have:
                 // full spread when the cluster is empty, a quarter when it's full.
                 (Box::new(SpreadByApp), self.spread * (0.25 + 0.75 * slack)),
+                // NOT slack-weighted: a declared affinity is a statement about
+                // correctness (this pair belongs together / apart), not about
+                // availability, and a full cluster is no reason to stop honouring it.
+                (Box::new(CrossAppAffinity), self.affinity),
             ],
         }
     }
@@ -306,11 +439,14 @@ mod tests {
             })
             .collect()
     }
+    /// A no-affinity replica — the shape most tests want.
     fn replica<'a>(app: &'a str, cpu: f64, sel: &'a BTreeMap<String, String>) -> Replica<'a> {
+        static NONE: std::sync::OnceLock<Affinity> = std::sync::OnceLock::new();
         Replica {
             app,
             req: Load { cpu, mem: 0 },
             selector: sel,
+            affinity: NONE.get_or_init(Affinity::default),
         }
     }
     fn cluster_util(ns: &[NodeInfo]) -> f64 {
@@ -384,6 +520,7 @@ mod tests {
             pack: 0.0,
             balance: 1.0,
             spread: 0.0,
+            ..Default::default()
         };
         let mut a = NodeInfo::new("a".into(), BTreeMap::new(), Load { cpu: 10.0, mem: 10 });
         a.used = Load { cpu: 0.0, mem: 8 }; // mem-heavy already
@@ -392,10 +529,12 @@ mod tests {
         let ns = vec![a, b];
         // a cpu-heavy request: placing it on the cpu-heavy node b would strand memory;
         // balance prefers the mem-heavy node a (evens both out).
+        let none = Affinity::default();
         let r = Replica {
             app: "x",
             req: Load { cpu: 2.0, mem: 0 },
             selector: &empty,
+            affinity: &none,
         };
         let i = cfg.profile(cluster_util(&ns)).pick(&r, &ns).unwrap();
         assert_eq!(
@@ -450,6 +589,7 @@ mod tests {
             pack: 1.0,
             balance: 0.0,
             spread: 0.0,
+            ..Default::default()
         };
         let mut ns = cpu_nodes(&[("a", 10.0), ("b", 10.0)]);
         for _ in 0..3 {
@@ -464,6 +604,76 @@ mod tests {
         assert!(
             (a, b) == (3, 0) || (a, b) == (0, 3),
             "pack-only stacks onto one node: {a}/{b}"
+        );
+    }
+
+    /// A soft cross-App affinity outranks the pack/balance/spread blend — an App's own
+    /// declaration should lose only when it cannot be satisfied, never to a marginally
+    /// better fit.
+    #[test]
+    fn soft_affinity_outranks_packing() {
+        let empty = BTreeMap::new();
+        let cfg = SchedulerConfig::default();
+        let mut ns = cpu_nodes(&[("a", 10.0), ("b", 10.0)]);
+        ns[0].place("default/other", Load { cpu: 8.0, mem: 0 }); // a is nearly full -> packs best
+        ns[1].place("default/cache", Load { cpu: 1.0, mem: 0 }); // b runs what we want to sit with
+        let with_cache = Affinity {
+            with: vec!["default/cache".into()],
+            ..Default::default()
+        };
+        let r = Replica {
+            app: "default/web",
+            req: Load { cpu: 1.0, mem: 0 },
+            selector: &empty,
+            affinity: &with_cache,
+        };
+        let i = cfg.profile(cluster_util(&ns)).pick(&r, &ns).unwrap();
+        assert_eq!(ns[i].name, "b", "co-location beat the better bin-pack");
+    }
+
+    /// Soft means soft: with nowhere that satisfies it, the replica is still placed.
+    #[test]
+    fn an_unsatisfiable_soft_affinity_still_places() {
+        let empty = BTreeMap::new();
+        let cfg = SchedulerConfig::default();
+        let ns = cpu_nodes(&[("a", 10.0)]);
+        let aff = Affinity {
+            with: vec!["default/nowhere".into()],
+            ..Default::default()
+        };
+        let r = Replica {
+            app: "default/web",
+            req: Load { cpu: 1.0, mem: 0 },
+            selector: &empty,
+            affinity: &aff,
+        };
+        assert!(cfg.profile(0.0).pick(&r, &ns).is_some());
+
+        // The same affinity marked `required` makes that node infeasible instead.
+        let hard = Affinity {
+            with: vec!["default/nowhere".into()],
+            required: true,
+            ..Default::default()
+        };
+        let r = Replica {
+            affinity: &hard,
+            ..r
+        };
+        assert!(cfg.profile(0.0).pick(&r, &ns).is_none());
+    }
+
+    /// Evicting a victim must give the node back its App count, not just its resources —
+    /// a phantom replica would keep steering later placements.
+    #[test]
+    fn unplace_releases_the_apps_replica_count() {
+        let mut n = cpu_nodes(&[("a", 10.0)]).pop().unwrap();
+        n.place("default/victim", Load { cpu: 2.0, mem: 0 });
+        n.unplace("default/victim", Load { cpu: 2.0, mem: 0 });
+        assert_eq!(n.used.cpu, 0.0);
+        assert_eq!(n.replicas, 0);
+        assert!(
+            !n.app_replicas.contains_key("default/victim"),
+            "the evicted App is gone from the node's counts"
         );
     }
 

@@ -1,5 +1,6 @@
-# Priority + node-label placement. (Placement STRATEGY is a cluster-wide scheduler
-# setting, not per-App — see ../docs/api.md.) Both apps run the same worker image.
+# Priority, node-label placement, and cross-App affinity. (Placement STRATEGY is a
+# cluster-wide scheduler setting, not per-App — see ../docs/api.md.) All three apps run
+# the same worker image.
 ---
 # A low-priority batch job.
 kind: App
@@ -20,3 +21,17 @@ spec:
   replicas: 2
   priority: 100
   placement: { gpu: "true" }
+---
+# Cross-App anti-affinity: keep this off any node running `batch`. `required: true` makes
+# it a hard constraint, so on a single-node cluster (where `batch` is) it stays PENDING —
+# the same shape as the unmet node-selector above, expressed against another App instead
+# of a label. Drop `required` and it becomes a preference: placed anyway, but on a
+# batch-free node whenever one exists.
+kind: App
+metadata: { name: latency-sensitive }
+spec:
+  image: 127.0.0.1:5001/worker:1
+  replicas: 1
+  affinity:
+    awayFrom: [batch]
+    required: true

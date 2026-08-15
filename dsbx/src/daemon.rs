@@ -169,13 +169,12 @@ unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bo
             Ok(p) => {
                 child_pid = p;
                 leader.store(p, std::sync::atomic::Ordering::SeqCst);
-                if let Ok(mut s) = state::load(id) {
+                state::update_owned(id, |s| {
                     s.status = "running".to_string();
                     s.pid = p;
                     s.exited_at = None;
                     s.exit_code = None;
-                    let _ = state::save(&s);
-                }
+                });
             }
             Err(e) => {
                 eprintln!("dsbx supervisor: restart spawn failed: {e:#}");
@@ -183,14 +182,18 @@ unsafe fn supervisor(pol: &Policy, id: &str, d: &Path, wr: i32, start_paused: bo
             }
         }
     };
-    let _ = std::fs::remove_file(&sock);
-
-    // Record the exit (reload in case a command mutated status meanwhile).
-    if let Ok(mut s) = state::load(id) {
+    // Record the exit (reload in case a command mutated status meanwhile) — but only while
+    // this id is still OURS. A `delete --force` + `run -d` of the same id hands the name to
+    // a new sandbox, and both the record and the control socket below belong to it from
+    // that moment: writing either would leave a live sandbox that reads as dead and cannot
+    // be `exec`ed into. See `state::update_owned`.
+    let ours = state::update_owned(id, |s| {
         s.status = "exited".to_string();
         s.exit_code = Some(outcome.code);
         s.exited_at = Some(state::now());
-        let _ = state::save(&s);
+    });
+    if ours {
+        let _ = std::fs::remove_file(&sock);
     }
     eprintln!(
         "[dsbx] {id} exited code={} tree_cpu={:.3}s peak_footprint={} restarts={restarts}",

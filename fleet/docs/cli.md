@@ -232,6 +232,9 @@ learners, and writes/heartbeats at a voter.
 | Command | Description |
 |---|---|
 | `fleet scale <app> <replicas>` | Set an App's replica count |
+| `fleet rollout status <app>` | How far a roll has got: replicas on the current spec, and what is holding the rest |
+| `fleet rollout promote <app>` | Open a canary gate (`canary: 100`) — let the roll finish |
+| `fleet rollout pause <app>` | Hold a roll where it is (`canary: 0`) |
 | `fleet cordon <node>` | Mark a node unschedulable (keeps existing replicas) |
 | `fleet uncordon <node>` | Make a cordoned/draining node schedulable again |
 | `fleet drain <node>` | Cordon + evict a node's replicas (reschedule elsewhere) |
@@ -292,7 +295,13 @@ spec:
   env: ["LOG=info"]
   priority: 100               # higher = placed first under contention
   placement: { gpu: "true" }  # node-label selector
-  max_unavailable: 1          # rolling-update budget
+  affinity:                   # placement relative to OTHER Apps, in this namespace
+    with: [cache]             #   prefer nodes already running `cache`
+    awayFrom: [batch]         #   prefer nodes running no `batch`
+    required: false           #   true = a hard constraint, not a preference
+  max_unavailable: 1          # how many replicas may be down at once during a roll
+  max_surge: 0                # extra replicas to run during a roll (0 = none)
+  canary: 100                 # % of replicas a roll may advance to before it holds
   health: { port: 8080, path: /healthz, failure_threshold: 3 }
   volumes:                                      # what backs a volume is `source`;
     - { name: data, env: DATA_DIR }             # omitted = fleet-managed per-replica dir
@@ -304,6 +313,66 @@ spec:
   # managed volumes + their phase; host paths and Config projections have no lifecycle
   # record — neither holds data fleet owns.
 ```
+
+### Rolling updates
+
+Changing an App's spec rolls its replicas: each one is stopped and started again on the new
+spec. Three fields shape it, and all three are **cluster-wide** — the control plane decides
+which replicas may go down, once, against every node's reported state, and the agents only
+execute that decision. (`status.rolling` is the decision; `status.updatedReplicas` is how
+many replicas the nodes report running the current spec.)
+
+| Field | Default | Effect |
+|---|---|---|
+| `max_unavailable` | 1 | How far below `replicas` the App may dip while rolling |
+| `max_surge` | 0 | Extra replicas placed *during* a roll, at the indices just past `replicas` |
+| `canary` | 100 | The percentage of replicas a roll may advance to before it holds |
+
+`max_surge: 1` with `max_unavailable: 0` is the no-downtime shape: the extra replica is
+placed and has to pass its health check *before* an outdated replica is taken down, so
+serving capacity never drops below `replicas`. The extra replica is an ordinary one — it
+gets an IP, a Service endpoint and a health probe — and the scheduler withdraws it when the
+roll finishes. (`max_unavailable: 0` with no surge would authorize nothing at all, so it is
+read as 1 rather than wedging the roll.)
+
+A **canary** stops a roll part-way:
+
+```sh
+fleet apply -f app.yaml       # spec: { canary: 25, … } -> rolls ceil(25% of replicas)
+fleet rollout status api      # api: 1/4 replicas on the current spec — held at the canary
+fleet rollout promote api     # open the gate; the rest roll under the same budget
+```
+
+Promoting writes `canary: 100` on the live object, the same way `fleet cordon` writes
+`spec.unschedulable` on a Node. Re-applying the manifest re-arms the canary, which is what
+you want: a new spec is a new rollout and should stop at the gate again.
+
+A canary is a **rate limit on deliberate rolls, not a version pin**. The held-back replicas
+keep the sandbox they already have, but one that crashes and restarts comes back on the
+current spec — the spec is the desired state, and fleet does not store the previous one.
+
+### Placement relative to other Apps
+
+`placement` selects nodes by label; `affinity` places an App relative to other **Apps**:
+
+```yaml
+spec:
+  affinity:
+    with: [cache]        # prefer nodes already running a replica of `cache`
+    awayFrom: [batch]    # prefer nodes running no replica of `batch`
+    required: true       # hard: no such node -> the replica stays pending
+```
+
+Both lists name Apps **in this App's own namespace** — there is no field for another one,
+so two tenants that happen to use the same App name never perturb each other's placement.
+Left soft (the default) an affinity outranks the scheduler's own pack/balance/spread blend
+but still places the replica when nothing satisfies it; `required: true` makes it a filter
+instead. Spreading an App's *own* replicas needs no declaration — the scheduler always does
+that (see [design.md](design.md)).
+
+`required` + `with` is order-sensitive by nature: the App it names has to be placed first.
+Placement is level-triggered so that resolves on a later pass, but two Apps that each
+*require* the other can never start.
 
 ### Config
 

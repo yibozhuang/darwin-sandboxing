@@ -452,7 +452,22 @@ fn container_logs_stats_restart() {
     std::thread::sleep(std::time::Duration::from_millis(800));
     assert!(out(&keg(&r, &["logs", "o1"])).contains("started"));
     assert!(keg(&r, &["stats", "o1"]).status.success());
+
+    // A restart must leave the container actually RUNNING, not merely exit 0. `restart`
+    // deletes the dsbx sandbox and re-runs under the same id, and the departing supervisor
+    // used to stamp its own exit onto the successor's record — so `keg ps` reported the new
+    // container dead while its process ran on unmanaged, and `keg rm` (which only kills what
+    // it believes is alive) leaked it. Asserting the status is what catches that.
     assert!(keg(&r, &["restart", "o1"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let ps = out(&keg(&r, &["ps"]));
+    assert!(
+        ps.contains("o1") && ps.contains("running"),
+        "the restarted container should be running: {ps}"
+    );
+    // And it is still joinable — the successor's control socket survived too.
+    assert!(out(&keg(&r, &["exec", "o1", "/bin/echo", "joined"])).contains("joined"));
+
     assert!(keg(&r, &["kill", "o1", "KILL"]).status.success());
     assert!(keg(&r, &["rm", "o1", "-f"]).status.success());
 }
