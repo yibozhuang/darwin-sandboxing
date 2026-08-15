@@ -29,6 +29,7 @@ function app(
       readyReplicas: opts.ready ?? 0,
       replicas: opts.replicas ?? 0,
       scheduledReplicas: Object.keys(placement).length,
+      updatedReplicas: opts.replicas ?? 0,
       ...(opts.usage
         ? {
             usage: Object.fromEntries(

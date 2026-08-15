@@ -456,6 +456,57 @@ impl Client {
         Ok(())
     }
 
+    /// `rollout promote|pause <app>` — move the canary gate on the live object.
+    ///
+    /// 100 opens it (the roll advances to every replica); 0 holds the roll where it is.
+    /// A percentage in between is a manifest decision, not a CLI one — that is the App's
+    /// declared policy, and this is the operator overriding it for one rollout.
+    pub fn set_canary(&self, name: &str, percent: u32, ns: &str) -> Result<()> {
+        let url = self.item_url(&Self::plural("App")?, ns, name);
+        self.update_retry(&url, |obj| obj.spec["canary"] = serde_json::json!(percent))?;
+        match percent {
+            0 => println!("App/{name} rollout paused (canary: 0 — no replica is recreated)"),
+            100 => println!("App/{name} rollout promoted (canary: 100 — rolling every replica)"),
+            p => println!("App/{name} canary set to {p}%"),
+        }
+        Ok(())
+    }
+
+    /// `rollout status <app>` — how far the roll has got, and what is holding the rest.
+    pub fn rollout_status(&self, name: &str, ns: &str) -> Result<()> {
+        let url = self.item_url(&Self::plural("App")?, ns, name);
+        let obj: Object = self.agent.get(&url).call().map_err(nice)?.into_json()?;
+        let spec: fleet_api::kinds::AppSpec =
+            serde_json::from_value(obj.spec.clone()).context("parsing the App spec")?;
+        let status: fleet_api::kinds::AppStatus =
+            serde_json::from_value(obj.status.clone()).unwrap_or_default();
+        let (want, updated) = (spec.replicas, status.updated_replicas);
+        println!(
+            "App/{name}  {updated}/{want} replicas on the current spec, {} ready",
+            status.ready_replicas
+        );
+        if let Some(pct) = spec.canary {
+            let limit = spec.canary_limit();
+            println!("  canary {pct}% — the roll stops at {limit} of {want} replica(s)");
+        }
+        if let Some(s) = spec.max_surge.filter(|s| *s > 0) {
+            let extra = status.scheduled_replicas.saturating_sub(want);
+            println!("  max_surge {s} — {extra} extra replica(s) placed right now");
+        }
+        if !status.rolling.is_empty() {
+            println!("  recreating now: {}", status.rolling.join(", "));
+        } else if updated >= want {
+            println!("  complete");
+        } else if spec.canary_holds() && updated >= spec.canary_limit() {
+            println!("  held at the canary — `fleet rollout promote {name}` to continue");
+        } else {
+            // Nothing authorized and nothing to authorize: either the budget is spent
+            // waiting on a replica to come back, or the nodes have yet to report.
+            println!("  waiting (no replica may go down without breaking the budget)");
+        }
+        Ok(())
+    }
+
     /// Set a node's scheduling state: `unschedulable` (cordon) + `draining` (evict).
     /// Secrets that would be left with NO live holder if `node` were drained, as
     /// `(namespace, name)`. Computed from what the API already exposes — a Secret's

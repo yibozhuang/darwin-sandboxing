@@ -31,6 +31,27 @@ pub struct Beat {
 /// defaults, so an agent that stops sending a field degrades rather than failing to parse.
 pub use fleet_api::kinds::{NodeUsage, SandboxUsage};
 
+/// One node's heartbeat payload.
+///
+/// A struct rather than a growing argument list: the payload has gone from two fields to
+/// five, every one of them optional-ish, and a positional `record(node, 3, map, set, map,
+/// set, set)` at the call sites hid which set was which. Mirrors `fleet_agent::Beat`,
+/// which is what an agent fills in — the two are deliberately the same shape.
+#[derive(Clone, Default)]
+pub struct Report {
+    pub sandbox_count: u64,
+    /// sandbox name -> overlay IP, so the service controller can build endpoints.
+    pub sandbox_ips: BTreeMap<String, String>,
+    /// Replicas passing their health check.
+    pub ready: std::collections::BTreeSet<String>,
+    /// What each sandbox is measured to be consuming.
+    pub usage: BTreeMap<String, SandboxUsage>,
+    /// Replicas running **the current spec**. See [`Liveness::replica_updated`].
+    pub updated: std::collections::BTreeSet<String>,
+    /// Replicas running an **out-of-date** spec. See [`Liveness::replica_stale`].
+    pub stale: std::collections::BTreeSet<String>,
+}
+
 #[derive(Clone, Default)]
 struct NodeLive {
     last_seen: u64,
@@ -40,6 +61,12 @@ struct NodeLive {
     /// Measured consumption per sandbox, as of the last heartbeat. In memory only, like
     /// everything else here: this is the highest-churn data in the cluster.
     usage: BTreeMap<String, SandboxUsage>,
+    /// Replicas the node reports running the current spec, and running an outdated one.
+    /// A replica in NEITHER set is not running at all (starting, stopped, blocked) —
+    /// which is the distinction the rollout budget turns on, so the two sets are reported
+    /// separately rather than derived from one another.
+    updated: std::collections::BTreeSet<String>,
+    stale: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -48,11 +75,12 @@ pub struct Liveness {
 }
 
 impl Liveness {
-    /// Record a beat that carries no usage — an older agent, or a caller that has none.
+    /// Record a beat that carries only liveness + readiness — a caller (mostly a test)
+    /// with nothing to say about usage or rollout state.
     ///
     /// Kept at four arguments because most callers genuinely have nothing to say about
-    /// usage, and making every one of them pass an empty map would be noise that hides
-    /// the callers that do.
+    /// the rest, and making every one of them pass empty collections would be noise that
+    /// hides the callers that do.
     pub fn record(
         &self,
         node: &str,
@@ -60,26 +88,29 @@ impl Liveness {
         sandbox_ips: BTreeMap<String, String>,
         ready: std::collections::BTreeSet<String>,
     ) {
-        self.record_with_usage(node, sandbox_count, sandbox_ips, ready, BTreeMap::new());
+        self.record_report(
+            node,
+            Report {
+                sandbox_count,
+                sandbox_ips,
+                ready,
+                ..Default::default()
+            },
+        );
     }
 
-    /// Record a beat including what each sandbox is measured to be using.
-    pub fn record_with_usage(
-        &self,
-        node: &str,
-        sandbox_count: u64,
-        sandbox_ips: BTreeMap<String, String>,
-        ready: std::collections::BTreeSet<String>,
-        usage: BTreeMap<String, SandboxUsage>,
-    ) {
+    /// Record a node's full heartbeat payload.
+    pub fn record_report(&self, node: &str, r: Report) {
         self.inner.lock().unwrap().insert(
             node.to_string(),
             NodeLive {
                 last_seen: now(),
-                sandbox_count,
-                sandbox_ips,
-                ready,
-                usage,
+                sandbox_count: r.sandbox_count,
+                sandbox_ips: r.sandbox_ips,
+                ready: r.ready,
+                usage: r.usage,
+                updated: r.updated,
+                stale: r.stale,
             },
         );
     }
@@ -146,6 +177,29 @@ impl Liveness {
             .unwrap()
             .get(node)
             .is_some_and(|n| n.ready.contains(sandbox))
+    }
+
+    /// Is `sandbox` running the **current** spec on `node`? Only the node can answer this
+    /// — the fingerprint a replica rolls on is computed there, from the App spec plus what
+    /// the node resolved for it (volume paths, uid) — so it is reported, not derived here.
+    pub fn replica_updated(&self, node: &str, sandbox: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(node)
+            .is_some_and(|n| n.updated.contains(sandbox))
+    }
+
+    /// Is `sandbox` running an **out-of-date** spec on `node` — i.e. is there something
+    /// for a roll to replace? Deliberately not `!replica_updated`: a replica that is not
+    /// running at all is neither, and treating it as stale would surge headroom for an App
+    /// that is merely starting up.
+    pub fn replica_stale(&self, node: &str, sandbox: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(node)
+            .is_some_and(|n| n.stale.contains(sandbox))
     }
 
     /// Total sandboxes across all nodes, from live heartbeats. The `fleet_sandboxes`
@@ -221,7 +275,14 @@ mod tests {
     #[test]
     fn the_view_and_the_point_lookups_agree() {
         let l = Liveness::default();
-        l.record_with_usage("node-a", 3, BTreeMap::new(), Default::default(), usage(3));
+        l.record_report(
+            "node-a",
+            Report {
+                sandbox_count: 3,
+                usage: usage(3),
+                ..Default::default()
+            },
+        );
 
         // Resolved BEFORE the view is taken: the accessors delegate to `read`, and the
         // mutex is not reentrant, so calling one while holding a view deadlocks. (That
@@ -250,13 +311,27 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let l = Arc::new(Liveness::default());
-        l.record_with_usage("node-a", 1, BTreeMap::new(), Default::default(), usage(1));
+        l.record_report(
+            "node-a",
+            Report {
+                sandbox_count: 1,
+                usage: usage(1),
+                ..Default::default()
+            },
+        );
 
         let writer = {
             let l = Arc::clone(&l);
             std::thread::spawn(move || {
                 let t = Instant::now();
-                l.record_with_usage("node-b", 1, BTreeMap::new(), Default::default(), usage(1));
+                l.record_report(
+                    "node-b",
+                    Report {
+                        sandbox_count: 1,
+                        usage: usage(1),
+                        ..Default::default()
+                    },
+                );
                 t.elapsed()
             })
         };

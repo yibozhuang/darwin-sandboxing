@@ -564,6 +564,79 @@ fn detached_lifecycle() {
         .success());
 }
 
+/// Reusing an id straight after `delete --force` — which is what a restart is — must leave
+/// the NEW sandbox owning its record.
+///
+/// The old supervisor's last act is to stamp the exit onto `state.json` and remove the
+/// control socket, and by then the id can already belong to its successor. Getting this
+/// wrong is silent and unrecoverable: the new sandbox runs, but `state`/`list`/`logs` all
+/// report it exited, `exec` finds no socket, and `delete` — which only kills what it
+/// believes is alive — leaks the process with nothing left able to reap it.
+#[test]
+fn reusing_an_id_after_a_forced_delete_keeps_the_new_sandbox() {
+    let root = unique_dir("reuse");
+    let d = unique_dir("reusep");
+    let p = d.join("p.toml");
+    std::fs::write(
+        &p,
+        "command = \"/bin/sh\"\nargs = [\"-c\", \"echo up; sleep 30\"]\n[isolation]\nallow_exec = true\n",
+    )
+    .unwrap();
+    let id = "reused";
+    // A few rounds: the window is a race, so one pass could pass by luck.
+    for round in 0..3 {
+        assert!(ctl(&root)
+            .args(["run", "-d", "--id", id, "-p"])
+            .arg(&p)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        std::thread::sleep(Duration::from_millis(600));
+        let first = json_pid(&root, id);
+        assert!(pid_alive(first), "round {round}: sandbox did not start");
+
+        // delete + immediately re-run under the same id, back to back.
+        ctl(&root).args(["delete", id, "--force"]).output().unwrap();
+        assert!(ctl(&root)
+            .args(["run", "-d", "--id", id, "-p"])
+            .arg(&p)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        std::thread::sleep(Duration::from_millis(800));
+
+        let pid = json_pid(&root, id);
+        assert_ne!(pid, first, "round {round}: expected a fresh sandbox");
+        assert!(
+            pid_alive(pid),
+            "round {round}: the new sandbox is not alive"
+        );
+        let state = stdout(&ctl(&root).arg("state").arg(id).output().unwrap());
+        assert!(
+            state.contains("status:   running"),
+            "round {round}: a live sandbox reported as dead — the old supervisor \
+             overwrote its record: {state}"
+        );
+        // And `exec` still works, i.e. the successor's control socket survived.
+        let e = ctl(&root)
+            .args(["exec", id, "/bin/echo", "joined"])
+            .output()
+            .unwrap();
+        assert!(
+            stdout(&e).contains("joined"),
+            "round {round}: exec into the new sandbox failed: {}",
+            String::from_utf8_lossy(&e.stderr)
+        );
+        ctl(&root).args(["delete", id, "--force"]).output().unwrap();
+        assert!(
+            !pid_alive(pid),
+            "round {round}: `delete --force` must not return with the tree still up"
+        );
+    }
+}
+
 #[test]
 fn create_start_gates_side_effects() {
     let root = unique_dir("cs");

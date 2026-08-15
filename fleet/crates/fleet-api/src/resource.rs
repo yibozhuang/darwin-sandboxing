@@ -95,6 +95,17 @@ impl Object {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default()
     }
+
+    /// The scheduler-written `status.rolling` list — the replicas an agent is authorized
+    /// to recreate right now (the cluster-wide rolling-update budget; see
+    /// `kinds::AppStatus::rolling`). Empty means "roll nothing", which is the safe answer
+    /// for every object that isn't a mid-roll App.
+    pub fn rolling(&self) -> std::collections::BTreeSet<String> {
+        self.status
+            .get("rolling")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// The identity of an object in the store.

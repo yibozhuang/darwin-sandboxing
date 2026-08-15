@@ -22,7 +22,13 @@ function app(name: string, replicas: number, ready: number, scheduled = replicas
     kind: "App",
     metadata: { name, namespace: "default", resource_version: 1 },
     spec: { image: `${name}:1`, replicas, resources: {}, ports: [8080] } as App["spec"],
-    status: { replicas, readyReplicas: ready, scheduledReplicas: scheduled, placement: {} },
+    status: {
+      replicas,
+      readyReplicas: ready,
+      scheduledReplicas: scheduled,
+      updatedReplicas: replicas,
+      placement: {},
+    },
   };
 }
 

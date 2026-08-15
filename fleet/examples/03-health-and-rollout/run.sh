@@ -17,3 +17,5 @@ echo "==> rolling update to api:2 (only advances as the new replica passes its h
 sed 's#api:1#api:2#' "$D/03-health-and-rollout.yaml" | "$FLEET" apply -f /dev/stdin
 sleep 8
 echo "  GET /    -> $(curl -s http://127.0.0.1:8080/ | head -1)   (now v2)"
+echo "==> how far the roll got"
+"$FLEET" rollout status api

@@ -3,9 +3,17 @@
 //! of App status; agents read placement and run their share (and own their Node's
 //! status). Placement is stored compactly as one map per App (object count scales
 //! with Apps + Nodes, never with sandbox count — the scale model, docs/design.md).
+//!
+//! It also drives **rolling updates**, for the same reason it owns placement: the budget
+//! (`max_unavailable`, `max_surge`, `canary`) is a property of the App across the whole
+//! cluster, and a node can only see its own share of it. Each pass republishes
+//! `status.rolling` — the replicas an agent is authorized to recreate right now — from
+//! what the nodes report about their replicas (running the current spec, running an
+//! outdated one, ready). Agents execute that list; they do not decide it.
 
 use crate::liveness::Liveness;
-use fleet_api::kinds::AppSpec;
+use crate::placement::{app_key, Affinity};
+use fleet_api::kinds::{replica_index, replica_name, AppSpec};
 use fleet_api::{Object, Store};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -141,27 +149,54 @@ pub async fn schedule(
             mem: s.resources.memory.unwrap_or(0),
         })
         .collect();
+    // Apps are counted per node by their NAMESPACED key, and an App's cross-App affinity
+    // is resolved in its own namespace — so two tenants that happen to name an App the
+    // same neither spread against each other nor can steer one another's placement.
+    let keys: Vec<String> = apps
+        .items
+        .iter()
+        .map(|a| app_key(&a.metadata.namespace, &a.metadata.name))
+        .collect();
+    let affinities: Vec<Affinity> = apps
+        .items
+        .iter()
+        .zip(&specs)
+        .map(|(a, s)| match &s.affinity {
+            None => Affinity::default(),
+            Some(af) => Affinity {
+                with: af
+                    .with
+                    .iter()
+                    .map(|n| app_key(&a.metadata.namespace, n))
+                    .collect(),
+                away_from: af
+                    .away_from
+                    .iter()
+                    .map(|n| app_key(&a.metadata.namespace, n))
+                    .collect(),
+                required: af.required,
+            },
+        })
+        .collect();
+    // How far a roll may advance right now (the canary gate) and how many replicas to
+    // place, including any rolling-update headroom `max_surge` has earned.
+    let limits: Vec<u32> = specs.iter().map(|s| s.canary_limit()).collect();
+    let targets: Vec<u32> = (0..apps.items.len())
+        .map(|i| surge_target(&apps.items[i], &specs[i], limits[i], live))
+        .collect();
 
     // Pass 1: keep still-valid placements, accumulating their resource usage per node.
     let mut placements: Vec<BTreeMap<String, String>> = Vec::with_capacity(apps.items.len());
     for (i, app) in apps.items.iter().enumerate() {
-        let replicas = specs[i].replicas;
+        let target = targets[i];
         let name = &app.metadata.name;
-        let mut placement: BTreeMap<String, String> = app
-            .status
-            .get("placement")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let mut placement = app.placement();
         placement.retain(|replica, node| {
-            let idx_ok = replica
-                .strip_prefix(&format!("{name}-"))
-                .and_then(|s| s.parse::<u32>().ok())
-                .is_some_and(|i| i < replicas);
-            idx_ok && ready_nodes.contains(node)
+            replica_index(name, replica).is_some_and(|k| k < target) && ready_nodes.contains(node)
         });
         for node in placement.values() {
             if let Some(&j) = idx.get(node) {
-                infos[j].place(name, requests[i]);
+                infos[j].place(&keys[i], requests[i]);
             }
         }
         placements.push(placement);
@@ -188,16 +223,17 @@ pub async fn schedule(
     let mut offset = 0usize;
     for i in order {
         let app = &apps.items[i];
-        let (name, replicas) = (&app.metadata.name, specs[i].replicas);
+        let (name, replicas) = (&app.metadata.name, targets[i]);
         for r in 0..replicas {
-            let replica = format!("{name}-{r}");
+            let replica = replica_name(name, r);
             if placements[i].contains_key(&replica) {
                 continue;
             }
             let pending = Replica {
-                app: name,
+                app: &keys[i],
                 req: requests[i],
                 selector: &specs[i].placement,
+                affinity: &affinities[i],
             };
             // A node-selector may match only a few nodes; a random sample could miss them
             // all, so scan every node when a selector is set (the selector keeps it cheap).
@@ -207,7 +243,7 @@ pub async fn schedule(
                 infos.len()
             };
             if let Some(j) = prof.pick_sampled(&pending, &infos, s, offset) {
-                infos[j].place(name, requests[i]);
+                infos[j].place(&keys[i], requests[i]);
                 placements[i].insert(replica, infos[j].name.clone());
                 offset = offset.wrapping_add(s.max(1)); // move the window each placement
             }
@@ -244,8 +280,8 @@ pub async fn schedule(
     for i in order2 {
         let prio = specs[i].priority.unwrap_or(0);
         let name = apps.items[i].metadata.name.clone();
-        for r in 0..specs[i].replicas {
-            let replica = format!("{name}-{r}");
+        for r in 0..targets[i] {
+            let replica = replica_name(&name, r);
             if placements[i].contains_key(&replica) {
                 continue;
             }
@@ -253,9 +289,12 @@ pub async fn schedule(
             // (index needed for both `infos` and `placed_on`, and we mutate infos[j])
             #[allow(clippy::needless_range_loop)]
             for j in 0..infos.len() {
-                // Preemption is still bound by the App's node selector — a high-priority
-                // replica may only take a node it is actually eligible for.
-                if !crate::placement::matches_selector(&infos[j].labels, &specs[i].placement) {
+                // Preemption is still bound by the App's HARD constraints — a
+                // high-priority replica may only take a node it is actually eligible for,
+                // by label and by a `required` cross-App affinity alike.
+                if !crate::placement::matches_selector(&infos[j].labels, &specs[i].placement)
+                    || !affinities[i].satisfied_by(&infos[j].app_replicas)
+                {
                     continue;
                 }
                 let free_cpu = infos[j].cap.cpu - infos[j].used.cpu;
@@ -272,10 +311,9 @@ pub async fn schedule(
                 });
                 if let Some((vpos, vai, vrep, vreq)) = victim {
                     placements[vai].remove(&vrep);
-                    infos[j].used.cpu -= vreq.cpu;
-                    infos[j].used.mem = infos[j].used.mem.saturating_sub(vreq.mem);
+                    infos[j].unplace(&keys[vai], vreq);
                     placed_on.get_mut(&j).unwrap().remove(vpos);
-                    infos[j].place(&name, requests[i]);
+                    infos[j].place(&keys[i], requests[i]);
                     placements[i].insert(replica.clone(), infos[j].name.clone());
                     placed_on
                         .entry(j)
@@ -319,12 +357,20 @@ pub async fn schedule(
             .iter()
             .filter(|(replica, node)| live.replica_ready(node, replica))
             .count();
-        let new_status = serde_json::json!({
-            "replicas": requests_replicas(app),
-            "readyReplicas": ready,
-            "scheduledReplicas": placed,
-            "placement": placement,
-        });
+        // The rolling update, decided here rather than on each node — see the module docs.
+        let (updated, rolling) = roll(&apps.items[i], &specs[i], limits[i], placement, ready, live);
+        let new_status = serde_json::to_value(fleet_api::kinds::AppStatus {
+            replicas: specs[i].replicas,
+            ready_replicas: ready as u32,
+            scheduled_replicas: placed as u32,
+            updated_replicas: updated,
+            placement: placement.clone(),
+            rolling,
+            // Per-replica usage is injected on read from liveness and never stored (the
+            // scale model); serializing the empty map keeps it out of the object.
+            usage: BTreeMap::new(),
+        })
+        .unwrap_or_default();
         // A stateful replica that changed nodes lost its node-local volume data (the
         // node it was on is gone). Surface it — the app layer must re-replicate.
         if !specs[i].volumes.is_empty() {
@@ -371,6 +417,101 @@ pub async fn schedule(
     Ok(changed)
 }
 
+/// How many replicas to place for this App: `spec.replicas`, plus `max_surge` while a
+/// roll is in flight.
+///
+/// Surge replicas are ordinary replicas at the indices just past `replicas`. Granting them
+/// only during a roll is what keeps the headroom temporary; the two conditions below are
+/// what keep it from flapping mid-roll:
+///
+///   * **something to replace** — a node reports a replica still running an outdated spec.
+///     Deliberately not "a replica isn't updated yet": on a first deploy nothing is
+///     updated, and surging then would over-provision every new App;
+///   * **and hold until finished** — once the headroom is placed, keep it while any
+///     replica the canary lets roll is not yet reported updated. Without this the surge
+///     would be withdrawn the moment the last outdated replica was *stopped* (a stopped
+///     replica is no longer running an old spec), taking away the capacity that was
+///     standing in for it.
+///
+/// Only replicas the canary gate lets roll are considered, or a canaried App — whose
+/// remaining replicas stay outdated on purpose — would hold its surge for ever.
+fn surge_target(app: &Object, spec: &AppSpec, limit: u32, live: &Liveness) -> u32 {
+    let (base, surge) = (spec.replicas, spec.max_surge.unwrap_or(0));
+    if surge == 0 {
+        return base;
+    }
+    let name = &app.metadata.name;
+    let placement = app.placement();
+    let eligible = |r: &String| replica_index(name, r).is_some_and(|k| k < limit);
+    let replacing = placement
+        .iter()
+        .any(|(r, n)| eligible(r) && live.replica_stale(n, r));
+    let surged = placement
+        .keys()
+        .any(|r| replica_index(name, r).is_some_and(|k| k >= base));
+    let done = (0..limit).all(|k| {
+        let r = replica_name(name, k);
+        placement
+            .get(&r)
+            .is_some_and(|n| live.replica_updated(n, &r))
+    });
+    if replacing || (surged && !done) {
+        base.saturating_add(surge)
+    } else {
+        base
+    }
+}
+
+/// The rolling update for one App: how many replicas are on the current spec, and which
+/// ones an agent may recreate right now.
+///
+/// The budget is a simple availability floor. `ready` replicas are up (surge replicas
+/// included — that is what buys the headroom), the floor is `replicas - max_unavailable`,
+/// and the difference is how many more may go down. So `max_surge: 1, max_unavailable: 0`
+/// waits for the extra replica to be ready and then rolls one, never dipping below
+/// `replicas`; the default (`max_unavailable: 1`, no surge) rolls one at a time and dips
+/// by one, exactly as before.
+///
+/// `max_unavailable: 0` without any surge would authorize nothing at all and the roll
+/// would never start, so it is read as 1 — a budget of zero is only meaningful when
+/// something else supplies the headroom.
+fn roll(
+    app: &Object,
+    spec: &AppSpec,
+    limit: u32,
+    placement: &BTreeMap<String, String>,
+    ready: usize,
+    live: &Liveness,
+) -> (u32, Vec<String>) {
+    let name = &app.metadata.name;
+    let on_current = |k: u32| {
+        let r = replica_name(name, k);
+        placement
+            .get(&r)
+            .is_some_and(|n| live.replica_updated(n, &r))
+    };
+    let updated = (0..spec.replicas).filter(|k| on_current(*k)).count() as u32;
+
+    // Candidates, lowest index first: a replica the canary lets roll that a node reports
+    // still running an outdated spec. Deterministic order, so a roll advances through the
+    // App rather than jumping around it.
+    let stale: Vec<String> = (0..limit)
+        .map(|k| replica_name(name, k))
+        .filter(|r| placement.get(r).is_some_and(|n| live.replica_stale(n, r)))
+        .collect();
+    if stale.is_empty() {
+        return (updated, Vec::new());
+    }
+    let budget = match spec.max_unavailable {
+        Some(n) if spec.max_surge.unwrap_or(0) > 0 => n,
+        Some(n) => n.max(1),
+        None => 1,
+    };
+    let floor = spec.replicas.saturating_sub(budget) as usize;
+    let allowance = ready.saturating_sub(floor);
+    (updated, stale.into_iter().take(allowance).collect())
+}
+
 /// Cordoned: `spec.unschedulable` — no new replicas placed here (existing kept).
 fn unschedulable(node: &Object) -> bool {
     node.spec
@@ -385,12 +526,6 @@ fn draining(node: &Object) -> bool {
         .get("draining")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-}
-
-fn requests_replicas(app: &Object) -> u32 {
-    serde_json::from_value::<AppSpec>(app.spec.clone())
-        .map(|s| s.replicas)
-        .unwrap_or(1)
 }
 
 /// Run the scheduler continuously: react to App/Node changes + resync on a tick.
@@ -449,7 +584,7 @@ mod tests {
             .unwrap();
     }
     fn placement(o: &Object) -> BTreeMap<String, String> {
-        serde_json::from_value(o.status["placement"].clone()).unwrap()
+        o.placement()
     }
 
     #[tokio::test]
@@ -722,6 +857,7 @@ mod tests {
             pack: 1.0,
             balance: 0.0,
             spread: 0.0,
+            ..Default::default()
         };
         schedule(&store, &Liveness::default(), &pack).await.unwrap();
         let p = placement(&store.get("App", "default", "batch").await.unwrap());
@@ -805,6 +941,419 @@ mod tests {
             .await
             .unwrap();
         assert!(placement(&store.get("App", "default", "web").await.unwrap()).is_empty());
+    }
+
+    // ---- rolling updates: canary, max_unavailable, max_surge -------------------------
+
+    /// Report a node's replicas the way its agent does: every one of them ready, split
+    /// into those on the current spec and those still running an outdated one. A replica
+    /// named in neither is not running at all, which is the case the budget turns on.
+    fn report(live: &Liveness, node: &str, updated: &[&str], stale: &[&str]) {
+        let ready: BTreeSet<String> = updated.iter().chain(stale).map(|s| s.to_string()).collect();
+        live.record_report(
+            node,
+            crate::liveness::Report {
+                sandbox_count: ready.len() as u64,
+                ready,
+                updated: updated.iter().map(|s| s.to_string()).collect(),
+                stale: stale.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn rolling(o: &Object) -> Vec<String> {
+        o.rolling().into_iter().collect()
+    }
+
+    /// An App with an explicit rollout policy, already placed on one node.
+    async fn placed_app(
+        store: &Arc<dyn Store>,
+        name: &str,
+        replicas: u32,
+        node: &str,
+        spec: AppSpec,
+    ) {
+        let placement: BTreeMap<String, String> = (0..replicas)
+            .map(|i| (replica_name(name, i), node.to_string()))
+            .collect();
+        let mut o = Object::new("App", name).with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas,
+            ..spec
+        });
+        o.status = serde_json::json!({ "placement": placement });
+        store.create(o).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_roll_advances_one_replica_at_a_time_by_default() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        placed_app(&store, "web", 3, "a", AppSpec::default()).await;
+        let live = Liveness::default();
+
+        // All three up and outdated: the default budget (max_unavailable 1) authorizes
+        // exactly one, and the lowest index first so a roll walks the App in order.
+        report(&live, "a", &[], &["web-0", "web-1", "web-2"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(rolling(&app), ["web-0"]);
+        assert_eq!(app.status["updatedReplicas"], 0);
+
+        // web-0 is now stopped (reported neither updated nor stale) — the budget is spent
+        // until it comes back, even though two outdated replicas remain.
+        report(&live, "a", &[], &["web-1", "web-2"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert!(
+            rolling(&app).is_empty(),
+            "nothing more may go down while one replica is down: {:?}",
+            rolling(&app)
+        );
+
+        // It comes back on the new spec -> the next replica is authorized.
+        report(&live, "a", &["web-0"], &["web-1", "web-2"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(rolling(&app), ["web-1"]);
+        assert_eq!(app.status["updatedReplicas"], 1);
+
+        // Everything on the current spec -> the roll is over.
+        report(&live, "a", &["web-0", "web-1", "web-2"], &[]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert!(rolling(&app).is_empty());
+        assert_eq!(app.status["updatedReplicas"], 3);
+    }
+
+    /// The budget is the App's, not each node's. Two nodes holding one outdated replica
+    /// each must not both be told to recreate theirs — that is the whole reason the
+    /// decision moved to the control plane.
+    #[tokio::test]
+    async fn the_budget_is_cluster_wide_not_per_node() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        node(&store, "b", true).await;
+        let mut o = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 2,
+            ..Default::default()
+        });
+        o.status = serde_json::json!({ "placement": { "web-0": "a", "web-1": "b" } });
+        store.create(o).await.unwrap();
+
+        let live = Liveness::default();
+        report(&live, "a", &[], &["web-0"]);
+        report(&live, "b", &[], &["web-1"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rolling(&store.get("App", "default", "web").await.unwrap()).len(),
+            1,
+            "one replica across the cluster, not one per node"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_canary_holds_the_roll_at_a_percentage_until_promoted() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        placed_app(
+            &store,
+            "web",
+            4,
+            "a",
+            AppSpec {
+                canary: Some(25), // ceil(4 * 25%) = 1 replica
+                ..Default::default()
+            },
+        )
+        .await;
+        let live = Liveness::default();
+        report(&live, "a", &[], &["web-0", "web-1", "web-2", "web-3"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rolling(&store.get("App", "default", "web").await.unwrap()),
+            ["web-0"]
+        );
+
+        // The canary replica is on the new spec; the other three are outdated on purpose
+        // and must NOT be authorized, budget or no budget.
+        report(&live, "a", &["web-0"], &["web-1", "web-2", "web-3"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert!(rolling(&app).is_empty(), "held at the canary");
+        assert_eq!(app.status["updatedReplicas"], 1);
+
+        // Promote (what `fleet rollout promote` writes) -> the rest may roll.
+        let mut a = store.get("App", "default", "web").await.unwrap();
+        a.spec["canary"] = serde_json::json!(100);
+        store.update(a).await.unwrap();
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rolling(&store.get("App", "default", "web").await.unwrap()),
+            ["web-1"]
+        );
+    }
+
+    /// `max_surge: 1, max_unavailable: 0` — place the replacement first, take the old one
+    /// down only once the extra replica is actually up, and withdraw the extra when the
+    /// roll is over. Serving capacity never dips below `replicas`.
+    #[tokio::test]
+    async fn max_surge_adds_headroom_for_the_roll_and_withdraws_it_after() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        placed_app(
+            &store,
+            "web",
+            2,
+            "a",
+            AppSpec {
+                max_surge: Some(1),
+                max_unavailable: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+        let live = Liveness::default();
+
+        // Steady state: two replicas, both current. No headroom is granted.
+        report(&live, "a", &["web-0", "web-1"], &[]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(app.placement().len(), 2, "no surge outside a roll");
+
+        // A new spec: both are outdated. The extra replica is placed, and nothing is
+        // authorized to go down yet — it isn't up.
+        report(&live, "a", &[], &["web-0", "web-1"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(
+            app.placement().len(),
+            3,
+            "headroom placed: {:?}",
+            app.placement()
+        );
+        assert!(app.placement().contains_key("web-2"));
+        assert!(
+            rolling(&app).is_empty(),
+            "nothing goes down before the replacement is up (max_unavailable: 0)"
+        );
+
+        // The surge replica comes up -> exactly one outdated replica may now go down.
+        report(&live, "a", &["web-2"], &["web-0", "web-1"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(rolling(&app), ["web-0"]);
+
+        // web-0 is down mid-roll: the headroom must be KEPT (it is standing in for it),
+        // even though no replica is reporting an outdated spec at this instant.
+        report(&live, "a", &["web-2"], &["web-1"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get("App", "default", "web")
+                .await
+                .unwrap()
+                .placement()
+                .len(),
+            3,
+            "headroom held until the roll finishes"
+        );
+
+        // Roll complete -> the extra replica is withdrawn.
+        report(&live, "a", &["web-0", "web-1", "web-2"], &[]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let app = store.get("App", "default", "web").await.unwrap();
+        assert_eq!(app.placement().len(), 2, "headroom withdrawn");
+        assert!(!app.placement().contains_key("web-2"));
+    }
+
+    /// `max_unavailable: 0` with no surge to supply the headroom would authorize nothing
+    /// for ever. It is read as 1 so the roll still happens, rather than silently wedging.
+    #[tokio::test]
+    async fn zero_unavailable_without_surge_still_rolls() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node(&store, "a", true).await;
+        placed_app(
+            &store,
+            "web",
+            2,
+            "a",
+            AppSpec {
+                max_unavailable: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+        let live = Liveness::default();
+        report(&live, "a", &[], &["web-0", "web-1"]);
+        schedule(&store, &live, &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rolling(&store.get("App", "default", "web").await.unwrap()),
+            ["web-0"]
+        );
+    }
+
+    // ---- cross-App affinity ----------------------------------------------------------
+
+    async fn app_with(store: &Arc<dyn Store>, name: &str, replicas: u32, spec: AppSpec) {
+        store
+            .create(Object::new("App", name).with_spec(&AppSpec {
+                image: "x:1".into(),
+                replicas,
+                ..spec
+            }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn affinity_colocates_with_another_app() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_cap(&store, "a", 10.0).await;
+        node_cap(&store, "b", 10.0).await;
+        // Pin `cache` to node b with a selector, then ask `web` to sit with it. Packing
+        // and spread would otherwise be free to choose either node.
+        let mut n = store.get("Node", "default", "b").await.unwrap();
+        n.metadata.labels.insert("role".into(), "cache".into());
+        store.update(n).await.unwrap();
+        app_with(
+            &store,
+            "cache",
+            1,
+            AppSpec {
+                placement: BTreeMap::from([("role".to_string(), "cache".to_string())]),
+                ..Default::default()
+            },
+        )
+        .await;
+        app_with(
+            &store,
+            "web",
+            2,
+            AppSpec {
+                affinity: Some(fleet_api::kinds::AppAffinity {
+                    with: vec!["cache".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let web = placement(&store.get("App", "default", "web").await.unwrap());
+        assert!(
+            web.values().all(|n| n == "b"),
+            "web followed cache onto b: {web:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn required_anti_affinity_keeps_apps_off_each_others_nodes() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_cap(&store, "a", 10.0).await;
+        app_with(&store, "noisy", 1, AppSpec::default()).await;
+        app_with(
+            &store,
+            "quiet",
+            1,
+            AppSpec {
+                affinity: Some(fleet_api::kinds::AppAffinity {
+                    away_from: vec!["noisy".into()],
+                    required: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            placement(&store.get("App", "default", "noisy").await.unwrap()).len(),
+            1
+        );
+        assert!(
+            placement(&store.get("App", "default", "quiet").await.unwrap()).is_empty(),
+            "the only node runs `noisy`, so a REQUIRED anti-affinity leaves quiet pending"
+        );
+
+        // A second node satisfies it.
+        node_cap(&store, "b", 10.0).await;
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        let q = placement(&store.get("App", "default", "quiet").await.unwrap());
+        assert_eq!(q.values().collect::<Vec<_>>(), ["b"], "placed apart: {q:?}");
+    }
+
+    /// Affinity names an App **in the same namespace**. A same-named App next door is a
+    /// different App and must not attract (or repel) anything.
+    #[tokio::test]
+    async fn affinity_does_not_reach_across_namespaces() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        node_cap(&store, "a", 10.0).await;
+        // `other/cache` is the only App named cache anywhere, and it is not ours.
+        let mut cache = Object::new("App", "cache").with_spec(&AppSpec {
+            image: "x:1".into(),
+            replicas: 1,
+            ..Default::default()
+        });
+        cache.metadata.namespace = "other".into();
+        store.create(cache).await.unwrap();
+        app_with(
+            &store,
+            "web",
+            1,
+            AppSpec {
+                affinity: Some(fleet_api::kinds::AppAffinity {
+                    with: vec!["cache".into()],
+                    required: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await;
+        schedule(&store, &Liveness::default(), &SchedulerConfig::default())
+            .await
+            .unwrap();
+        assert!(
+            placement(&store.get("App", "default", "web").await.unwrap()).is_empty(),
+            "another namespace's `cache` must not satisfy a required affinity"
+        );
     }
 
     #[tokio::test]

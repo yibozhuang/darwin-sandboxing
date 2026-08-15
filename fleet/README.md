@@ -62,13 +62,16 @@ Everything is an object with the same envelope (`apiVersion`/`kind`/`metadata`/`
 - **Scheduling** — one holistic, cluster-wide placement policy (no per-App strategy):
   best-fit bin-pack + resource-balance + app-anti-affinity, weighted for current cluster
   load to maximize usable capacity while keeping Apps available. Plus node-label
-  selectors, priority + preemption, and cordon/drain. Tune the weights cluster-wide with
-  `FLEET_SCHED_PACK` / `_BALANCE` / `_SPREAD` (sensible defaults out of the box).
+  selectors, cross-App affinity/anti-affinity (`with` / `awayFrom`, soft or required),
+  priority + preemption, and cordon/drain. Tune the weights cluster-wide with
+  `FLEET_SCHED_PACK` / `_BALANCE` / `_SPREAD` / `_AFFINITY` (sensible defaults out of the
+  box).
 - **Networking** — per-sandbox IPs (co-locate fixed-port replicas), a plain-UDP overlay
   for cross-node reach, cluster DNS, `NetworkPolicy`, `Ingress`.
 - **Stateful** — node-local persistent volumes that survive restart/reschedule.
 - **Health & rollout** — TCP/HTTP probes, readiness-gated endpoints, self-heal, and
-  health-gated rolling updates (`max_unavailable`).
+  health-gated rolling updates decided cluster-wide, not per node: `max_unavailable`,
+  `max_surge` (roll with no dip in capacity) and `canary` + `fleet rollout promote`.
 - **Operations** — Raft HA + disk persistence, mTLS on every hop, RBAC, cluster DNS,
   Prometheus metrics, structured/JSON logs with request tracing.
 

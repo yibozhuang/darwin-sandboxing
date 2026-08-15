@@ -3,7 +3,14 @@
 # `health` makes the agent probe each replica: a TCP connect is the readiness signal;
 # with `path`, an HTTP GET expecting 2xx. Effects: only passing replicas get traffic
 # (their Service endpoint is gated), and a replica that fails `failure_threshold` times
-# in a row is restarted (self-heal). `max_unavailable` bounds a rolling update.
+# in a row is restarted (self-heal).
+#
+# Three fields shape the roll itself, all decided cluster-wide by the control plane:
+# `max_unavailable` (how far below `replicas` the App may dip, default 1), `max_surge`
+# (extra replicas run during the roll so capacity never dips — pair it with
+# `max_unavailable: 0`), and `canary` (the percentage of replicas the roll advances to
+# before it holds, released by `fleet rollout promote`). The last two need more than one
+# replica to show anything, so this single-replica example leaves them at their defaults.
 kind: App
 metadata:
   name: api

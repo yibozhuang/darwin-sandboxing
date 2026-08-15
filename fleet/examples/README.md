@@ -63,7 +63,10 @@ spec:
   resources: { cpu: 1.0, memory: 536870912, gpu: false }
   priority: 0                     # higher = scheduled first / can preempt
   placement: { gpu: "true" }      # node-label selector (where it's eligible)
-  max_unavailable: 1              # rolling-update budget
+  affinity: { with: [cache], awayFrom: [batch], required: false }   # vs OTHER Apps
+  max_unavailable: 1              # replicas that may be down at once during a roll
+  max_surge: 0                    # extra replicas to run during a roll (0 = none)
+  canary: 100                     # % of replicas a roll advances to before it holds
   health: { port: 8080, path: /healthz, failure_threshold: 3 }
   volumes: [{ name: data, env: DATA_DIR }]
 ```
@@ -79,6 +82,7 @@ fleet get apps|services|ingresses|networkpolicies|nodes|events|cronjobs
 fleet describe app web
 fleet logs web              # logs from every replica
 fleet scale web 5
+fleet rollout status web / fleet rollout promote web / fleet rollout pause web
 fleet cordon <node> / fleet drain <node> / fleet uncordon <node>
 ```
 

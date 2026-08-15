@@ -183,6 +183,9 @@ mod tests {
             "volumes",
             "health",
             "max_unavailable",
+            "max_surge",
+            "canary",
+            "affinity",
         ] {
             assert!(
                 app_props.get(f).is_some(),

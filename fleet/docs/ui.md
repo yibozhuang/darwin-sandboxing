@@ -59,6 +59,20 @@ verdict would be invented. The Node panel groups by app rather than listing repl
 flat, since a node running eight replicas of one app is a different thing to understand
 than one running eight different apps.
 
+## A roll is shown as a count, not a bar
+
+An App part-way through a rolling update gets one pill on its detail page — `rolling 1/3`,
+or `canary held 2/3` when a canary is deliberately holding the rest back. The number is
+`status.updatedReplicas`: what the *nodes* report running the current spec, not a guess
+from timestamps. Same rule as readiness above — it is a per-App count, so there is no
+per-replica "old/new" badge to invent.
+
+`canary held` is distinguished from `rolling` because the two need opposite responses: one
+resolves itself, the other waits for `fleet rollout promote`. That distinction is computed
+from the spec (`canary` as a percentage of `replicas`) rather than published as a field,
+which is the one bit of rollout logic the dashboard restates — keep it in step with
+`AppSpec::canary_limit`.
+
 ## The Overview leads with a verdict
 
 The first question an operator has is "is anything wrong", and a grid of counters makes

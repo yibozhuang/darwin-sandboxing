@@ -5,13 +5,6 @@ Open follow-ups. Architecture is in [design.md](design.md); the networking model
 
 ## Open
 
-- **Rollout — canary + max-surge.** Health-gated rolling update, `max_unavailable`, and node
-  cordon/drain are done; still to add: canary (percentage/staged rollout) and max-surge
-  (temporarily exceed the replica count during a roll).
-- **Scheduling — cross-App affinity/anti-affinity.** The holistic cluster-wide placement
-  (best-fit bin-pack + resource-balance + app-anti-affinity, load-adaptive, tuned by
-  `FLEET_SCHED_PACK`/`_BALANCE`/`_SPREAD`) is done; per-App `strategy` was removed. Still to add:
-  affinity/anti-affinity *between* Apps (co-locate or spread relative to another App).
 - **Overlay hardening.** Opt-in WireGuard encryption + tunnel demand-peering; a cross-node
   throughput benchmark (needs two hosts); `NetworkPolicy` for UDP/egress; IPv6 in the bind
   interposer.

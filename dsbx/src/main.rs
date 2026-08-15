@@ -711,6 +711,11 @@ fn cmd_delete(id: &str, force: bool) -> Result<()> {
     }
     if s.alive() && force {
         unsafe { libc::kill(-s.pid, libc::SIGKILL) };
+        // Don't return while the sandbox is still winding down: `delete` is destructive, and
+        // a caller that reuses the id immediately (a restart) would otherwise race the
+        // departing supervisor for this id's state directory and control socket. Bounded —
+        // `state::update_owned` is what keeps a timeout harmless rather than corrupting.
+        state::await_supervisor_exit(s.supervisor_pid, std::time::Duration::from_secs(2));
     }
     state::remove(id)
 }

@@ -22,9 +22,19 @@ GET /    -> api v2
   replica (TCP, or an HTTP GET of `path` expecting 2xx). Only passing replicas are counted
   ready and get their Service endpoint; a replica that fails `failure_threshold` times in a
   row is restarted (self-heal). Without a `path` it's a plain TCP-connect check.
-- **Rolling update.** Change `image` and re-apply: the agent replaces replicas keeping at
-  most `max_unavailable` down at once, and only advances as new replicas pass their health
-  check — so a bad image can't take the whole App down.
+- **Rolling update.** Change `image` and re-apply. The **control plane** decides which
+  replicas may be recreated — it publishes the list as `status.rolling` and the agents
+  execute it — keeping at most `max_unavailable` down at once **across the cluster**, and
+  only advancing as new replicas pass their health check. So a bad image can't take the
+  whole App down, and three nodes don't each independently spend the budget.
+  `fleet rollout status api` shows how far it has got.
+- **No dip in capacity.** `max_surge: 1` with `max_unavailable: 0` places an extra replica
+  and waits for it to pass its health check *before* an outdated one goes down, so the App
+  never serves fewer than `replicas`. The extra replica is withdrawn when the roll ends.
+- **Canary.** `canary: 25` advances the roll to a quarter of the replicas and holds there;
+  `fleet rollout promote api` releases the rest, `fleet rollout pause api` stops it where it
+  is. Re-applying the manifest re-arms the gate — a new spec is a new rollout.
+  See [../../docs/cli.md](../../docs/cli.md#rolling-updates).
 
 > On a single machine with no sudo the probe targets `127.0.0.1` (where the replica binds);
 > with sudo it targets each replica's own per-sandbox IP, so many replicas roll independently.

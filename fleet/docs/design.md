@@ -156,8 +156,29 @@ a real HA control plane to **5000 nodes on one machine**.
 Placement is decided **holistically for the whole cluster** (not per App): best-fit
 bin-pack + resource-balance + app-anti-affinity, weighted for current cluster load to
 maximize usable capacity while keeping apps available. Tunable cluster-wide via
-`FLEET_SCHED_*`; an App only controls *where* it's eligible (node-label selector) and its
-priority (+ preemption). See [api.md → Scheduling policy](api.md).
+`FLEET_SCHED_*`; an App only controls *where* it's eligible (node-label selector,
+cross-App `affinity`) and its priority (+ preemption). See
+[api.md → Scheduling policy](api.md).
+
+Nodes count replicas per App by a **namespace-qualified** key, so two tenants that use the
+same App name neither spread against each other nor can steer one another's placement by
+naming it in an `affinity`.
+
+## Rolling updates
+
+Changing an App's spec rolls its replicas, and **the control plane decides which ones may
+go down** — the scheduler republishes `status.rolling` each pass and the agents execute it.
+The budget (`max_unavailable`, `max_surge`, `canary`) is a property of the App across the
+whole cluster, and a node can only see its own share of it: three nodes each spending "one
+unavailable" independently is three replicas down at once. This is also why it lives in the
+scheduler rather than a controller of its own — the scheduler is the single writer of App
+status, and `max_surge` is a *placement* decision (extra replicas at the indices just past
+`replicas`, withdrawn when the roll ends).
+
+The inputs are tier-2 observed state, per rule 1: each agent reports which of its replicas
+are running the current spec and which an outdated one (only a node can tell — the
+fingerprint a replica rolls on is built from what that node resolved for it), on the same
+heartbeat as readiness, in memory, never in Raft.
 
 ## Security & tenancy
 

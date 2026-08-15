@@ -102,6 +102,52 @@ pub fn exists(id: &str) -> bool {
     state_file(id).exists()
 }
 
+/// Edit a sandbox's record, but **only while the calling supervisor still owns the id**.
+/// Returns whether the write happened.
+///
+/// An id is a name, not an identity: `delete --force` signals the process group and returns
+/// without waiting, so `delete` + `run -d` of the same id — which is exactly what a restart
+/// is — can have the NEXT sandbox registered before the previous supervisor reaches its last
+/// act of stamping the exit onto `state.json`. Unconditionally, it would load the successor's
+/// record, mark it `exited`, and save.
+///
+/// That failure is quiet and permanent: the new sandbox is genuinely running, but `state`,
+/// `list`, `logs` and `stats` all report it dead, and `delete` only kills what it believes is
+/// alive — so the process is leaked with nothing left able to reap it. Comparing
+/// `supervisor_pid` costs one read and makes the write impossible to misdirect.
+pub fn update_owned(id: &str, edit: impl FnOnce(&mut State)) -> bool {
+    let Ok(mut s) = load(id) else {
+        return false;
+    };
+    if s.supervisor_pid == 0 || s.supervisor_pid != std::process::id() as i32 {
+        return false;
+    }
+    edit(&mut s);
+    save(&s).is_ok()
+}
+
+/// Wait (bounded) for a sandbox's supervisor to exit after it has been signalled.
+///
+/// `delete --force` is a *destructive* verb, so returning while the tree is still winding
+/// down hands the caller a lie — and a caller that reuses the id straight away (a restart)
+/// races the departing supervisor for the state directory and the control socket. The wait
+/// is on the SUPERVISOR, not the child: a SIGKILLed child stays a zombie until its parent
+/// reaps it, so `kill(child, 0)` keeps succeeding and would burn the whole timeout every
+/// time. Bounded because a wedged supervisor must not hang the CLI — [`update_owned`] is
+/// what makes the timeout safe rather than merely unlikely.
+pub fn await_supervisor_exit(supervisor_pid: i32, timeout: std::time::Duration) {
+    if supervisor_pid <= 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    while unsafe { libc::kill(supervisor_pid, 0) } == 0 {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Persist the resolved policy alongside the sandbox, so `exec` can reuse it.
 /// The launcher-declared allowed set, persisted NEXT TO `policy.json` rather than inside it.
 ///

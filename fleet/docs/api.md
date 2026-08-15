@@ -162,8 +162,13 @@ figure the runtime acts on cannot disagree. It rides the heartbeat:
 ```json
 POST /heartbeat
 { "node": "node-a", "sandbox_count": 2, "ready": ["web-0"],
+  "updated": ["web-0"], "stale": [],
   "usage": { "web-0": { "cpu_percent": 120.5, "memory_bytes": 314572800, "processes": 4 } } }
 ```
+
+(`updated` / `stale` on the same beat are which replicas are running the current spec and
+which an outdated one — the input to the rolling-update budget below. A replica in neither
+is not running at all.)
 
 and comes back **injected on read**, never stored:
 
@@ -253,7 +258,11 @@ the best-fitting eligible node:
   large / future workloads (this is what "maximize capacity" means: minimize stranded space);
 - **balanced allocation** — keep each node's CPU and memory utilization even, so a node
   doesn't fill on one resource and strand the other;
-- **app anti-affinity** — spread an App's own replicas across nodes for availability.
+- **app anti-affinity** — spread an App's own replicas across nodes for availability;
+- **cross-App affinity** — honour what an App declared about *other* Apps (`spec.affinity`:
+  `with` / `awayFrom`). A soft affinity outranks the three dimensions above combined, so it
+  loses only when nothing satisfies it; `required: true` makes it a hard filter instead and
+  leaves the replica pending. Names resolve in the App's **own namespace**.
 
 The blend is **load-adaptive**: with spare capacity, availability (spread) is weighted up;
 as the cluster fills, packing dominates so everything still fits. Out of the box this needs
@@ -265,9 +274,26 @@ environment (defaults in parentheses):
 | `FLEET_SCHED_PACK` | bin-pack / consolidation weight | `1.0` |
 | `FLEET_SCHED_BALANCE` | CPU/memory balance weight | `0.5` |
 | `FLEET_SCHED_SPREAD` | app anti-affinity (availability) weight | `1.0` |
+| `FLEET_SCHED_AFFINITY` | cross-App affinity weight | `3.0` |
 
-An App still controls *where it is eligible* (node-label `placement` selector) and its
-scheduling `priority` (+ preemption) — but not the packing strategy.
+An App still controls *where it is eligible* (node-label `placement` selector, cross-App
+`affinity`) and its scheduling `priority` (+ preemption) — but not the packing strategy.
+
+## Rolling updates
+
+Changing an App's spec rolls its replicas, and the **control plane decides which ones may
+be recreated** — the budget is a property of the App across the whole cluster, not of any
+one node. Two status fields carry it:
+
+| Field | Meaning |
+|---|---|
+| `status.updatedReplicas` | Replicas the nodes report running the **current** spec |
+| `status.rolling` | The replicas an agent is authorized to recreate right now |
+
+Both are computed by the scheduler from what the agents report on their heartbeats (which
+replicas are on the current spec, which are on an outdated one, which are ready) — tier-2
+observed state, held in memory, never in Raft. The spec side is `max_unavailable`,
+`max_surge` and `canary`; see [cli.md → Rolling updates](cli.md#rolling-updates).
 
 ## Extensibility
 

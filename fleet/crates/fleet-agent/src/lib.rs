@@ -13,7 +13,10 @@ use fleet_api::Store;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-mod health;
+// Public because [`reconcile`] takes a `&mut health::Health`: the probe state has to
+// outlive one pass (a replica's startup grace is measured across them), so the caller owns
+// it — and a caller outside this crate could not name the type otherwise.
+pub mod health;
 pub mod hwinfo;
 pub mod ingress;
 mod keg_runtime;
@@ -720,6 +723,24 @@ pub struct SecretDelivery<'a> {
     pub me: String,
 }
 
+/// What one [`reconcile`] pass did, and what it learned about this node's replicas.
+///
+/// A struct rather than the bare action count it used to be: the pass is the only place
+/// that knows which replicas are running the spec they were placed for, and the control
+/// plane's rolling-update budget is decided from exactly that (see
+/// `fleet_server::scheduler`). Reporting it out of here — rather than recomputing it in
+/// the heartbeat task — keeps one answer, from the code that built the desired state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Reconciled {
+    /// Things changed on this node (starts, stops, reclaims) — 0 means the node already
+    /// matched the desired state.
+    pub actions: usize,
+    /// Replicas running the **current** spec, and replicas running an **outdated** one.
+    /// A replica in neither is not running: starting, stopped mid-roll, or blocked.
+    pub updated: BTreeSet<String>,
+    pub stale: BTreeSet<String>,
+}
+
 /// Make **this node's** running sandboxes match the replicas the scheduler placed
 /// here, and report the node's sandbox count. Idempotent. The scheduler (control
 /// plane) owns App placement + status; the agent only runs its share and owns its
@@ -735,7 +756,7 @@ pub async fn reconcile(
     vol_root: &std::path::Path,
     host_paths: &HostPathPolicy,
     secrets: Option<&SecretDelivery<'_>>,
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<Reconciled> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
     let mut actions = 0;
@@ -744,7 +765,6 @@ pub async fn reconcile(
     let mut desired: BTreeMap<String, SandboxSpec> = BTreeMap::new();
     let mut desired_hash: BTreeMap<String, String> = BTreeMap::new();
     let mut app_probes: BTreeMap<String, fleet_api::kinds::Probe> = BTreeMap::new();
-    let mut app_max_unavail: BTreeMap<String, u32> = BTreeMap::new();
     // Whether any replica placed on THIS node declares a volume — the cheap local gate
     // that keeps the volume list + GC off nodes that host no stateful data.
     let mut node_declares_volumes = false;
@@ -846,9 +866,6 @@ pub async fn reconcile(
         let spec: &AppSpec = spec;
         if let Some(h) = &spec.health {
             app_probes.insert(app.metadata.name.clone(), h.clone());
-        }
-        if let Some(mu) = spec.max_unavailable {
-            app_max_unavail.insert(app.metadata.name.clone(), mu);
         }
         for (replica, home) in app.placement() {
             if home != node {
@@ -1166,6 +1183,10 @@ pub async fn reconcile(
         .iter()
         .filter(|(name, _)| !have.contains(name.as_str()))
         .map(|(name, spec)| async move { (name.as_str(), rt.start(spec).await) });
+    // A replica we just started is running the current spec by construction — it was
+    // started FROM it — so it belongs in `updated` below without waiting a whole
+    // heartbeat for the next reconcile to observe it.
+    let mut updated: BTreeSet<String> = BTreeSet::new();
     for (name, res) in futures::future::join_all(starts).await {
         match res {
             Ok(()) => {
@@ -1173,6 +1194,7 @@ pub async fn reconcile(
                 // (else a replica that crash-looped past the threshold can never recover; see
                 // Health::reset).
                 hp.reset(name);
+                updated.insert(name.to_string());
                 actions += 1;
             }
             Err(e) => tracing::warn!(replica = %name, "start failed (will retry): {e:#}"),
@@ -1217,15 +1239,11 @@ pub async fn reconcile(
         }
     }
 
-    // Rolling update: recreate replicas whose image is outdated (stop now -> started
-    // fresh next reconcile), keeping at most `max_unavailable` (default 1) of an App's
-    // replicas down at once. Health-gated — a replica counts as available only when
-    // running AND ready, so a bad image can't take every replica down.
-    let running_names: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
-    // A replica is outdated when its image OR any other spec field changed. The image is
-    // compared directly; everything else via the config-hash the runtime echoes back. A
-    // sandbox created before hashing reports no hash — it falls back to the image check, so
-    // upgrading the agent doesn't mass-restart already-running replicas.
+    // Rolling update. A replica is outdated when its image OR any other spec field
+    // changed: the image is compared directly, everything else via the config-hash the
+    // runtime echoes back. A sandbox created before hashing reports no hash — it falls
+    // back to the image check, so upgrading the agent doesn't mass-restart running
+    // replicas.
     let needs_recreate = |r: &Running| match desired.get(&r.name) {
         None => false,
         Some(d) => {
@@ -1235,29 +1253,37 @@ pub async fn reconcile(
                     .is_some_and(|h| desired_hash.get(&r.name) != Some(h))
         }
     };
-    let outdated_apps: BTreeSet<String> = running
-        .iter()
-        .filter(|r| needs_recreate(r))
-        .map(|r| r.app.clone())
-        .collect();
-    for app in &outdated_apps {
-        let budget = app_max_unavail.get(app).copied().unwrap_or(1).max(1) as usize;
-        let app_desired: Vec<&String> = desired
-            .keys()
-            .filter(|n| n.rsplit_once('-').map(|(a, _)| a) == Some(app.as_str()))
-            .collect();
-        let available = app_desired
-            .iter()
-            .filter(|n| running_names.contains(n.as_str()) && hp.is_ready(n))
-            .count();
-        let mut unavailable = app_desired.len().saturating_sub(available);
-        for r in &running {
-            if &r.app != app || unavailable >= budget {
-                continue;
-            }
-            if needs_recreate(r) {
-                rt.stop(&r.name).await?;
-                unavailable += 1;
+    // What this node can say about its replicas' spec version. A replica that is not
+    // running is in NEITHER set — the control plane needs "there is an old one still up"
+    // to be distinguishable from "it isn't up yet" (see fleet_server::liveness::Report).
+    let mut stale: BTreeSet<String> = BTreeSet::new();
+    for r in &running {
+        if !desired.contains_key(&r.name) {
+            continue;
+        }
+        if needs_recreate(r) {
+            stale.insert(r.name.clone());
+        } else {
+            updated.insert(r.name.clone());
+        }
+    }
+
+    // Recreate (stop now -> started fresh next reconcile) exactly the replicas the control
+    // plane authorized in `status.rolling`. The budget — `max_unavailable`, `max_surge`,
+    // the canary gate — is a property of the App across the whole cluster, so the
+    // scheduler decides it against every node's reported state and this node executes the
+    // answer. A node cannot make that call for itself: it sees only its own share of an
+    // App, and each node independently spending "one unavailable" is how a 3-node App
+    // takes three replicas down at once.
+    for app in &apps.items {
+        let authorized = app.rolling();
+        if authorized.is_empty() {
+            continue;
+        }
+        for name in &authorized {
+            if stale.contains(name) {
+                rt.stop(name).await?;
+                stale.remove(name);
                 actions += 1;
             }
         }
@@ -1304,11 +1330,18 @@ pub async fn reconcile(
         if hp.should_restart(&name, threshold) {
             tracing::warn!(replica = %name, "health check failing; restarting");
             let _ = rt.stop(&name).await; // reconcile restarts it next pass
+                                          // It is no longer running anything, current spec or otherwise.
+            updated.remove(&name);
+            stale.remove(&name);
             actions += 1;
         }
     }
 
-    Ok(actions)
+    Ok(Reconciled {
+        actions,
+        updated,
+        stale,
+    })
 }
 
 /// What a node reports each tick.
@@ -1329,6 +1362,11 @@ pub struct Beat {
     /// What each sandbox is consuming right now. Bounded by sandboxes-per-node, the
     /// same bound `sandbox_ips` already carries.
     pub usage: BTreeMap<String, crate::usage::SandboxUsage>,
+    /// Replicas running the current spec here, and replicas running an outdated one —
+    /// the last [`Reconciled`]'s answer. The control plane decides the rolling-update
+    /// budget from these; only a node can compute them.
+    pub updated: BTreeSet<String>,
+    pub stale: BTreeSet<String>,
 }
 
 /// How the run loop reports [`Beat`]. A remote agent POSTs `/heartbeat`; an in-process
@@ -1379,6 +1417,7 @@ pub async fn run(
     let snapshot = Arc::new(std::sync::Mutex::new((
         BTreeMap::<String, String>::new(),
         Vec::<String>::new(),
+        Reconciled::default(),
     )));
     // Bind the heartbeat task to this run: `_hb` aborts it when `run` returns OR is
     // aborted (its future drops, dropping this guard). Without this, an aborted agent —
@@ -1402,7 +1441,7 @@ pub async fn run(
                 // a per-sandbox walk of the process table, and it must never be able to
                 // delay the signal that keeps this node marked ready.
                 let usage = rt.usage().await;
-                let (ips, ready) = snap.lock().unwrap().clone();
+                let (ips, ready, rolled) = snap.lock().unwrap().clone();
                 let (hb, n) = (hb.clone(), node.clone());
                 tokio::task::spawn_blocking(move || {
                     hb(Beat {
@@ -1411,6 +1450,8 @@ pub async fn run(
                         sandbox_ips: ips,
                         ready,
                         usage,
+                        updated: rolled.updated,
+                        stale: rolled.stale,
                     })
                 });
             }
@@ -1473,12 +1514,18 @@ pub async fn run(
         )
         .await
         {
-            Ok(n) if n > 0 => tracing::info!(node = %node, actions = n, "reconciled"),
-            Ok(_) => {}
+            Ok(r) => {
+                if r.actions > 0 {
+                    tracing::info!(node = %node, actions = r.actions, "reconciled");
+                }
+                // Publish the latest snapshot for the heartbeat task. Only on success:
+                // a failed pass knows nothing new about which replicas are on which
+                // spec, and reporting an empty answer would read as "nothing is running
+                // the current spec" and stall (or restart) a roll.
+                *snapshot.lock().unwrap() = (ip.assignments(), hp.ready_list(), r);
+            }
             Err(e) => tracing::warn!("reconcile error: {e:#}"),
         }
-        // Publish the latest snapshot for the heartbeat task.
-        *snapshot.lock().unwrap() = (ip.assignments(), hp.ready_list());
     }
     tracing::info!(node = %node, "restoring node networking");
     ip.teardown();
@@ -1490,6 +1537,14 @@ pub async fn run(
 pub struct MockRuntime {
     running: std::sync::Mutex<Vec<Running>>,
     started: std::sync::Mutex<Vec<SandboxSpec>>,
+}
+
+impl MockRuntime {
+    /// Every sandbox ever started here, in order — including ones since stopped. What a
+    /// caller checks to tell "the replica is running" from "the replica was recreated".
+    pub fn started(&self) -> Vec<SandboxSpec> {
+        self.started.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -2745,24 +2800,12 @@ mod tests {
         node: &str,
         image: &str,
     ) {
-        place_app_img_mu(store, name, replicas, node, image, None).await
-    }
-
-    async fn place_app_img_mu(
-        store: &Arc<dyn Store>,
-        name: &str,
-        replicas: u32,
-        node: &str,
-        image: &str,
-        max_unavailable: Option<u32>,
-    ) {
         let placement: BTreeMap<String, String> = (0..replicas)
             .map(|i| (format!("{name}-{i}"), node.to_string()))
             .collect();
         let mut obj = Object::new("App", name).with_spec(&AppSpec {
             image: image.into(),
             replicas,
-            max_unavailable,
             ..Default::default()
         });
         obj.status = serde_json::json!({ "replicas": replicas, "placement": placement });
@@ -2775,12 +2818,28 @@ mod tests {
         }
     }
 
+    /// Stand in for the control plane's rolling-update decision: publish `status.rolling`,
+    /// the replicas an agent is authorized to recreate. The budget itself
+    /// (`max_unavailable` / `max_surge` / the canary gate) is computed cluster-wide by the
+    /// scheduler — see `fleet_server::scheduler` and the end-to-end rollout test in the
+    /// `fleet` crate. What these tests pin down is the agent's half: it recreates exactly
+    /// what it was authorized to, and nothing else.
+    async fn authorize_roll(
+        store: &Arc<dyn Store>,
+        app: &str,
+        replicas: impl IntoIterator<Item = String>,
+    ) {
+        let mut a = store.get("App", "default", app).await.unwrap();
+        a.status["rolling"] = serde_json::json!(replicas.into_iter().collect::<Vec<_>>());
+        store.update(a).await.unwrap();
+    }
+
     #[tokio::test]
-    async fn max_unavailable_rolls_multiple_replicas_at_once() {
+    async fn recreates_only_the_replicas_the_control_plane_authorized() {
         let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
         let rt = MockRuntime::default();
         ensure_node(&store, "node-a").await;
-        place_app_img_mu(&store, "web", 4, "node-a", "web:1", Some(2)).await;
+        place_app_img(&store, "web", 4, "node-a", "web:1").await;
 
         let mut ip = SandboxIp::new();
         let mut hp = health::Health::default();
@@ -2799,9 +2858,11 @@ mod tests {
         .unwrap();
         assert_eq!(rt.list().await.len(), 4);
 
-        // update image with max_unavailable=2 -> two replicas roll down together
-        place_app_img_mu(&store, "web", 4, "node-a", "web:2", Some(2)).await;
-        reconcile(
+        // A new image makes all four outdated, but only two are authorized: exactly those
+        // two go down, and the other two keep serving even though they are just as stale.
+        place_app_img(&store, "web", 4, "node-a", "web:2").await;
+        authorize_roll(&store, "web", ["web-1".to_string(), "web-3".to_string()]).await;
+        let r = reconcile(
             &store,
             &rt,
             "node-a",
@@ -2814,10 +2875,16 @@ mod tests {
         )
         .await
         .unwrap();
+        let still_up: BTreeSet<String> = rt.list().await.into_iter().map(|r| r.name).collect();
         assert_eq!(
-            rt.list().await.len(),
-            2,
-            "2 of 4 down at once (max_unavailable=2)"
+            still_up,
+            ["web-0".to_string(), "web-2".to_string()].into(),
+            "only the authorized replicas were recreated"
+        );
+        assert_eq!(
+            r.stale, still_up,
+            "and the ones left running are reported as outdated, so the control plane \
+             can authorize them next"
         );
     }
 
@@ -2854,10 +2921,12 @@ mod tests {
             3
         );
 
-        // update the image -> replicas roll one per reconcile (health-gated), never all-down
+        // Update the image, then roll it the way the control plane does with the default
+        // budget: authorize one outdated replica at a time. The App converges to web:2
+        // and never drops below 2 replicas on the way.
         place_app_img(&store, "web", 3, "node-a", "web:2").await;
         for _ in 0..8 {
-            reconcile(
+            let r = reconcile(
                 &store,
                 &rt,
                 "node-a",
@@ -2874,6 +2943,7 @@ mod tests {
                 rt.list().await.len() >= 2,
                 "at least 2 replicas stay up during the roll"
             );
+            authorize_roll(&store, "web", r.stale.into_iter().take(1)).await;
         }
         let imgs: Vec<String> = rt.list().await.into_iter().map(|r| r.image).collect();
         assert_eq!(imgs.len(), 3);
@@ -2943,7 +3013,7 @@ mod tests {
         // Converges over a couple of reconciles: stop the outdated replica one tick, recreate
         // it (with the new env) the next.
         for _ in 0..4 {
-            reconcile(
+            let r = reconcile(
                 &store,
                 &rt,
                 "node-a",
@@ -2956,6 +3026,7 @@ mod tests {
             )
             .await
             .unwrap();
+            authorize_roll(&store, "web", r.stale).await;
         }
         assert_eq!(rt.list().await.len(), 1, "replica back up after the roll");
         let started = rt.started.lock().unwrap();
@@ -3082,7 +3153,7 @@ mod tests {
         )
         .await;
         for _ in 0..4 {
-            reconcile(
+            let r = reconcile(
                 &store,
                 &rt,
                 "node-a",
@@ -3095,6 +3166,7 @@ mod tests {
             )
             .await
             .unwrap();
+            authorize_roll(&store, "web", r.stale).await;
         }
         assert_eq!(rt.list().await.len(), 1, "replica back up after the roll");
         let started = rt.started.lock().unwrap();
@@ -3203,7 +3275,8 @@ mod tests {
                 None,
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .actions,
             2
         );
         assert_eq!(
@@ -3219,7 +3292,8 @@ mod tests {
                 None,
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .actions,
             0
         );
     }
