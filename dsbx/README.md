@@ -68,15 +68,83 @@ State lives under `$DSBX_ROOT` (default `~/.dsbx/<id>/`).
 ## What it can and can't do
 
 **Enforced (Seatbelt + public APIs):** filesystem-write / exec confinement;
-network — all, **per-port** (`network_ports`), or denied; **per-sandbox bind address**
-(`DSBX_BIND_IP` — an injected dylib rewrites `bind(0.0.0.0)` to a given IP, so many
-co-located sandboxes share standard ports without collision); read blocking
+network — all, **per-port** (`network_ports`), or denied; read blocking
 (`--allow-ro`/`--allow-rw` declare the allowed set; `deny_read` narrows further);
 **GPU/Metal** access (`allow_gpu`, e.g. for MLX); **process-visibility isolation**
 (`hide_processes`); private per-sandbox `$TMPDIR` (`private_tmp`); a hardened
 `strict` bundle (hide_processes + no mach-lookup); leak-free UID/GID drop; hard
 rlimits (CPU-sec, FDs, stack, nproc, fsize); tree-wide memory + CPU% caps
 (live-updatable); background QoS; clean no-orphan teardown.
+
+**Declare an allowed set, or reads are open — and that is load-bearing.** Without
+`--allow-ro`/`--allow-rw` a sandbox can read anything the launching user can. Measured, so
+it is worth stating concretely rather than as a footnote: an unconfined sandbox read the
+operator's `~/.fleet/config.toml`, `0600` and all — file modes stop another *user*, not a
+sandbox running as the same one. Whatever credentials that user holds, the workload holds
+too. Declaring an allowed set closes it (everything outside is denied), `deny_read` narrows
+a specific path, and a per-sandbox `uid` closes it independently. `keg` always passes an
+allowed set, so images run under it are confined; a bare `dsbx run` is only as confined as
+you made it.
+
+**Privilege drop and where things live.** With `isolation.uid` set, dsbx chowns the private
+`$TMPDIR` to that uid before dropping, and stages the injected dylib somewhere the uid can
+reach. The second part is not incidental: when dsbx runs as root, root's *own* directories
+(`/var/root` is `0750`, `$TMPDIR` is `0700`) are not traversable by anyone else, so a
+dropped-uid sandbox cannot read a file inside one however that file is owned — and a dylib
+it can't read is skipped by dyld **silently**, unpinning the bind address with no error
+anywhere. As root, dsbx therefore keeps both under `/var/db/dsbx/`, root-owned and
+search-traversable. Anything *else* you hand a dropped-uid sandbox has to clear the same
+bar, on both counts.
+
+**The per-sandbox bind address** (`DSBX_BIND_IP`) has two halves, and only one of them is a
+boundary.
+
+*Compatibility:* an injected dylib rewrites a *wildcard* `bind()` to the given IP — both
+`0.0.0.0` and `[::]`, since macOS sockets are dual-stack by default and a `[::]` socket would
+otherwise take the port on every address on the machine — so many co-located sandboxes share
+standard ports without collision. Cooperative by nature: it only redirects a wildcard, and a
+process that names an address, or never loads the dylib, is unaffected.
+
+*Enforcement:* `listen_ports`. Set it (even to an empty list) and dsbx binds each declared
+port on the sandbox's own address **before** applying the profile, hands the sockets over,
+and the profile then denies the process **every** IP bind — its own ports included, declared
+or not, on any address. Because Seatbelt checks in the kernel, that holds against a raw
+`syscall`, a cleared environment, or a re-exec that sheds the dylib. Read it as exactly what
+it says — no `bind` — not as "cannot take a port": `connectx` is a second route and is
+covered under *The limit of it* below.
+
+Why all binds rather than a list of ports: Seatbelt's `network-bind` filter accepts only `*`
+or `localhost` as a host — and `localhost` means *any* address the machine holds (it permits
+binding the LAN address), so **no rule can say "your own address only"**. Denying named
+ports would leave every other one free to claim on a neighbour's address. Removing the
+operation is the only thing that actually says it, and the sandbox never needed it.
+
+Unix sockets are exempt: a blanket deny takes `AF_UNIX` with it, and where a unix socket may
+exist is already decided by the write rules. Outbound is untouched — the interposer pins a
+source with `connectx` and `IP_PKTINFO`, neither of which binds.
+
+Costs, in exchange: socket options set before `bind` are lost, `SO_REUSEPORT` multi-acceptor
+apps collapse onto one socket, and a workload must **declare** every port it listens on — an
+undeclared one now fails closed instead of quietly landing on a wildcard.
+
+**The limit of it, measured:** `bind()` is not the only way to take a port. `connectx` takes
+a source *port* and Seatbelt classes it as `network-outbound`, so the bind deny never sees
+it — a workload can claim an unheld **UDP** port that way and then receive datagrams sent to
+it on any local address. It is UDP only (`listen()` on such a socket returns EINVAL), and it
+fails with `EADDRINUSE` against a port something already holds — which is exactly why
+`listen_ports` pre-binds each declared port in *both* socket types. So declared ports are
+safe and the residual is UDP on undeclared ones. Denying `network-outbound` closes it
+outright for a sandbox that needs no network.
+
+The same dylib pins a sandbox's **outbound** source address (`DSBX_BIND_NET`, a CIDR):
+traffic to a destination inside that range is sourced from `DSBX_BIND_IP` rather than
+whatever the route would pick, so the sandbox's traffic carries its own identity where an
+orchestrator's policy can match on it. `connect`, `sendto` and `sendmsg` alike — a datagram
+socket often never connects, and covering only `connect` would leave that traffic anonymous.
+Deliberately scoped — pinning a source outside that range would put an address with no
+return path on the wire and break egress. Cooperative like the bind rewrite, and for the
+same reason; a caller that needs the source to be *trustworthy* can enforce it from outside
+with pf, which matches on the uid `isolation.uid` assigns and a workload cannot change.
 
 **Not possible on macOS:** true namespaces (no private PID/mount/net view — but
 `hide_processes` blocks process *visibility*, the closest approximation); hard

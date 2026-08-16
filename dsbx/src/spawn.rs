@@ -12,13 +12,127 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// A socket dsbx bound on the sandbox's own address before confining it.
+struct PreBound {
+    fd: i32,
+    port: u16,
+    /// `s` for SOCK_STREAM, `d` for SOCK_DGRAM — the process gets whichever matches the
+    /// socket it tried to bind.
+    tag: char,
+}
+
+/// Bind `ports` on `ip` and keep the sockets, so the sandbox never performs the bind itself.
+///
+/// This is the enforced half of the per-sandbox address. The interposer's rewrite is
+/// cooperative — it only redirects a *wildcard*, and an app that names a neighbour's address,
+/// or reaches the kernel without the injected dylib, sidesteps it. Binding here instead moves
+/// the decision out of the process entirely: it is made before the profile is applied, by
+/// code the workload does not run, and the profile then denies the process *every* IP bind
+/// (`Isolation::listen_ports`) so the only way to listen is the socket we hand over.
+///
+/// Both socket types per port, because the port has to be taken in both or the one left over
+/// is still free for a neighbour to claim.
+///
+/// Best-effort per port: a port already held (by a neighbour that got there first, or a host
+/// daemon) is skipped rather than fatal, and the sandbox simply has no socket for it. It then
+/// fails closed — the profile denies the port, so its own bind returns EPERM.
+fn prebind(ip: &str, ports: &[u16]) -> Vec<PreBound> {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let Ok(addr): Result<Ipv4Addr, _> = ip.parse() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &port in ports {
+        if port == 0 {
+            continue;
+        }
+        for (ty, tag) in [(libc::SOCK_STREAM, 's'), (libc::SOCK_DGRAM, 'd')] {
+            let sa = SocketAddrV4::new(addr, port);
+            let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+            raw.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            raw.sin_family = libc::AF_INET as u8;
+            raw.sin_port = sa.port().to_be();
+            raw.sin_addr.s_addr = u32::from_ne_bytes(addr.octets());
+            unsafe {
+                let fd = libc::socket(libc::AF_INET, ty, 0);
+                if fd < 0 {
+                    continue;
+                }
+                // Two jobs, and the second is easy to miss when this looks like boilerplate.
+                //
+                // 1. A listener whose previous connections are still in TIME_WAIT cannot
+                //    rebind without it, so a restart would fail on a port it owns.
+                // 2. It is what stops a co-located workload **denying this port** to us.
+                //    Anything on the machine can hold `0.0.0.0:<port>`, and on BSD a plain
+                //    bind of `<addr>:<port>` then loses with EADDRINUSE — which, since a
+                //    port we cannot reserve is refused outright, would let one workload
+                //    keep every future neighbour off that port for good. With this flag the
+                //    specific-address reservation wins regardless (measured, both ways).
+                //
+                // Removing it as a tidy-up would hand out that denial-of-service silently;
+                // `a_wildcard_squatter_cannot_deny_a_sandbox_its_declared_port` fails if
+                // anyone does (verified by removing it).
+                let one: libc::c_int = 1;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    &one as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                if libc::bind(
+                    fd,
+                    &raw as *const libc::sockaddr_in as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ) != 0
+                {
+                    libc::close(fd);
+                    continue;
+                }
+                // Must survive the exec — this fd IS the grant.
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
+                out.push(PreBound { fd, port, tag });
+            }
+        }
+    }
+    out
+}
+
+/// `DSBX_LISTEN_FDS` — what the interposer reads to find the socket for a port.
+/// `<port>:<s|d>:<fd>` entries, comma-separated.
+fn listen_fds_env(pre: &[PreBound]) -> String {
+    pre.iter()
+        .map(|p| format!("{}:{}:{}", p.port, p.tag, p.fd))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The sandbox's own address, as the launcher declared it in `env`.
+fn bind_ip(env: &[String]) -> Option<String> {
+    env.iter()
+        .find_map(|kv| kv.strip_prefix("DSBX_BIND_IP="))
+        .map(str::to_string)
+}
+
 /// If `private_tmp` is set, create a fresh temp dir, point $TMPDIR at it, and add
 /// it to the allowed set. Host /tmp stays write-denied (deny-by-default), so the
 /// sandbox gets an isolated, non-colliding temp.
 fn with_private_tmp(iso: &Isolation) -> Isolation {
     let mut iso = iso.clone();
     if iso.private_tmp {
-        if let Ok(dir) = make_private_tmp_dir() {
+        if let Ok(dir) = make_private_tmp_dir_in(&private_tmp_base(iso.uid.is_some())) {
+            // Hand it to the uid the sandbox is about to become. The dir is created 0700 by
+            // whoever is launching — root, typically — so without this the sandbox drops
+            // privileges and finds its own $TMPDIR unwritable. Almost every workload writes
+            // a temp file, so that failure is broad and its cause is not obvious from the
+            // error. Chown before the drop, because after `setuid` we could not.
+            if let Some(uid) = iso.uid {
+                let gid = crate::spawn::effective_gid(Some(uid), iso.gid);
+                let _ = std::os::unix::fs::chown(&dir, Some(uid), gid);
+            }
             std::env::set_var("TMPDIR", &dir);
             // The runtime owns this dir, so it must be part of what the sandbox may touch.
             // Which bucket depends on the launcher's declared set — checked BEFORE we push,
@@ -46,10 +160,31 @@ fn with_private_tmp(iso: &Isolation) -> Isolation {
 /// `create_dir_all`) fails with `AlreadyExists` if the final component exists at all —
 /// symlink included — so a squatted path is rejected rather than followed; we retry with a
 /// fresh, less predictable name. Mode `0700` keeps it owner-only.
-fn make_private_tmp_dir() -> std::io::Result<PathBuf> {
+/// Base directory for private temp dirs.
+///
+/// `std::env::temp_dir()` is the caller's *per-user* temp (`/var/folders/…/T`), mode `0700`
+/// — so as root it is a directory only root can traverse. A sandbox that drops to its own
+/// uid could not reach its own `$TMPDIR` there however the dir itself is owned, and since
+/// nearly every workload writes a temp file, that failure is broad and its cause is not
+/// obvious from the error. When a uid drop is in play, use a traversable system base.
+fn private_tmp_base(dropping_privs: bool) -> PathBuf {
+    if dropping_privs && unsafe { libc::geteuid() } == 0 {
+        let base = PathBuf::from("/var/db/dsbx/tmp");
+        if std::fs::create_dir_all(&base).is_ok() {
+            use std::os::unix::fs::PermissionsExt;
+            // Search-only for others: they must be able to traverse to their own dir, not
+            // list or touch anyone else's. Each sandbox's dir below stays 0700 + its uid.
+            let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o711));
+            return base;
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn make_private_tmp_dir_in(base: &std::path::Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     static N: AtomicU32 = AtomicU32::new(0);
-    let base = std::env::temp_dir();
+    let base = base.to_path_buf();
     for _ in 0..64 {
         let n = N.fetch_add(1, Ordering::SeqCst);
         let nanos = std::time::SystemTime::now()
@@ -146,6 +281,15 @@ pub fn spawn(policy: &Policy) -> Result<i32> {
             std::env::set_var(k, v);
         }
     }
+    // Take the sandbox's declared ports on its own address while we still can — before the
+    // profile below denies them. The process is handed these sockets and never binds itself.
+    let pre = match (bind_ip(&policy.env), &iso.listen_ports) {
+        (Some(ip), Some(ports)) => prebind(&ip, ports),
+        _ => Vec::new(),
+    };
+    if !pre.is_empty() {
+        std::env::set_var("DSBX_LISTEN_FDS", listen_fds_env(&pre));
+    }
     // If the sandbox requested a per-sandbox bind IP, inject the bind() interposer
     // so its processes bind that IP instead of the wildcard (co-location without
     // port collisions). No-op unless DSBX_BIND_IP is set.
@@ -179,6 +323,11 @@ pub fn spawn(policy: &Policy) -> Result<i32> {
         // ---- parent ---- Set the child's pgid here too (race-free idiom: both
         // sides call setpgid; whichever wins, the group exists before we signal).
         unsafe { libc::setpgid(pid, pid) };
+        // Let go of the pre-bound sockets: the child owns them now. Holding a copy would
+        // keep the port bound after the sandbox exits, so the next run could not take it.
+        for p in &pre {
+            unsafe { libc::close(p.fd) };
+        }
     }
     if pid == 0 {
         // ---- child ----
@@ -430,8 +579,9 @@ mod tests {
     #[test]
     fn private_tmp_dir_is_unique_exclusive_and_owner_only() {
         use std::os::unix::fs::PermissionsExt;
-        let a = make_private_tmp_dir().unwrap();
-        let b = make_private_tmp_dir().unwrap();
+        let base = private_tmp_base(false);
+        let a = make_private_tmp_dir_in(&base).unwrap();
+        let b = make_private_tmp_dir_in(&base).unwrap();
         assert_ne!(a, b, "each call must produce a distinct dir");
         assert!(a.is_dir() && b.is_dir());
         // 0700: not group/other-accessible.
@@ -439,6 +589,26 @@ mod tests {
         assert_eq!(mode, 0o700, "private tmp must be owner-only, got {mode:o}");
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Without a uid drop the per-user temp is right — but a sandbox that becomes another
+    /// uid cannot traverse it, since `/var/folders/…/T` is mode 0700. Getting this wrong
+    /// costs every workload its `$TMPDIR`, with an error that points nowhere near the cause.
+    #[test]
+    fn a_privilege_dropping_sandbox_gets_a_traversable_tmp_base() {
+        assert_eq!(
+            private_tmp_base(false),
+            std::env::temp_dir(),
+            "no uid drop -> the caller's own temp dir is correct"
+        );
+        // As root with a uid drop it must move off the per-user temp; unprivileged (the
+        // case in CI) there is nothing to drop to, so it correctly stays put.
+        let dropping = private_tmp_base(true);
+        if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(dropping, std::path::Path::new("/var/db/dsbx/tmp"));
+        } else {
+            assert_eq!(dropping, std::env::temp_dir());
+        }
     }
 
     #[test]

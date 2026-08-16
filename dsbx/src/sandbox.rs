@@ -158,6 +158,52 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
         ));
     }
 
+    // --- the runtime's own control plane ---
+    // A sandbox may never dial a socket under the state root. The supervisor listens there
+    // on `control.sock`, and that socket execs caller-supplied argv with caller-supplied
+    // stdio inside the sandbox group — reaching it is code execution, in *another* sandbox.
+    //
+    // Unconditional, and after every grant above, because the two gates that look like they
+    // cover this do not. The state directory is `0700`, which stops a *different* user and
+    // nothing else. `control.rs` checks the peer's uid with `getpeereid`, which refuses a
+    // different uid — but sandboxes launched without a per-sandbox uid all run as the
+    // launcher's, so they pass it. Measured before this rule existed: an unconfined sandbox
+    // connected to another sandbox's control socket; a confined one was already refused,
+    // because a unix socket is reached by a *network* rule and confinement denies those
+    // outright. This closes the unconfined case, which is plain `dsbx run` with no declared
+    // allowed set.
+    //
+    // Nothing legitimate is lost: `dsbx exec` runs the CLI *outside* the sandbox, so it
+    // never crosses this rule.
+    p.push_str(&format!(
+        "(deny network-outbound (remote unix-socket (subpath {})))\n",
+        sbpl_str(&canonical(&crate::state::root()))
+    ));
+
+    // --- listening ---
+    // When the launcher manages this sandbox's listening, take the bind operation away
+    // entirely. Not a list of ports: EVERY IP bind. Seatbelt cannot filter a bind by
+    // address — `local ip` accepts only `*` or `localhost`, and `localhost` turns out to
+    // mean any address the machine holds (measured: it permits binding the LAN address) —
+    // so there is no rule that says "your own address only". Removing the operation is the
+    // only thing that does, and it is also the simplest: the sandbox's own ports arrive as
+    // already-bound sockets (`spawn::prebind`), so it never needed to bind.
+    //
+    // Denying only *known* ports would leave every other one free for a sandbox to claim on
+    // a neighbour's address, which is the hole this closes.
+    //
+    // Emitted after the network grants above so it outranks them: last match wins.
+    //
+    // Unix sockets are exempt. A bound unix socket is a filesystem object and the write
+    // rules already decide where one may exist (verified: a bind outside the writable set is
+    // refused), so including them would break ordinary IPC while protecting nothing. Nothing
+    // else needs an exception — the interposer pins outbound sources with `connectx` and
+    // `IP_PKTINFO`, neither of which binds.
+    if iso.listen_ports.is_some() {
+        p.push_str("(deny network-bind)\n");
+        p.push_str("(allow network-bind (local unix-socket))\n");
+    }
+
     // --- GPU (Metal) ---
     // Metal opens the GPU via IOKit; our deny-default blocks it ("No Metal device
     // available"). Allow just the GPU + IOSurface user-client classes — not all of
@@ -430,6 +476,114 @@ mod tests {
         assert!(!p.contains("(allow network*)"));
         assert!(p.contains("(allow network-outbound (remote tcp \"*:443\"))"));
         assert!(p.contains("mDNSResponder"));
+    }
+
+    /// A managed sandbox may not bind **anything** — not a list of ports, the operation.
+    ///
+    /// Denying only the ports someone declared would leave every other one free to claim on
+    /// a neighbour's address, and no rule can say "your own address only": SBPL's `local ip`
+    /// host is `*` or `localhost`, and `localhost` matches any address the machine holds.
+    /// The deny must also follow the network grant, since SBPL is last-match-wins — emitted
+    /// before `(allow network*)` it would do nothing whatsoever.
+    #[test]
+    fn a_managed_sandbox_cannot_bind_at_all() {
+        let iso = Isolation {
+            allow_network: true,
+            listen_ports: Some(vec![8080]),
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(p.contains("(deny network-bind)"), "{p}");
+        // Not per-port: its OWN declared port must not be re-allowed either. It arrives as
+        // an already-bound socket, and re-allowing it would hand a neighbour the same key.
+        assert!(!p.contains("\"*:8080\""), "{p}");
+        let grant = p.find("(allow network*)").expect("network grant");
+        let deny = p.find("(deny network-bind)").expect("bind deny");
+        assert!(deny > grant, "the deny must come after the grant:\n{p}");
+    }
+
+    /// Unix sockets survive the deny. A blanket `network-bind` deny takes `AF_UNIX` with it
+    /// (measured), which would break ordinary IPC while protecting nothing — where a unix
+    /// socket may exist is already decided by the write rules.
+    #[test]
+    fn unix_sockets_survive_the_bind_deny() {
+        let iso = Isolation {
+            allow_network: true,
+            listen_ports: Some(vec![8080]),
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        let deny = p.find("(deny network-bind)").expect("bind deny");
+        let unix = p
+            .find("(allow network-bind (local unix-socket))")
+            .expect("unix carve-out");
+        assert!(unix > deny, "the carve-out must follow the deny:\n{p}");
+    }
+
+    /// `Some([])` is not the same as `None`: a sandbox that listens on nothing still must
+    /// not be able to bind a neighbour's port.
+    #[test]
+    fn managing_zero_ports_still_denies_every_bind() {
+        let iso = Isolation {
+            allow_network: true,
+            listen_ports: Some(Vec::new()),
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(p.contains("(deny network-bind)"), "{p}");
+    }
+
+    /// Unmanaged means untouched. Without a launcher pre-binding its ports a sandbox has no
+    /// other way to listen, so emitting the deny here would leave it unable to serve at all.
+    #[test]
+    fn an_unmanaged_sandbox_keeps_its_binds() {
+        let iso = Isolation {
+            allow_network: true,
+            ..Default::default()
+        };
+        let p = build_profile(&iso, Path::new("/bin/echo"));
+        assert!(!p.contains("(deny network-bind"), "{p}");
+    }
+
+    /// **The runtime's own control socket is off-limits, always.**
+    ///
+    /// `control.sock` execs caller-supplied argv inside the sandbox group, so reaching it is
+    /// code execution in another sandbox. Neither gate that looks like it covers this
+    /// actually does: the state dir is `0700` (stops a different *user*), and the peer-uid
+    /// check refuses a different *uid* — but sandboxes without a per-sandbox uid all run as
+    /// the launcher's and pass it. Measured: before this rule an unconfined sandbox
+    /// connected to another's control socket.
+    ///
+    /// Unconditional on purpose. A confined sandbox was already covered by the blanket
+    /// unix-socket deny; the exposure was the unconfined case, so a rule that only appears
+    /// when confined would protect exactly the sandboxes that never needed it.
+    #[test]
+    fn the_control_socket_is_denied_in_every_configuration() {
+        for iso in [
+            Isolation {
+                allow_network: true,
+                ..Default::default()
+            },
+            Isolation::default(),
+            Isolation {
+                network_ports: vec![443],
+                ..Default::default()
+            },
+        ] {
+            let p = build_profile(&iso, Path::new("/bin/echo"));
+            let root = canonical(&crate::state::root());
+            let rule = format!(
+                "(deny network-outbound (remote unix-socket (subpath {})))",
+                sbpl_str(&root)
+            );
+            assert!(p.contains(&rule), "missing the control-socket deny:\n{p}");
+            // Last match wins, so a grant emitted after it would undo it.
+            let deny = p.find(&rule).unwrap();
+            assert!(
+                p[deny..].find("(allow network-outbound").is_none(),
+                "a network-outbound grant follows the control-socket deny and cancels it:\n{p}"
+            );
+        }
     }
 
     /// THE security model: a policy file cannot widen its own sandbox. Whatever it

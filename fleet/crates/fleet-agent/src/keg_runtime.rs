@@ -153,9 +153,11 @@ impl Runtime for KegRuntime {
                 mounts: s.mounts.clone(),
                 mounts_ro: s.mounts_ro.clone(),
                 uid: s.uid,
+                gid: s.gid,
                 gpu: s.gpu,
                 memory: s.memory,
                 cpus: s.cpus,
+                listen_ports: s.listen_ports.clone(),
                 ..Default::default()
             };
             // start() only runs for a replica that isn't already alive. Restart in place from

@@ -1,10 +1,16 @@
 # Lock down who can reach whom (Layer 3 policy).
 #
-# By default any sandbox can reach any other. A NetworkPolicy names a `target` App and the
-# `allow_from` Apps allowed to open new connections to it — the target becomes default-deny
-# for everyone else (enforced as pf rules between the sandboxes' overlay IPs on each node).
+# By default any sandbox can reach any other. A NetworkPolicy names a `target` App and
+# either or both of two allow-lists, enforced as pf rules between the sandboxes' overlay IPs
+# on each node. Both cover TCP and UDP; each is default-deny when present.
 #
-# Here: only `api` may reach `db`; `web` (and anything else) is denied.
+#   allow_from: who may open connections TO the target
+#   allow_to:   who the target may open connections to, WITHIN the cluster
+#               (egress to anything outside the overlay is untouched — that is a dsbx
+#                concern, and scoping it here keeps a policy from severing image pulls)
+#
+# Here: only `api` may reach `db`; `web` (and anything else) is denied. And `api` may only
+# call `db` — so a compromised `api` cannot turn around and reach `web`.
 ---
 kind: App
 metadata: { name: db }
@@ -24,3 +30,10 @@ spec:
   target: db
   allow_from: [api]         # only api -> db; web -> db is denied
                             # (allow_from: [] would deny ALL inbound to db)
+---
+kind: NetworkPolicy
+metadata: { name: api-egress }
+spec:
+  target: api
+  allow_to: [db]            # api may call db, and nothing else in the cluster
+                            # (its own inbound stays open — no allow_from here)

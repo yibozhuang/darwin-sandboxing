@@ -114,7 +114,14 @@ impl Service {
             strict: self.strict,
             show_procs: false,
             restart: self.restart.clone(),
+            // compose runs as the invoking user; per-sandbox uids are an orchestrator
+            // concern, and nothing here hands out the addresses one would be derived from.
             uid: None,
+            gid: None,
+            // Unmanaged: reserving ports only means something once each sandbox has its own
+            // address. Here they share the host's, so declaring this managed would deny
+            // every bind and stop the services from listening at all.
+            listen_ports: None,
         }
     }
 }

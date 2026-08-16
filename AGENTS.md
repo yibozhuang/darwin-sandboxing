@@ -165,6 +165,28 @@ pf enforcement (the networking examples note where).
   root launchd daemon needs no keychain access at all (verified as root). The SEP is a single
   coprocessor: P-256 ECDH is **4.4ms and does not parallelize** (8 threads = same throughput,
   ~228 ops/s), so treat it as a serialized per-machine resource. See `fleet/docs/secrets.md`.
+- **macOS sockets are dual-stack by default** (`net.inet6.ip6.v6only = 0`), so a socket bound
+  to `[::]` also receives IPv4 on *every* address on the machine. Go's
+  `net.Listen("tcp", ":p")` and Node's `server.listen(p)` both do exactly that, so anything
+  reasoning about "which address is this bound to" must handle the IPv6 wildcard or it has
+  handled nothing. Pin a dual-stack wildcard with the v4-mapped form (`::ffff:a.b.c.d`).
+  Darwin's `AF_INET6` is **30**, not Linux's 10.
+- **Seatbelt cannot restrict *which address* a socket binds** — its `network-bind` filter takes
+  only `*` or `localhost` as a host, and `localhost` means *any* address the machine holds
+  (measured: it permits binding the LAN address), so it is useless as a restriction. **Ports
+  it can restrict** — but per-port denies don't enforce anything, since any port left off is
+  still claimable on a neighbour's address. So the bind is removed instead: pre-bind the
+  declared ports before applying the profile, hand the sockets over, and emit a blanket
+  `(deny network-bind)`. Re-allow `(local unix-socket)` — the blanket form takes `AF_UNIX`
+  with it, and write rules already bound where a unix socket may exist. The dylib rewrite is
+  still cooperative and is compatibility only; don't describe it as isolation. Measured
+  limits behind these choices: `*:0` is rejected outright and port ranges don't parse, and a
+  profile stops compiling between 4096 and 8192 port filters (~230 ms at 4096).
+- **A source address can be set without `bind()`** — `connectx` (`sae_srcaddr`) for connect,
+  an `IP_PKTINFO` cmsg for datagrams. Both work under a blanket `network-bind` deny, where
+  `bind` returns EPERM; that is what makes the deny above affordable. A datagram pinned by
+  cmsg leaves the socket unbound, so `getsockname` reports `0.0.0.0` — measure a pinned
+  source at a *receiver*, never with `getsockname`.
 - A **unix socket is reached by a *network* rule, not a file rule**: a sandbox that can
   neither stat nor list a socket path can still `connect()` to it, so blanket network
   access would reach every daemon socket on the host. dsbx brings sockets under the same

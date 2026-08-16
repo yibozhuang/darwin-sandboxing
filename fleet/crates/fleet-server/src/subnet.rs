@@ -8,6 +8,15 @@ use fleet_api::Store;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// The whole overlay range every node's `/24` comes out of.
+///
+/// Named once here because it is also a *scope*: the agent hands it to each sandbox as
+/// `DSBX_BIND_NET`, and the bind interposer pins a connection's source address to the
+/// sandbox's own IP only for destinations inside it — so a sandbox's cluster traffic
+/// carries its identity while its egress to the internet keeps the node's address and
+/// still works. A second spelling of this constant would silently mis-scope that.
+pub const OVERLAY_CIDR: &str = "100.64.0.0/10";
+
 /// The `i`-th `/24` inside `100.64.0.0/10`: second octet 64..127, third 0..255.
 fn subnet_for(index: u32) -> String {
     let b = 64 + (index / 256) as u8;

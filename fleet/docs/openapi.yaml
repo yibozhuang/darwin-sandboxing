@@ -148,6 +148,14 @@ components:
 
         `replicas` is desired, `scheduledReplicas` is what the scheduler placed, and `readyReplicas` is what the agents actually report running and passing their health check. The last two differ whenever a replica is placed but cannot start (bad image, crash loop) — which is exactly the case an operator needs to see.
       properties:
+        addresses:
+          additionalProperties:
+            type: string
+          description: |-
+            replica name -> the sandbox's overlay IP, as its node reported it.
+
+            Injected on read from in-memory liveness and **never stored**, like `usage`. This is the App's *identity on the network*, and it is published because policy needs it: `NetworkPolicy` compiles to firewall rules between addresses, and deriving those addresses from Service endpoints instead — the obvious shortcut, since Services already carry them — quietly makes policy mean something else. Endpoints exist only for Apps that publish `ports`, and they are gated on readiness, so an App with no ports could be named in a policy and silently match nothing, and a source App whose replicas went briefly unready would lose its grants mid-flight.
+          type: object
         placement:
           additionalProperties:
             type: string
@@ -309,12 +317,28 @@ components:
       - name
       type: object
     NetworkPolicySpec:
-      description: 'A NetworkPolicy: which Apps may reach `target`. A target named by any policy is default-deny inbound — only the `allow_from` Apps'' sandboxes may connect. Apps with no policy stay open (default allow).'
+      description: |-
+        A NetworkPolicy: who may reach `target`, and who `target` may reach. Both directions cover **TCP and UDP**. Apps with no policy stay open (default allow).
+
+        The two lists are independent, and each one's *presence* is what switches its direction to default-deny:
+
+        * `allow_from` — only these Apps' sandboxes may open a connection to the target. * `allow_to` — the target may only open connections to these Apps, **within the cluster**. Egress to anything outside the overlay range (the internet, a database on the corporate network) is untouched; what a sandbox may reach off-cluster is a `dsbx` question (`allow_network` / `network_ports`), not an orchestration one. Scoping it this way is also what stops an egress policy from quietly breaking image pulls and DNS.
+
+        A policy naming **neither** list denies all inbound — the lock-down idiom that a bare `target:` has always meant. Spelling that rule out because it is the one place the "presence switches the direction on" reading needs a tie-breaker.
+
+        A port published by an `Ingress` stays reachable regardless: exposing a port to the outside world is itself a grant, and a policy that silently took an App off its own Ingress would be a trap. Every other port of the App stays behind the deny.
       properties:
         allow_from:
-          description: Apps allowed to reach the target (empty = deny all inbound to the target).
+          description: Apps allowed to reach the target. Present (even empty) = default-deny inbound; empty specifically = deny all inbound.
           items:
             type: string
+          nullable: true
+          type: array
+        allow_to:
+          description: Apps the target may reach inside the cluster. Present (even empty) = default-deny cluster egress; empty specifically = the target may not open a connection to any sandbox at all.
+          items:
+            type: string
+          nullable: true
           type: array
         target:
           description: The App this policy protects.

@@ -24,6 +24,17 @@
 //! (`fleet server --agent`) — the same OS process as the control plane it's "reporting
 //! to", reachable only on loopback, with no network hop and therefore no trust boundary
 //! for per-node identity to protect.
+//!
+//! **"Loopback" bounds who can reach this from another machine, not who can reach it from
+//! this one.** A sandbox runs on the node, so it reaches loopback like any other local
+//! process — measured, and not restricted by anything else in the stack: `NetworkPolicy` is
+//! scoped to the overlay range, so a loopback destination falls outside it entirely. On a
+//! real node that costs nothing, because [`require_cp_identity`] refuses a caller without
+//! the control plane's certificate and a sandbox has none (pinned by
+//! `requires_the_control_planes_identity_over_mtls_for_logs_and_exec`). In the `tls: None`
+//! dev agent there is no such gate, so any workload it runs can call `/exec/:name` on any
+//! sandbox on the box. That is a reason to keep the dev agent for development, not a
+//! property of it worth relying on.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

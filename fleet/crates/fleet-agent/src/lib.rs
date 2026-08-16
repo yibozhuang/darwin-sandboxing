@@ -52,14 +52,26 @@ pub struct SandboxSpec {
     pub mounts: Vec<String>,
     /// Host paths shared read-only (a `hostPath` mount with `readOnly: true`).
     pub mounts_ro: Vec<String>,
-    /// Dedicated uid for network isolation (assigned when the App is on a Network).
+    /// Dedicated uid, derived from the sandbox's address — the identity pf enforces on.
     pub uid: Option<u32>,
+    /// The group every sandbox shares (`keg::runtime::SANDBOX_GID`). Unique uid so each
+    /// sandbox is a distinct thing to police; common gid so a deliberately *shared*
+    /// resource — the on-host asset cache — stays writable by all of them.
+    pub gid: Option<u32>,
     /// Allow GPU (Metal) access — from `AppSpec.resources.gpu`.
     pub gpu: bool,
     /// Hard memory cap in bytes (`setrlimit`), from `AppSpec.resources.memory`.
     pub memory: Option<u64>,
     /// CPU cap as a percent of one core (e.g. 0.5 cores -> 50), from `AppSpec.resources.cpu`.
     pub cpus: Option<u32>,
+    /// The App's declared ports (`AppSpec.ports`), or `None` where there is nothing to
+    /// enforce with (no per-sandbox address, i.e. no root).
+    ///
+    /// `Some` also means "deny this sandbox every other bind": dsbx binds these on the
+    /// sandbox's own address before confining it and hands the sockets over, so the workload
+    /// never performs a bind and cannot take a co-located neighbour's port on the
+    /// neighbour's address — whether or not that port was ever declared.
+    pub listen_ports: Option<Vec<u16>>,
 }
 
 impl SandboxSpec {
@@ -101,6 +113,19 @@ impl SandboxSpec {
         let _ = writeln!(canon, "gpu\t{}", self.gpu);
         let _ = writeln!(canon, "memory\t{:?}", self.memory);
         let _ = writeln!(canon, "cpus\t{:?}", self.cpus);
+        // Changing the App's ports changes which sockets get pre-bound, so the replica has
+        // to be recreated. The `managed` marker distinguishes "listens on nothing, binds
+        // nothing" from "unmanaged" — different profiles, so they must not hash alike —
+        // while `None` writes nothing at all, keeping the digest of every port-less App
+        // exactly what it was before any of this existed.
+        if let Some(ports) = &self.listen_ports {
+            let _ = writeln!(canon, "listen-managed");
+            let mut listen = ports.clone();
+            listen.sort_unstable();
+            for p in listen {
+                let _ = writeln!(canon, "listen\t{p}");
+            }
+        }
         format!("{:016x}", fnv1a64(canon.as_bytes()))
     }
 }
@@ -514,6 +539,17 @@ fn gc_marked_dir(
 /// a DER certificate, a keytab, or a raw key — and a UTF-8 hop here would reject exactly
 /// those while quietly accepting PEM, so the limit would go unnoticed until someone stored
 /// something binary.
+/// Hand a directory to the sandbox's own uid. A no-op when there is no dedicated uid (no
+/// root, so no per-sandbox networking and nothing to hand over) or when the chown fails —
+/// best-effort, because a volume that can't be chowned is still better mounted than not.
+fn chown_to(dir: &std::path::Path, uid: Option<u32>) {
+    if let Some(u) = uid {
+        if let Err(e) = std::os::unix::fs::chown(dir, Some(u), None) {
+            tracing::warn!(path = %dir.display(), uid = u, "could not chown volume: {e}");
+        }
+    }
+}
+
 fn project_files(
     dir: &std::path::Path,
     data: &BTreeMap<String, Vec<u8>>,
@@ -862,6 +898,53 @@ pub async fn reconcile(
         }
     }
 
+    // Give each sandbox its own IP from the node's subnet, and with it a dedicated uid
+    // (`sandbox_ip::uid_for`) — the interposer binds that IP, and pf enforces it.
+    //
+    // Resolved BEFORE the per-replica work below, not after, because the uid decides who
+    // owns a replica's volume directories and projected files. Assigning it afterwards
+    // would leave every one of them owned by root and unwritable by the sandbox that is
+    // supposed to own them.
+    let node_obj = store.get("Node", "default", node).await.ok();
+    let subnet = node_obj.as_ref().and_then(|n| {
+        n.status
+            .get("subnet")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    });
+    // The overlay's own UDP port, taken from the endpoint it publishes for peers. Read
+    // rather than assumed because it is ephemeral (`Overlay::new(.., 0)`). Sandboxes are
+    // blocked from reaching it — see `netpolicy::identity_rules` for why that matters.
+    // 0 until the overlay has published, which is also before it can carry anything.
+    let overlay_port = node_obj
+        .as_ref()
+        .and_then(|n| n.status.get("overlay_endpoint").and_then(|v| v.as_str()))
+        .and_then(|e| e.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+        .unwrap_or(0);
+    if let Some(cidr) = &subnet {
+        ip.set_subnet(cidr);
+    }
+    // Re-adopt the IPs of sandboxes that are already running (e.g. survived an agent restart:
+    // dsbx double-forks, so they outlive us). The allocator is in-memory and starts empty on
+    // restart; without this it would renumber them to fresh octets, diverging from the IP they
+    // are actually bound to — breaking their host alias and the Service endpoint we report.
+    for r in &running {
+        if let Some(addr) = &r.ip {
+            ip.seed(&r.name, addr);
+        }
+    }
+    // Every replica placed here, including any that turns out to be blocked below: an
+    // address is a property of the replica being *desired* on this node, not of it having
+    // started, and renumbering one because a Config was briefly missing would move its
+    // Service endpoint out from under its peers.
+    let placed_here: BTreeSet<String> = parsed
+        .iter()
+        .flat_map(|(app, _)| app.placement().into_iter())
+        .filter(|(_, home)| home == node)
+        .map(|(replica, _)| replica)
+        .collect();
+    ip.reconcile(&placed_here);
+
     for (app, spec) in &parsed {
         let spec: &AppSpec = spec;
         if let Some(h) = &spec.health {
@@ -871,6 +954,14 @@ pub async fn reconcile(
             if home != node {
                 continue;
             }
+            // The uid this replica runs as, resolved now so the volume dirs and projected
+            // files below are created owned by it. `None` without root: no per-sandbox
+            // address to derive one from, and nothing to enforce.
+            let sandbox_uid = if keg::network::is_root() {
+                ip.ip(&replica).and_then(|a| crate::sandbox_ip::uid_for(a))
+            } else {
+                None
+            };
             let mut sb = SandboxSpec {
                 name: replica.clone(),
                 app: app.metadata.name.clone(),
@@ -879,11 +970,17 @@ pub async fn reconcile(
                 env: spec.env.clone(),
                 mounts: Vec::new(),
                 mounts_ro: Vec::new(),
-                uid: None,
+                uid: sandbox_uid,
+                gid: sandbox_uid.map(|_| keg::runtime::SANDBOX_GID),
                 gpu: spec.resources.gpu,
                 memory: spec.resources.memory,
                 // AppSpec.resources.cpu is in cores; RunOpts.cpus is percent of one core.
                 cpus: spec.resources.cpu.map(|c| (c * 100.0).round() as u32),
+                // Only meaningful with an address of its own to pre-bind on: without root
+                // there are no per-sandbox addresses, every replica shares the host
+                // loopback, and reserving ports would just make co-located replicas of the
+                // same App fight over one socket.
+                listen_ports: sandbox_uid.is_some().then(|| spec.ports.clone()),
             };
             // Give each replica its identity: FLEET_REPLICA=<app>-<i>, FLEET_APP=<app>.
             sb.env.push(format!("FLEET_REPLICA={replica}"));
@@ -1030,6 +1127,10 @@ pub async fn reconcile(
                     node_declares_volumes = true;
                     let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
                     if std::fs::create_dir_all(&dir).is_ok() {
+                        // The agent creates this as root, but the sandbox runs as its own
+                        // uid — so hand it over, or a stateful workload finds its own
+                        // volume read-only. (A no-op when there is no dedicated uid.)
+                        chown_to(&dir, sb.uid);
                         let path = dir.to_string_lossy().into_owned();
                         sb.mounts.push(path.clone());
                         sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
@@ -1101,27 +1202,6 @@ pub async fn reconcile(
         spec.env.extend(disco.iter().cloned());
     }
 
-    // Give each sandbox its own IP from the node's subnet + tell dsbx to bind it
-    // (via the interposer), so co-located replicas don't collide on standard ports.
-    let subnet = store.get("Node", "default", node).await.ok().and_then(|n| {
-        n.status
-            .get("subnet")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-    });
-    if let Some(cidr) = &subnet {
-        ip.set_subnet(cidr);
-    }
-    // Re-adopt the IPs of sandboxes that are already running (e.g. survived an agent restart:
-    // dsbx double-forks, so they outlive us). The allocator is in-memory and starts empty on
-    // restart; without this it would renumber them to fresh octets, diverging from the IP they
-    // are actually bound to — breaking their host alias and the Service endpoint we report.
-    for r in &running {
-        if let Some(addr) = &r.ip {
-            ip.seed(&r.name, addr);
-        }
-    }
-    ip.reconcile(&desired.keys().cloned().collect());
     ip.apply();
     // Pin each sandbox to its per-sandbox IP ONLY when that IP is actually aliased —
     // which requires root (`ip.apply()` no-ops otherwise). Without root there is no
@@ -1133,13 +1213,41 @@ pub async fn reconcile(
         for (name, spec) in desired.iter_mut() {
             if let Some(addr) = ip.ip(name) {
                 spec.env.push(format!("DSBX_BIND_IP={addr}"));
+                // …and give its OUTBOUND cluster traffic the same identity. Without this a
+                // connection the sandbox opens is sourced from whatever address the route
+                // picks — the overlay gateway, shared by every sandbox on the node — so a
+                // `NetworkPolicy` matching source IPs could neither admit the sandboxes it
+                // named nor tell two co-located ones apart. Scoped to the overlay range:
+                // egress to the internet must keep the node's address or it has no return
+                // path (see `dsbx` bindshim).
+                spec.env.push(format!(
+                    "DSBX_BIND_NET={}",
+                    fleet_server::subnet::OVERLAY_CIDR
+                ));
             }
         }
     }
 
+    // Every local sandbox's enforced identity: the uid it runs as and the one address it
+    // may send from. Independent of whether any NetworkPolicy exists — this is what makes
+    // an address a fact about a sandbox rather than a request to it, and every policy rule
+    // below is only as true as this is.
+    // Derived from the same addresses the sandboxes were given, so a rule can never name a
+    // uid no sandbox runs as — which would either match nothing or block everything.
+    let identities: Vec<crate::netpolicy::Identity> = desired
+        .iter()
+        .filter(|(_, spec)| spec.uid.is_some())
+        .filter_map(|(name, spec)| {
+            Some(crate::netpolicy::Identity {
+                uid: spec.uid?,
+                ip: ip.ip(name)?.clone(),
+            })
+        })
+        .collect();
+
     // Network policy: compile declared NetworkPolicies into pf rules between overlay
     // IPs and apply them (root; no-op otherwise). App->IPs come from Service endpoints.
-    let policies: Vec<(String, Vec<String>)> = store
+    let policies: Vec<crate::netpolicy::Policy> = store
         .list("NetworkPolicy", None)
         .await?
         .items
@@ -1147,30 +1255,97 @@ pub async fn reconcile(
         .filter_map(|p| {
             let s: fleet_api::kinds::NetworkPolicySpec =
                 serde_json::from_value(p.spec.clone()).ok()?;
-            Some((s.target, s.allow_from))
+            // A bare `target:` (neither list) is the lock-down idiom — deny all inbound —
+            // so it compiles to an empty inbound allow-list rather than to nothing.
+            let allow_from = s.restricts_inbound().then(|| s.inbound().to_vec());
+            Some(crate::netpolicy::Policy {
+                target: s.target,
+                allow_from,
+                allow_to: s.allow_to,
+            })
         })
         .collect();
-    if !policies.is_empty() {
+    // Applied whenever there is anything to say — an identity to enforce OR a policy to
+    // compile. Gating on policies alone would mean anti-spoofing only existed in clusters
+    // that happened to declare a NetworkPolicy, which is backwards: the identity is what
+    // a policy would rest on.
+    if !policies.is_empty() || !identities.is_empty() {
+        // Where each App actually is on the network. From `status.addresses` — the control
+        // plane's view of every replica's overlay IP, injected on read from the heartbeats
+        // — plus this node's own assignments.
+        //
+        // NOT from Service endpoints, which is the obvious shortcut and the wrong one:
+        // endpoints exist only for Apps that publish `ports` and are gated on readiness, so
+        // an App with no ports could be named in a policy and match nothing, and a source
+        // App whose replicas went briefly unready would lose its grants mid-flight. A
+        // firewall rule that lapses when a health check blinks is worse than no rule.
+        //
+        // The local assignments are folded in because they are both fresher than a
+        // heartbeat round-trip and the only source at all for an in-process agent, whose
+        // store is the control plane's own and never passes through read-time injection.
         let mut app_ips: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for svc in &store.list("Service", None).await?.items {
-            let sp: fleet_api::kinds::ServiceSpec =
-                serde_json::from_value(svc.spec.clone()).unwrap_or_default();
-            let ips: Vec<String> = svc
+        for (app, _) in &parsed {
+            let mut ips: Vec<String> = app
                 .status
-                .get("endpoints")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| e.get("address").and_then(|x| x.as_str()))
-                        .filter_map(|a| a.split(':').next().map(String::from))
+                .get("addresses")
+                .and_then(|v| v.as_object())
+                .map(|m| {
+                    m.values()
+                        .filter_map(|v| v.as_str().map(String::from))
                         .collect()
                 })
                 .unwrap_or_default();
+            for (replica, home) in app.placement() {
+                if home == node {
+                    if let Some(local) = ip.ip(&replica) {
+                        ips.push(local.clone());
+                    }
+                }
+            }
+            ips.sort();
+            ips.dedup();
             if !ips.is_empty() {
-                app_ips.insert(sp.app, ips);
+                app_ips.insert(app.metadata.name.clone(), ips);
             }
         }
-        pol.apply(&policies, &app_ips);
+        // Ports an `Ingress` has published to the outside world, per App. A policy honours
+        // these rather than making an App unreachable through its own Ingress — see
+        // `netpolicy::compile`. Resolved Ingress -> Service -> (App, ports), because the
+        // Ingress names the *service* and it is the service's ports the replicas listen on.
+        let mut exposed: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+        let ingresses = store.list("Ingress", None).await?;
+        if !ingresses.items.is_empty() {
+            let services = store.list("Service", None).await?;
+            for ing in &ingresses.items {
+                let Ok(spec) =
+                    serde_json::from_value::<fleet_api::kinds::IngressSpec>(ing.spec.clone())
+                else {
+                    continue;
+                };
+                let Some(svc) = services
+                    .items
+                    .iter()
+                    .find(|s| s.metadata.name == spec.service)
+                else {
+                    continue;
+                };
+                let ss: fleet_api::kinds::ServiceSpec =
+                    serde_json::from_value(svc.spec.clone()).unwrap_or_default();
+                exposed.entry(ss.app).or_default().extend(ss.ports);
+            }
+            for ports in exposed.values_mut() {
+                ports.sort_unstable();
+                ports.dedup();
+            }
+        }
+        pol.apply(
+            &policies,
+            &app_ips,
+            &exposed,
+            &identities,
+            fleet_server::subnet::OVERLAY_CIDR,
+            overlay_port,
+        );
     }
 
     let have: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
@@ -1800,7 +1975,7 @@ mod tests {
         let unconfirmed = mark_dir(&root, "default", "r1", "r1-0", &[("data", "retain", false)]);
         // deleted app `r2`: retain, confirmed, now uncovered -> reclaimed (explicit delete).
         let confirmed = mark_dir(&root, "default", "r2", "r2-0", &[("data", "retain", true)]);
-        // a foreign/user dir (no marker, not a legacy replica dir) -> never touched.
+        // a foreign/user dir: no marker, so the scan never sees it -> never touched.
         let user = root.join("my-notes");
         std::fs::create_dir_all(user.join("stuff")).unwrap();
 
@@ -3087,9 +3262,16 @@ mod tests {
             mounts: vec!["/data".into()],
             mounts_ro: Vec::new(),
             uid: Some(501),
+            // Deliberately NOT part of the fingerprint below: it is the same constant for
+            // every sandbox, so hashing it could only ever cause a needless restart.
+            gid: Some(21000),
             gpu: true,
             memory: Some(1073741824),
             cpus: Some(150),
+            // `None` on purpose: an unmanaged sandbox must hash exactly as it did before any
+            // of this existed, or upgrading the agent would roll every running replica in
+            // the cluster.
+            listen_ports: None,
         };
         assert_eq!(
             sb.config_hash(),
@@ -3103,6 +3285,27 @@ mod tests {
         other.name = "web-9".into();
         other.namespace = "prod".into();
         assert_eq!(other.config_hash(), sb.config_hash());
+
+        // The App's ports decide which sockets get pre-bound, so changing them has to
+        // recreate the replica.
+        let mut listens = sb.clone();
+        listens.listen_ports = Some(vec![8080]);
+        assert_ne!(
+            listens.config_hash(),
+            sb.config_hash(),
+            "a change to the App's declared ports must roll the replica"
+        );
+
+        // Becoming managed at all is a different profile — every bind is denied — so it must
+        // roll even when the port list is empty. Without the marker this would collide with
+        // the unmanaged spec and the sandbox would keep running unconfined.
+        let mut managed_none = sb.clone();
+        managed_none.listen_ports = Some(Vec::new());
+        assert_ne!(
+            managed_none.config_hash(),
+            sb.config_hash(),
+            "managed-with-no-ports must not hash like unmanaged"
+        );
     }
 
     /// A resources change (here: GPU + memory + cpu) must both **roll** the replica and

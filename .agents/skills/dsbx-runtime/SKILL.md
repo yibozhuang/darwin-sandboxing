@@ -53,8 +53,65 @@ these policies from Dsbxfiles.
 - **Seatbelt matches the real, symlink-resolved path** (`/tmp`→`/private/tmp`, `/var`→`/private/var`).
   Canonicalize every allow-rule and the exec literal before emitting SBPL, or exec silently fails (rc 127).
 - **`bind()` interposer** (per-sandbox IPs): call `bind()` *directly* in the replacement (not
-  `dlsym(RTLD_NEXT)` → infinite loop); rewrite only `INADDR_ANY`. Works because macOS routes bind
-  through libSystem; SIP only strips injection for `/usr/bin` system binaries, never user binaries.
+  `dlsym(RTLD_NEXT)` → infinite loop); rewrite only *wildcards*, never a specific address. Works
+  because macOS routes bind through libSystem; SIP only strips injection for `/usr/bin` system
+  binaries, never user binaries.
+- **The IPv6 wildcard is the load-bearing case, not an extra.** macOS is dual-stack by default
+  (`net.inet6.ip6.v6only = 0`), so `[::]` also takes IPv4 on *every* address — and Go
+  (`net.Listen("tcp", ":p")`) and Node (`server.listen(p)`) both bind `[::]`. Pin a dual-stack
+  wildcard to `::ffff:<v4>`; only an `IPV6_V6ONLY` socket needs a real v6 address (a v4-mapped
+  bind fails on one). Darwin's `AF_INET6` is **30**, not Linux's 10.
+- **Seatbelt cannot pin a bind to an address** — `(local ip "1.2.3.4:*")` is rejected outright
+  ("host must be * or localhost"), and `localhost` is not loopback-scoped: it permits binding
+  the machine's LAN address, so it restricts nothing. Ports *are* enforceable
+  (`(local ip "*:8080")`) — but per-port denies are **not** how this is enforced, because any
+  port left off the list is still claimable on a neighbour's address. Instead: `listen_ports`
+  (an `Option`) pre-binds the declared ports on the sandbox's own address before the profile
+  is applied, hands the descriptors over, and the profile emits a blanket
+  `(deny network-bind)`. The workload never binds at all. The dylib rewrite remains
+  compatibility only — the kernel check is the boundary, which is why it survives a raw
+  syscall or a stripped injection.
+- **Pin EVERY connect path, not just `connect`.** The interposer covers `bind`, `connect`,
+  `connectx`, `sendto` and `sendmsg`. `connectx` was missed originally and it broke real
+  traffic: macOS's own `nc` uses it, so its source went unpinned and the node's anti-spoof
+  pf rule dropped it — silently, since `block drop` sends no RST. If you add a send path,
+  pin it or it fails closed in the most confusing way available.
+- **Never probe the network with `curl`/`nc` from inside a sandbox.** They are SIP-protected,
+  so `DYLD_INSERT_LIBRARIES` is stripped, the interposer never loads, and their traffic is
+  dropped by the anti-spoof rule — you end up measuring SIP, not what you aimed at. Probe
+  with a non-SIP binary (dsbx has `__tcpprobe` for exactly this). Also note `fleet exec`
+  returns its OWN exit status, not the inner command's, and `nc -z` exits 0 on timeout — so
+  read printed output, never exit codes.
+- **A bind deny does NOT stop `connectx` from claiming a port.** `connectx` carries a source
+  *port* and Seatbelt classes it as `network-outbound`, so `(deny network-bind)` never sees
+  it: a sandbox can claim an unheld **UDP** port, disconnect, and receive datagrams for it on
+  any local address (demonstrated end to end). Bounds, all measured — UDP only (`listen()` on
+  such a socket = EINVAL); a port something already holds refuses it with `EADDRINUSE`; hence
+  pre-binding declared ports in **both** socket types is what defends them. Residual: UDP on
+  undeclared ports. `(deny network-outbound)` stops it outright. Never claim "a managed
+  sandbox cannot bind anything" without this caveat.
+  The precise rule is **"iff nothing holds `<addr>:<port>` SPECIFICALLY"** — with
+  `SO_REUSEADDR` the claim coexists with a holder instead of failing, but macOS delivers to
+  the most specific match, so the owner keeps its traffic. That is why `prebind` binds the
+  sandbox's own address, never `0.0.0.0`. Also measured: the `<1024` privileged-port rule
+  does NOT apply here (a non-root uid claimed 53/80/443), and no SBPL filter expresses "deny
+  outbound naming a local port" — `(local ip "*:*")` matches but also kills plain `connect`.
+- **A unix-socket bind CAN be filtered by path** — `(deny network-bind (local unix-socket
+  (subpath "…")))` works, as do `path-literal` and `regex`, and they leave unix sockets
+  elsewhere untouched. Useful to know, but note it does not isolate two sandboxes sharing a
+  writable directory: they can pass bytes through a plain file just as well, so banning the
+  socket only moves the channel.
+- **Two things a blanket bind deny would break, and how they're handled.** It takes `AF_UNIX`
+  with it (measured), so re-allow `(allow network-bind (local unix-socket))` — filesystem
+  rules already bound where a unix socket can exist. And it blocks the port-0 bind that
+  source-pinning used, so the interposer pins with **`connectx`** (`sae_srcaddr`) and
+  **`IP_PKTINFO`** cmsg instead; both set the source *without* a bind (measured, at a
+  receiver). `IP_PKTINFO`=26, `IPV6_PKTINFO`=46, `in_pktinfo`=12 B, `in6_pktinfo`=20 B.
+  A datagram pinned this way leaves the socket UNBOUND, so `getsockname` shows `0.0.0.0` —
+  never assert a pinned datagram source with it; measure at a receiver.
+  Other measured filter limits: `*:0` is **rejected** outright, and port ranges don't parse;
+  a profile stops compiling between 4096 and 8192 port filters (~230 ms at 4096), which is
+  the other reason "deny every port individually" was never viable.
 - **GPU/Metal works** under the sandbox with `allow_gpu` (mach-lookup to the Metal services) —
   validated with real MLX inference, including memory caps + mutual isolation of co-located jobs.
 - **Test-fixture trap:** a memhog that writes-but-never-reads pages gets its stores dead-eliminated

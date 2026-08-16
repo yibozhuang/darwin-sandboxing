@@ -118,6 +118,25 @@ fn host_octet(ip: &str) -> Option<u8> {
     ip.rsplit('.').next()?.parse().ok()
 }
 
+/// Where per-sandbox uids start. Above any real account and below the 500-range macOS
+/// assigns to humans, so a sandbox uid can never collide with a person's.
+const UID_BASE: u32 = 21000;
+
+/// The uid a sandbox with this IP runs as — **derived from the address, not allocated**.
+///
+/// The pairing has to be one-to-one for the anti-spoof rule to mean anything: pf enforces
+/// "uid U may only send from address X", so if two sandboxes ever shared a uid they could
+/// forge each other freely, and if a uid drifted from its address the sandbox would be cut
+/// off from the network. Deriving one from the other makes both impossible by construction
+/// — no allocator to keep in step, no state to rebuild after an agent restart, and the
+/// uniqueness follows from the host octet's, which is already unique per node.
+///
+/// Node-local by nature: two sandboxes on different nodes may share a uid, which costs
+/// nothing because pf rules are per-node too.
+pub fn uid_for(ip: &str) -> Option<u32> {
+    host_octet(ip).map(|h| UID_BASE + h as u32)
+}
+
 fn alias(ip: &str, add: bool) -> std::io::Result<std::process::ExitStatus> {
     let mut c = Command::new("ifconfig");
     c.arg("lo0")
@@ -157,6 +176,33 @@ mod tests {
         assert!(a.ip("web-0").is_none());
         a.reconcile(&set(&["web-1", "web-2"]));
         assert!(a.ip("web-2").unwrap().starts_with("100.64.5."));
+    }
+
+    /// The uid must be a function of the address and nothing else. pf enforces "uid U may
+    /// only send from address X", so two sandboxes sharing a uid could forge each other,
+    /// and a uid that drifted from its address would cut its sandbox off the network.
+    /// Deriving one from the other makes both impossible rather than merely unlikely.
+    #[test]
+    fn a_uid_is_derived_from_the_address_and_is_unique_per_node() {
+        let mut a = SandboxIp::new();
+        a.set_subnet("100.64.5.0/24");
+        a.reconcile(&set(&["web-0", "web-1", "web-2"]));
+
+        let uids: Vec<u32> = ["web-0", "web-1", "web-2"]
+            .iter()
+            .map(|r| uid_for(a.ip(r).unwrap()).unwrap())
+            .collect();
+        let mut sorted = uids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 3, "distinct sandboxes get distinct uids");
+        assert!(uids.iter().all(|u| *u >= 21000), "above real accounts");
+
+        // Stable: the same address always yields the same uid, on any pass and after any
+        // restart, because there is no allocator state to rebuild.
+        assert_eq!(uid_for("100.64.5.7"), Some(21007));
+        assert_eq!(uid_for("100.64.9.7"), Some(21007), "node-local by nature");
+        assert_eq!(uid_for("garbage"), None);
     }
 
     #[test]

@@ -163,11 +163,7 @@ impl Liveness {
 
     /// The overlay IP a `node` reported for one of its sandboxes, if any.
     pub fn sandbox_ip(&self, node: &str, sandbox: &str) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(node)
-            .and_then(|n| n.sandbox_ips.get(sandbox).cloned())
+        self.read().sandbox_ip(node, sandbox)
     }
 
     /// Did `node` report `sandbox` as passing its health check this heartbeat?
@@ -241,6 +237,10 @@ impl View<'_> {
 
     pub fn sandbox_usage(&self, node: &str, sandbox: &str) -> Option<SandboxUsage> {
         self.0.get(node)?.usage.get(sandbox).copied()
+    }
+
+    pub fn sandbox_ip(&self, node: &str, sandbox: &str) -> Option<String> {
+        self.0.get(node)?.sandbox_ips.get(sandbox).cloned()
     }
 
     pub fn beat(&self, node: &str) -> Option<Beat> {

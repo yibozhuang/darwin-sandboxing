@@ -366,9 +366,11 @@ pub async fn schedule(
             updated_replicas: updated,
             placement: placement.clone(),
             rolling,
-            // Per-replica usage is injected on read from liveness and never stored (the
-            // scale model); serializing the empty map keeps it out of the object.
+            // Per-replica usage and addresses are injected on read from liveness and
+            // never stored (the scale model); serializing the empty maps keeps them out
+            // of the object.
             usage: BTreeMap::new(),
+            addresses: BTreeMap::new(),
         })
         .unwrap_or_default();
         // A stateful replica that changed nodes lost its node-local volume data (the

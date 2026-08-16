@@ -11,9 +11,42 @@ use std::process::Command;
 
 const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
 
+/// The overlay interface's MTU — what a sandbox may put in one packet.
+///
+/// It **must** be set, and set below the underlay's. A fresh utun defaults to 1500, the
+/// same as a typical ethernet link, so a full-size packet from a sandbox becomes 1500 + 28
+/// bytes of IPv4/UDP encapsulation on the wire: over the underlay's MTU, so every one of
+/// them fragments (or is dropped outright if something on the path sets DF). Leaving the
+/// default is a quiet tax on exactly the traffic that matters — the big transfers.
+///
+/// 1400 rather than the arithmetic maximum of 1472 (1500 − 20 − 8): the spare 72 bytes
+/// cover an underlay that is itself tunnelled (a VPN between racks is not exotic) and leave
+/// room for per-datagram overhead if the overlay ever authenticates or encrypts, so turning
+/// that on later is not silently a re-fragmentation.
+const MTU: u32 = 1400;
+
 pub struct Utun {
     fd: OwnedFd,
     name: String,
+}
+
+/// Mark `fd` close-on-exec.
+///
+/// Anything the agent creates with a raw `libc::socket` needs this: macOS leaves FD_CLOEXEC
+/// clear, and every layer below inherits open descriptors across `exec`, so a missed one
+/// ends up inside sandboxed workloads. Read-modify-write rather than a bare `F_SETFD`, so
+/// no other descriptor flag is clobbered on the way.
+fn set_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 impl Utun {
@@ -25,6 +58,15 @@ impl Utun {
                 return Err(io::Error::last_os_error());
             }
             let fd = OwnedFd::from_raw_fd(raw);
+            // **Before anything can fork.** A raw `socket()` leaves FD_CLOEXEC clear on
+            // macOS, and nothing downstream closes inherited descriptors — not the agent's
+            // `Command`, not the runtime's fork+exec. So without this the tunnel lands in
+            // every sandbox on the node, where `read` is every packet the overlay carries
+            // for every sandbox and `write` injects one with whatever source it likes.
+            // That would sit underneath the per-sandbox address, the pf identity rules and
+            // NetworkPolicy alike, and make all of them decoration. Verified inherited: an
+            // fd left in this state reaches the workload through the whole chain.
+            set_cloexec(fd.as_raw_fd())?;
 
             let mut info: libc::ctl_info = std::mem::zeroed();
             for (i, b) in UTUN_CONTROL_NAME.iter().enumerate() {
@@ -124,6 +166,8 @@ impl Utun {
             ip,
             "netmask",
             "255.255.255.0",
+            "mtu",
+            &MTU.to_string(),
             "up",
         ])
     }
@@ -163,5 +207,59 @@ fn run(args: &[&str]) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!("{} failed", args.join(" "))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// A raw `libc::socket` starts with FD_CLOEXEC **clear** on macOS, and [`set_cloexec`] is
+    /// what fixes that. Pinned on an ordinary socket so it runs without root — the tunnel
+    /// itself needs privileges, but the flag handling is the part that can regress.
+    #[test]
+    fn set_cloexec_marks_a_raw_socket() {
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            assert!(fd >= 0, "socket: {}", io::Error::last_os_error());
+            let before = libc::fcntl(fd, libc::F_GETFD);
+            assert_eq!(
+                before & libc::FD_CLOEXEC,
+                0,
+                "a raw socket is expected to start WITHOUT close-on-exec; if macOS changed \
+                 this, the reason set_cloexec exists has changed too"
+            );
+            set_cloexec(fd).expect("set_cloexec");
+            let after = libc::fcntl(fd, libc::F_GETFD);
+            assert_ne!(after & libc::FD_CLOEXEC, 0, "close-on-exec must be set");
+            libc::close(fd);
+        }
+    }
+
+    /// **The tunnel must never reach a workload.**
+    ///
+    /// The agent spawns sandboxes with fork+exec and nothing in that path closes inherited
+    /// descriptors, so a utun fd without close-on-exec lands inside every sandbox on the
+    /// node — where reading it yields every packet the overlay carries and writing it
+    /// injects one with any source address, underneath the per-sandbox address, the pf
+    /// identity rules and NetworkPolicy alike.
+    ///
+    /// Needs root (creating a utun is privileged), so it is `#[ignore]` by default:
+    ///   sudo -E cargo test -p fleet-agent utun -- --ignored
+    #[test]
+    #[ignore = "needs root; run: sudo -E cargo test -p fleet-agent utun -- --ignored"]
+    fn the_tunnel_is_close_on_exec() {
+        let Ok(t) = Utun::create() else {
+            eprintln!("skipping: could not create a utun (needs root)");
+            return;
+        };
+        let flags = unsafe { libc::fcntl(t.fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "F_GETFD: {}", io::Error::last_os_error());
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the utun fd would be inherited by every sandbox this agent starts"
+        );
     }
 }

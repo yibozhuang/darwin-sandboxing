@@ -34,11 +34,17 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let peer_ep: SocketAddr = peer.local_addr().unwrap();
 
-    // Our overlay: utun gateway 100.64.250.1, peering 100.64.251.0/24 -> the peer.
+    // Our overlay: utun gateway 100.64.250.1, with 100.64.251.0/24 -> the peer in the
+    // directory. Peering itself is on demand, so nothing is peered until traffic flows.
     let overlay = Arc::new(fleet_agent::overlay::Overlay::new("100.64.250.1", 0).expect("overlay"));
-    let mut peers = BTreeMap::new();
-    peers.insert("100.64.251.0/24".to_string(), peer_ep);
-    overlay.set_peers(peers);
+    let mut nodes = BTreeMap::new();
+    nodes.insert("100.64.251.0/24".to_string(), peer_ep);
+    overlay.set_directory(nodes);
+    assert_eq!(
+        overlay.active_peers(),
+        0,
+        "a directory entry is not a peer until something sends to it"
+    );
     overlay.clone().run();
 
     // A "sandbox" sends to an IP in the remote /24 -> routed out the utun -> forwarded.
@@ -60,6 +66,12 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
         &buf[16..20],
         &[100, 64, 251, 42],
         "dest 100.64.251.42 forwarded to its peer"
+    );
+    // …and forwarding is exactly what created the peering.
+    assert_eq!(
+        overlay.active_peers(),
+        1,
+        "the packet promoted its destination from directory to peer"
     );
 
     // routes auto-remove when the utun (inside `overlay`) drops; best-effort cleanup.

@@ -1142,6 +1142,7 @@ async fn main() -> Result<()> {
             // Run ingress gateways (north-south TCP proxy per Ingress).
             tokio::spawn(fleet_agent::ingress::run(
                 store.clone(),
+                name.clone(),
                 std::time::Duration::from_secs(5),
             ));
             // Join the cross-node overlay (utun + UDP + peer sync) if requested.

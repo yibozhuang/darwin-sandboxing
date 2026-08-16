@@ -36,6 +36,19 @@ pub fn run_detached(pol: &Policy, id: &str, start_paused: bool) -> Result<()> {
         bail!("pipe: {}", std::io::Error::last_os_error());
     }
     let (rd, wr) = (fds[0], fds[1]);
+    // Close-on-exec, because the supervisor still holds `wr` when it forks and execs the
+    // workload — so without this the sandboxed process inherits a pipe into the launching
+    // CLI. Harmless in itself (the CLI has read its byte and gone), but nothing the workload
+    // has any business holding, and `libc::pipe` leaves the flag clear. Only the exec'd
+    // child is affected: this process never execs itself, so both ends stay usable here.
+    for fd in [rd, wr] {
+        unsafe {
+            let f = libc::fcntl(fd, libc::F_GETFD);
+            if f >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, f | libc::FD_CLOEXEC);
+            }
+        }
+    }
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {

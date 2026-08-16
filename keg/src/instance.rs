@@ -52,7 +52,20 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/.keg"))
 }
 
+/// Where unpacked bundles and their records live.
+///
+/// As root this is a **system** path rather than one under `$HOME`. A node's daemons run
+/// with `HOME=/var/root`, mode `0750`, and a sandbox that drops to its own uid cannot
+/// traverse it — so it could not reach its own bundle, however the bundle itself is owned.
+/// Chowning the bundle is not enough when the path to it is closed.
+///
+/// Only the *containers* directory moves. The image store keeps its `$HOME` location: a
+/// sandbox never reads the store, only the bundle unpacked from it, so moving the store too
+/// would orphan every already-pulled image for no benefit.
 fn containers_dir() -> PathBuf {
+    if crate::network::is_root() {
+        return PathBuf::from("/var/db/dsbx/containers");
+    }
     home().join("containers")
 }
 
@@ -101,6 +114,27 @@ pub fn list() -> Vec<Instance> {
     out
 }
 
+/// Hand an unpacked bundle to the uid the sandbox runs as.
+///
+/// The bundle is written by whoever launches — root, on a node — but a sandbox that drops
+/// to its own uid still has to read and execute everything in it, and plenty of workloads
+/// write inside it too (a virtualenv, a cache, a lock file). Left root-owned, those fail.
+/// Recursive, and done once at unpack rather than on every start: a large image is a lot of
+/// files, and the ownership only changes when the uid does.
+fn chown_bundle(dir: &Path, uid: u32, gid: Option<u32>) {
+    fn walk(p: &Path, uid: u32, gid: Option<u32>) {
+        let _ = std::os::unix::fs::lchown(p, Some(uid), gid);
+        if p.is_dir() && !p.is_symlink() {
+            if let Ok(entries) = std::fs::read_dir(p) {
+                for e in entries.flatten() {
+                    walk(&e.path(), uid, gid);
+                }
+            }
+        }
+    }
+    walk(dir, uid, gid);
+}
+
 /// Create + start a detached instance named `name` from `image`.
 pub fn create(name: &str, image: &str, opts: &RunOpts) -> Result<Instance> {
     if !valid_name(name) {
@@ -114,6 +148,13 @@ pub fn create(name: &str, image: &str, opts: &RunOpts) -> Result<Instance> {
     let bundle = dir.join("bundle");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
+    // The sandbox has to traverse this to reach its bundle, and it may not be the user who
+    // created it. Search-only for everyone else; the bundle inside is what gets handed over.
+    if crate::network::is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(containers_dir(), std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+    }
     // Unpack into a staging dir, mark it complete, then atomically rename into place, so a
     // reader (or a racing restart) never observes a half-populated `bundle/`. Without this,
     // a large image's multi-second unpack could be exec'd before every file existed.
@@ -122,6 +163,9 @@ pub fn create(name: &str, image: &str, opts: &RunOpts) -> Result<Instance> {
     let digest = runtime::unpack_image(image, &staging)?;
     std::fs::write(staging.join(COMPLETE_MARKER), image.as_bytes())?;
     std::fs::rename(&staging, &bundle)?;
+    if let Some(uid) = opts.uid {
+        chown_bundle(&bundle, uid, opts.gid);
+    }
     runtime::run_detached(&bundle, name, opts)?;
     let inst = Instance {
         name: name.to_string(),
@@ -189,6 +233,13 @@ pub fn restart_with(name: &str, opts: &RunOpts) -> Result<()> {
         .arg(name)
         .arg("--force")
         .status();
+    // Only when the uid actually changed — the bundle was handed over at unpack, and a
+    // recursive chown of a large image on every crash-restart would be pure cost.
+    if let Some(uid) = opts.uid {
+        if inst.opts.uid != Some(uid) {
+            chown_bundle(&inst.bundle, uid, opts.gid);
+        }
+    }
     runtime::run_detached(&inst.bundle, name, opts)?;
     inst.opts = opts.clone();
     let _ = std::fs::write(record_path(name), serde_json::to_vec_pretty(&inst)?);

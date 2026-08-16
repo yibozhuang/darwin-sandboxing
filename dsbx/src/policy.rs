@@ -77,8 +77,19 @@ pub struct Isolation {
     #[serde(default)]
     pub deny_read: Vec<PathBuf>,
     /// Give the process a private TMPDIR (a fresh dir, writes auto-allowed there).
-    /// Since host writes are deny-by-default, the sandbox can't write to the host
-    /// /tmp or another sandbox's temp — they can't see/collide on temp files.
+    ///
+    /// Writes are the guarantee: host writes are deny-by-default, so a sandbox cannot write
+    /// to the host `/tmp` or to another sandbox's temp, and two of them can never collide on
+    /// a temp file.
+    ///
+    /// **Reading another sandbox's temp is a different question, and the answer depends on
+    /// the launcher.** With an allowed set declared (`--allow-ro`/`--allow-rw`) everything
+    /// outside it is denied, so it is unreadable — measured. Without one, reads are open by
+    /// design and a co-located sandbox running as the same uid can read it, private dir or
+    /// not. A per-sandbox `uid` closes it independently, since the directory is `0700` and
+    /// owned by that uid. So: private_tmp prevents collision always, and prevents *snooping*
+    /// only where the launcher confines reads or drops privileges — do not read it as a
+    /// confidentiality boundary on its own.
     #[serde(default)]
     pub private_tmp: bool,
     /// Allow outbound network. Default: denied.
@@ -88,6 +99,30 @@ pub struct Isolation {
     /// `allow_network` is false, network is denied except these ports (+ DNS).
     #[serde(default)]
     pub network_ports: Vec<u16>,
+    /// Ports this sandbox may listen on — and, by being present at all, the statement that
+    /// the launcher is managing this sandbox's listening.
+    ///
+    /// * `None` — unmanaged. The process binds for itself, as it always has.
+    /// * `Some(ports)` — dsbx binds each port on the sandbox's own address (`DSBX_BIND_IP`)
+    ///   *before* the profile is applied and hands the socket to the process, and the
+    ///   profile then denies **every** IP bind. `Some([])` is meaningful: listens on
+    ///   nothing, binds nothing.
+    ///
+    /// This is what makes the listening address **enforced** rather than cooperative. The
+    /// process never performs a bind, so it cannot choose an address — not its own, and not
+    /// a co-located neighbour's. Seatbelt cannot filter a bind by address (its `local ip`
+    /// filter takes only `*` or `localhost`, and `localhost` means *any* address the machine
+    /// holds — measured), so taking the operation away entirely is the only enforcement
+    /// there is.
+    ///
+    /// Requires `DSBX_BIND_IP` in `env`: with no address of its own there is nothing to
+    /// pre-bind to, and the sandbox would be left unable to listen at all.
+    ///
+    /// Unix sockets are exempt — a bound one is a filesystem object, already confined by
+    /// the write rules — and outbound is untouched: the interposer pins a source with
+    /// `connectx`/`IP_PKTINFO`, neither of which binds.
+    #[serde(default)]
+    pub listen_ports: Option<Vec<u16>>,
     /// Allow exec of other binaries. Default: denied.
     #[serde(default)]
     pub allow_exec: bool,

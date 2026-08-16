@@ -21,10 +21,26 @@ pub const BIND_IP_VAR: &str = "DSBX_BIND_IP";
 /// via `DYLD_INSERT_LIBRARIES` into *this* user's sandbox — cross-user code injection. Here
 /// an existing file is trusted only if the current uid owns it; otherwise it is rewritten,
 /// and the write goes through an `O_EXCL` temp + rename so we never follow a planted symlink.
+/// Where a root launcher stages the interposer so a **privilege-dropped** sandbox can still
+/// load it. Root-owned and `0755`: traversable by anyone, writable only by root.
+const SYSTEM_STAGE: &str = "/var/db/dsbx/cache";
+
 /// Directory the interposer is staged in. Public because [`crate::sandbox`] must grant
 /// read on it: a confined profile denies dsbx's own state root, and dyld cannot load a
 /// library it can't read — the process then aborts before `main()`.
+///
+/// Running as root, this is a **system** path rather than one under the state root. The
+/// state root lives in `$HOME`, and root's home is `/var/root`, mode `0750` — a sandbox that
+/// dropped to its own uid cannot traverse it, so dyld would silently skip the interposer and
+/// the sandbox would run with none of the per-sandbox binding it was promised. Silently is
+/// the problem: nothing fails, the app just binds the wildcard again.
+///
+/// Unprivileged, the per-user path is kept: without root there is no uid drop, so the
+/// process that loads the dylib is the same user that staged it, and `0700` is free.
 pub fn stage_dir() -> PathBuf {
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from(SYSTEM_STAGE);
+    }
     crate::state::root().join("cache")
 }
 
@@ -39,8 +55,18 @@ fn stage_dylib(dir: &std::path::Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     std::fs::create_dir_all(dir)?;
-    // The dir must not be group/other-accessible — it holds a library we will inject.
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    // As root the sandbox may run as a DIFFERENT uid, and dyld has to read this library
+    // from that uid — so the path is traversable and the file readable, while staying
+    // root-owned so only root can write it. Being readable was never the risk: the threat
+    // is another user *planting* a dylib we would then inject, which write permission is
+    // what governs. Unprivileged, nobody else needs to read it, so it stays 0700.
+    let as_root = unsafe { libc::geteuid() } == 0;
+    let (dir_mode, file_mode) = if as_root {
+        (0o755, 0o644)
+    } else {
+        (0o700, 0o600)
+    };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
     let path = dir.join(format!(
         "dsbx-bind-interpose-{}.dylib",
         INTERPOSE_DYLIB.len()
@@ -72,6 +98,7 @@ fn stage_dylib(dir: &std::path::Path) -> std::io::Result<PathBuf> {
                 .open(&tmp)?;
             f.write_all(INTERPOSE_DYLIB)?;
         }
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(file_mode))?;
         std::fs::rename(&tmp, &path)?;
     }
     Ok(path)
