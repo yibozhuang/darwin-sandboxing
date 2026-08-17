@@ -13,6 +13,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 fn is_root() -> bool {
     std::process::Command::new("id")
         .arg("-u")
@@ -27,6 +29,13 @@ fn is_root() -> bool {
 fn egress_packet_is_forwarded_to_the_owning_peer() {
     if !is_root() {
         eprintln!("skipping overlay test: not root");
+        return;
+    }
+    // The overlay block is one machine-wide route, shared with the sibling overlay test
+    // binaries that cargo runs concurrently.
+    let _serial = common::lock_overlay();
+    if common::overlay_route_taken() {
+        eprintln!("skipping: something already owns the overlay route (a running agent?)");
         return;
     }
     // Stand-in "peer node": a local UDP listener that receives the encapsulated packet.
@@ -48,11 +57,17 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
     overlay.clone().run();
 
     // A "sandbox" sends to an IP in the remote /24 -> routed out the utun -> forwarded.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(400));
-        let s = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let _ = s.send_to(b"hello-across-nodes", "100.64.251.42:7777");
-    });
+    //
+    // The socket is held open until the packet has been received, and that is load-bearing
+    // rather than tidiness: egress attributes a packet to its sender by looking up the socket
+    // that owns the source port, and a socket closed the instant after `send_to` is gone
+    // before the forwarder reads the packet. See `overlay::Attribution` — an unattributable
+    // packet is dropped by default.
+    let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    sender
+        .send_to(b"hello-across-nodes", "100.64.251.42:7777")
+        .unwrap();
 
     let mut buf = [0u8; 2048];
     let (n, _) = peer
@@ -74,8 +89,6 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
         "the packet promoted its destination from directory to peer"
     );
 
-    // routes auto-remove when the utun (inside `overlay`) drops; best-effort cleanup.
-    let _ = std::process::Command::new("route")
-        .args(["-q", "delete", "-net", "100.64.0.0/10"])
-        .status();
+    // The route outlives the utun it points at, so give it back before releasing the lock.
+    common::release_overlay_route();
 }

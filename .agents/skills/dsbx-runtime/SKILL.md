@@ -71,6 +71,24 @@ these policies from Dsbxfiles.
   `(deny network-bind)`. The workload never binds at all. The dylib rewrite remains
   compatibility only — the kernel check is the boundary, which is why it survives a raw
   syscall or a stripped injection.
+- **A `listen_ports` entry may name two ports.** `8080` means reached and bound on the same
+  port; `{ port = 8080, bind = 20000 }` means callers use 8080 while the socket sits on
+  20000. Whatever routes traffic in is then responsible for redirecting `port` to `bind`. The
+  Seatbelt inbound allow-list follows the **bind** port, or the kernel refuses to deliver to
+  the socket just handed over.
+- **`listen_mode` decides how the process gets those sockets**, and the default is the strong
+  one:
+  * `handover` (default) — dsbx binds them and passes the descriptors; the profile denies
+    **every** bind. Requires the interposer to be in the process to receive them, so a
+    workload whose entrypoint is SIP-protected **cannot listen at all** (measured:
+    `bind 0.0.0.0:8080 failed: Operation not permitted`). That is the mode's one real limit.
+  * `self` — the process binds for itself and the profile allows **only** its listed ports,
+    verified in both directions (granted port binds, the next returns `EPERM`, and with no
+    grant even the granted one is refused). dsbx does **not** pre-bind here: a reservation on
+    the sandbox's own address would beat the process's wildcard bind on most-specific match,
+    and traffic would pile up on a socket nobody reads.
+    Seatbelt cannot filter a bind by *address*, so this permits the wildcard — only give a
+    sandbox ports nothing else on the machine uses, or it collects a neighbour's traffic.
 - **Pin EVERY connect path, not just `connect`.** The interposer covers `bind`, `connect`,
   `connectx`, `sendto` and `sendmsg`. `connectx` was missed originally and it broke real
   traffic: macOS's own `nc` uses it, so its source went unpinned and the node's anti-spoof

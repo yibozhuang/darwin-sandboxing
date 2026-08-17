@@ -36,18 +36,22 @@ struct PreBound {
 /// Best-effort per port: a port already held (by a neighbour that got there first, or a host
 /// daemon) is skipped rather than fatal, and the sandbox simply has no socket for it. It then
 /// fails closed — the profile denies the port, so its own bind returns EPERM.
-fn prebind(ip: &str, ports: &[u16]) -> Vec<PreBound> {
+fn prebind(ip: &str, ports: &[crate::policy::ListenPort]) -> Vec<PreBound> {
     use std::net::{Ipv4Addr, SocketAddrV4};
     let Ok(addr): Result<Ipv4Addr, _> = ip.parse() else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for &port in ports {
-        if port == 0 {
+    for entry in ports {
+        // Bind where the socket goes; advertise it under the port the process will ask for.
+        // The two are the same unless the launcher had to move this sandbox off a port a
+        // neighbour already held, and the process is never aware of the difference.
+        let (port, bind_port) = (entry.port(), entry.bind());
+        if port == 0 || bind_port == 0 {
             continue;
         }
         for (ty, tag) in [(libc::SOCK_STREAM, 's'), (libc::SOCK_DGRAM, 'd')] {
-            let sa = SocketAddrV4::new(addr, port);
+            let sa = SocketAddrV4::new(addr, bind_port);
             let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
             raw.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
             raw.sin_family = libc::AF_INET as u8;
@@ -108,6 +112,48 @@ fn listen_fds_env(pre: &[PreBound]) -> String {
         .map(|p| format!("{}:{}:{}", p.port, p.tag, p.fd))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// macOS's `SF_RESTRICTED` file flag — what marks a binary as SIP-protected.
+const SF_RESTRICTED: u32 = 0x0008_0000;
+
+/// Warn when the command will silently discard the injected dylib.
+///
+/// macOS strips `DYLD_INSERT_LIBRARIES` before starting a SIP-protected binary — every system
+/// binary carries the `restricted` flag, `/bin/sh` and `/usr/bin/curl` among them — and the
+/// stripped environment is inherited by everything that binary goes on to exec. So a sandbox
+/// entered through one gets no source pinning **for its whole process tree**.
+///
+/// That matters because of how it fails. The launcher's anti-spoof rules drop traffic that
+/// isn't from the sandbox's own address, and a dropped packet produces no error: the workload
+/// hangs until it times out, with nothing in any log to explain it. Measured on a real node,
+/// and it took several passes to attribute. One line at startup turns that into a diagnosis.
+///
+/// **A warning, not a refusal.** A workload that never touches the pinned range is perfectly
+/// correct this way — a shell that only drives a local unix socket, say — and refusing it
+/// would break working configurations to prevent a problem they do not have. The traffic that
+/// *would* be wrong is already dropped by the firewall; this only explains why.
+fn warn_if_injection_will_be_stripped(exec_path: &Path, env: &[String]) {
+    if bind_ip(env).is_none() {
+        return; // no per-sandbox address, so nothing depends on the injection
+    }
+    use std::os::macos::fs::MetadataExt as _;
+    let restricted = std::fs::metadata(exec_path)
+        .map(|m| m.st_flags() & SF_RESTRICTED != 0)
+        .unwrap_or(false);
+    if restricted {
+        eprintln!(
+            "[dsbx] warning: {} is SIP-protected, so macOS will strip DYLD_INSERT_LIBRARIES \
+             and the bind/source interposer will NOT load — for this process and everything \
+             it execs. Two consequences: traffic to the pinned range leaves under the wrong \
+             source address and is dropped by the firewall (a hang, not an error), and with \
+             `listen_ports` set the process cannot listen at all, because the handover it \
+             would receive needs that interposer. Either run a binary from your own image \
+             rather than a system one, or set `listen_mode = \"self\"` so the process binds \
+             its own ports.",
+            exec_path.display()
+        );
+    }
 }
 
 /// The sandbox's own address, as the launcher declared it in `env`.
@@ -283,8 +329,13 @@ pub fn spawn(policy: &Policy) -> Result<i32> {
     }
     // Take the sandbox's declared ports on its own address while we still can — before the
     // profile below denies them. The process is handed these sockets and never binds itself.
+    // Not under `self`: there the process binds these ports itself, and a reservation on the
+    // sandbox's own address would win delivery over its wildcard bind (most-specific match),
+    // leaving traffic queued on a socket nobody reads.
     let pre = match (bind_ip(&policy.env), &iso.listen_ports) {
-        (Some(ip), Some(ports)) => prebind(&ip, ports),
+        (Some(ip), Some(ports)) if iso.listen_mode != crate::policy::ListenMode::SelfBind => {
+            prebind(&ip, ports)
+        }
         _ => Vec::new(),
     };
     if !pre.is_empty() {
@@ -294,6 +345,7 @@ pub fn spawn(policy: &Policy) -> Result<i32> {
     // so its processes bind that IP instead of the wildcard (co-location without
     // port collisions). No-op unless DSBX_BIND_IP is set.
     crate::interpose::maybe_inject(&policy.env);
+    warn_if_injection_will_be_stripped(&exec_path, &policy.env);
 
     // Pre-build everything fork-unsafe.
     let c_profile = CString::new(profile.clone())?;
@@ -360,6 +412,7 @@ pub fn exec_in_place(policy: &Policy) -> Result<()> {
     // so its processes bind that IP instead of the wildcard (co-location without
     // port collisions). No-op unless DSBX_BIND_IP is set.
     crate::interpose::maybe_inject(&policy.env);
+    warn_if_injection_will_be_stripped(&exec_path, &policy.env);
     let c_profile = CString::new(profile)?;
     let c_exec = CString::new(exec_path.to_string_lossy().as_bytes())?;
     let mut argv_owned: Vec<CString> = vec![c_exec.clone()];

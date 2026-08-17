@@ -722,6 +722,120 @@ fn a_connectx_connection_is_pinned_like_connect() {
     );
 }
 
+/// **A SIP-protected entrypoint is called out at launch, instead of hanging later.**
+///
+/// macOS strips `DYLD_INSERT_LIBRARIES` from a restricted binary and everything it execs, so
+/// a sandbox entered through `/bin/sh` gets no source pinning at all. The firewall then drops
+/// its traffic to the pinned range — and a dropped packet produces no error, so the workload
+/// hangs with nothing to explain it. That cost several passes to attribute on a live node,
+/// which is the whole argument for saying it once at startup.
+///
+/// Deliberately a warning, not a refusal: a sandbox that never touches the pinned range works
+/// fine this way, and failing it would break working configurations.
+#[test]
+fn a_sip_protected_entrypoint_is_warned_about() {
+    let dir = unique_dir("sipwarn");
+    let policy = dir.join("policy.toml");
+    let write = |env: &str| {
+        std::fs::write(
+            &policy,
+            format!(
+                "command = \"/bin/sh\"\n\
+                 args = [\"-c\", \"echo ran\"]\n\
+                 env = [{env}]\n\n\
+                 [isolation]\n\
+                 allow_exec = true\n"
+            ),
+        )
+        .unwrap();
+    };
+    let run = || {
+        let out = Command::new(DSBX)
+            .args(["run", "-p"])
+            .arg(&policy)
+            .env("DSBX_ROOT", dir.join("root"))
+            .output()
+            .expect("run dsbx");
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+
+    write("\"PATH=/usr/bin:/bin\", \"DSBX_BIND_IP=127.0.0.1\"");
+    let warned = run();
+    assert!(
+        warned.contains("SIP-protected") && warned.contains("DYLD_INSERT_LIBRARIES"),
+        "a restricted entrypoint with per-sandbox networking must be called out: {warned}"
+    );
+
+    // Without a per-sandbox address nothing depends on the injection, so staying silent is
+    // the point — a warning on every plain `dsbx run` would train people to ignore it.
+    write("\"PATH=/usr/bin:/bin\"");
+    let quiet = run();
+    assert!(
+        !quiet.contains("SIP-protected"),
+        "must not warn when no per-sandbox address is configured: {quiet}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **Claiming a port no longer gets you its traffic.**
+///
+/// `connectx` carries a source port and Seatbelt classes it as `network-outbound`, so the
+/// bind deny never sees it: a sandbox could take an unheld UDP port that way and receive
+/// datagrams addressed to it. That was a real, demonstrated interception.
+///
+/// It is closed by a *different* gate — `network-inbound`, denied and re-allowed only for
+/// the declared ports. The claim still succeeds (nothing stops it taking the port), but the
+/// kernel refuses to deliver, so the attack yields nothing. Asserting on delivery rather
+/// than on the claim is the whole point: an earlier test checked only that the port could be
+/// taken, which is true and harmless.
+#[test]
+fn a_claimed_port_receives_nothing() {
+    let declared = 18530u16;
+    let target = 18531u16; // deliberately NOT declared
+    let dir = unique_dir("claim-recv");
+    let policy = dir.join("policy.toml");
+    std::fs::write(
+        &policy,
+        format!(
+            "command = \"{DSBX}\"\n\
+             args = [\"__claimprobe\", \"{target}\", \"reuse\", \"3000\"]\n\
+             env = [\"PATH=/usr/bin:/bin\", \"DSBX_BIND_IP=127.0.0.1\"]\n\n\
+             [isolation]\n\
+             allow_network = true\n\
+             listen_ports = [{declared}]\n"
+        ),
+    )
+    .unwrap();
+    let child = Command::new(DSBX)
+        .args(["run", "-p"])
+        .arg(&policy)
+        .env("DSBX_ROOT", dir.join("root"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("run dsbx");
+
+    // Give it time to claim, then send exactly what an attacker would be trying to steal.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let _ = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .send_to(b"VICTIM-TRAFFIC", ("127.0.0.1", target));
+
+    let out = child.wait_with_output().expect("probe");
+    let all = String::from_utf8_lossy(&out.stdout).to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The claim itself is expected to succeed — that is not the vulnerability.
+    assert!(
+        all.contains("claim-held") || all.contains("claimed"),
+        "the probe never claimed the port, so this proves nothing: {all}"
+    );
+    assert!(
+        !all.contains("VICTIM-TRAFFIC"),
+        "a claimed port received traffic — the inbound allow-list is not holding: {all}"
+    );
+}
+
 /// **A handed-over socket must actually serve, not merely exist.**
 ///
 /// Under handover the process is given a descriptor dsbx bound, in dsbx's family — an app
@@ -1105,6 +1219,128 @@ fn source_pinning_is_opt_in_and_ignores_a_malformed_scope() {
         let src = source_for("conn-off", "100.64.5.9", "v4", &env);
         assert_ne!(src, "127.0.0.1", "must not pin with {env:?}");
     }
+}
+
+/// A port may be **reached** on one number and **bound** on another.
+///
+/// This is what lets two sandboxes that publish the same port share a node: the second one's
+/// socket is placed somewhere free, and the launcher redirects the published port to it. The
+/// workload is not involved — it asks for the port it has always asked for and is handed a
+/// socket, which is the whole point, since a workload that cannot be injected into is also
+/// one that cannot be told anything.
+#[test]
+fn a_listen_port_may_be_bound_somewhere_else() {
+    // Distinct ports: declaring one PRE-BINDS it, and these tests run in parallel. Check for
+    // a clash with `grep -E '\b(1[0-9]{4}|2[0-9]{4})(u16)?\b'` — a plain `\b18171\b` does not
+    // match `18171u16`, which is how two of these ports got double-booked once already.
+    let (published, bound) = (18171u16, 20171u16);
+    let (ok, out) = try_probe(
+        "portmap",
+        "v4",
+        published,
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &format!("listen_ports = [{{ port = {published}, bind = {bound} }}]"),
+    );
+    assert!(ok, "asking for the published port should succeed: {out}");
+    assert_eq!(
+        out,
+        format!("bound 127.0.0.1:{bound}"),
+        "the socket must sit on the bind port, not the one the workload asked for"
+    );
+}
+
+/// A bare number keeps meaning what it always did. Policy files in the wild are written this
+/// way, and the mapped form must be an addition rather than a change.
+#[test]
+fn a_bare_listen_port_still_binds_that_port() {
+    let port = 18172u16;
+    let (ok, out) = try_probe(
+        "portmap-bare",
+        "v4",
+        port,
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &format!("listen_ports = [{port}]"),
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, format!("bound 127.0.0.1:{port}"));
+}
+
+/// **`listen_mode = "self"`: the process binds, but only what it was granted.**
+///
+/// This is the mode for a workload the interposer cannot reach. Under the default the only
+/// way to get a listening socket is the handover, which arrives through the injected dylib —
+/// so a binary macOS strips the injection from cannot listen at all. Here it binds for
+/// itself, and the profile is what bounds it.
+///
+/// Both halves matter and both are asserted: the granted port must work, and anything else
+/// must be refused. A mode that only did the first would be a hole, not a feature.
+#[test]
+fn self_bind_allows_the_granted_port_and_nothing_else() {
+    // Distinct ports: see the note on `a_listen_port_may_be_bound_somewhere_else`.
+    let granted = 20175u16;
+    let published = 18175u16;
+    let other = 18176u16;
+
+    let iso = format!(
+        "listen_ports = [{{ port = {published}, bind = {granted} }}]\n\
+         listen_mode = \"self\"\n"
+    );
+    let (ok, out) = try_probe(
+        "selfbind-granted",
+        "v4",
+        granted,
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &iso,
+    );
+    assert!(
+        ok,
+        "the granted port must be bindable by the process: {out}"
+    );
+    assert_eq!(out, format!("bound 127.0.0.1:{granted}"));
+
+    let (ok2, out2) = try_probe(
+        "selfbind-other",
+        "v4",
+        other,
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &iso,
+    );
+    assert!(
+        !ok2,
+        "a port that was not granted must still be refused, or the mode is a hole: {out2}"
+    );
+
+    // The port a caller uses is NOT the one the process may bind — pf redirects it to the
+    // granted one. Binding it directly must be refused like any other ungranted port, or two
+    // sandboxes publishing the same number would collide exactly as before.
+    let (ok3, out3) = try_probe(
+        "selfbind-published",
+        "v4",
+        published,
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &iso,
+    );
+    assert!(
+        !ok3,
+        "the published port is not the bindable one and must be refused: {out3}"
+    );
+}
+
+/// The default is unchanged: no `listen_mode` means handover, and the process binds nothing.
+#[test]
+fn without_self_bind_the_process_still_cannot_bind() {
+    let port = 18177u16;
+    let (ok, out) = try_probe(
+        "selfbind-default",
+        "v4",
+        port + 1,
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &format!("listen_ports = [{port}]"),
+    );
+    assert!(
+        !ok,
+        "handover mode must still refuse a bind the process performs itself: {out}"
+    );
 }
 
 /// The same rewrite against a REAL per-sandbox interface alias rather than loopback.

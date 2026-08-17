@@ -111,9 +111,15 @@ pub fn identity_rules(identities: &[Identity], overlay_cidr: &str, overlay_port:
         if !is_ip(&id.ip) {
             continue;
         }
+        // Labelled so the drops can be attributed back to a sandbox. This rule is the one
+        // that fails *silently*: `block drop` sends nothing back, so a workload it catches
+        // hangs until it times out with nothing in any log to explain it. The label is what
+        // lets the agent notice and say so — see [`antispoof_drops`].
         s.push_str(&format!(
-            "block drop out quick inet from ! {} to {overlay_cidr} user {}\n",
-            id.ip, id.uid
+            "block drop out quick inet from ! {} to {overlay_cidr} user {} label \"{}\"\n",
+            id.ip,
+            id.uid,
+            antispoof_label(id.uid)
         ));
         // Every uid, not a range: `user <uid>` is the form measured to be honoured on the
         // send side, and a `>=` comparison — while it parses — is the same shape as the
@@ -125,6 +131,182 @@ pub fn identity_rules(identities: &[Identity], overlay_cidr: &str, overlay_port:
                 id.uid
             ));
         }
+        // A record, not a grant.
+        //
+        // pf stamps every state entry with the rule that created it, so one rule per sandbox
+        // makes a rule index an identity — and a state outlives the socket, which is the only
+        // way to attribute a datagram from a workload that sent it and exited (see
+        // `crate::pfstate`).
+        //
+        // It grants nothing. There is no default-deny outbound for it to override, it is not
+        // `quick`, and it sits after the blocks above — so a forged source is still dropped
+        // before this is reached, and any `quick` rule below still wins, because pf takes the
+        // last match unless one is marked quick.
+        s.push_str(&format!(
+            "pass out inet from any to {overlay_cidr} user {} keep state label \"{}\"\n",
+            id.uid,
+            crate::pfstate::identity_label(id.uid)
+        ));
+    }
+    s
+}
+
+/// The pf label carried by a sandbox's anti-spoof rule.
+fn antispoof_label(uid: u32) -> String {
+    format!("fleet-antispoof-{uid}")
+}
+
+/// How many packets each sandbox's anti-spoof rule has thrown away, by uid.
+///
+/// Reads pf's label counters. The columns are
+/// `<label> <evaluations> <packets> <bytes> <in-pkts> <in-bytes> <out-pkts> <out-bytes>`, and
+/// the one that matters is **packets** — the third. `evaluations` counts every packet the rule
+/// was *considered* for, matched or not, so it climbs constantly on a busy node and says
+/// nothing about drops. Measured on a real drop: evaluations went 13 -> 124 while packets went
+/// 0 -> 3. Reading the wrong column here would turn a useful signal into noise, which is how
+/// this output has been misread before.
+pub fn antispoof_drops() -> BTreeMap<u32, u64> {
+    let Ok(out) = Command::new("pfctl").arg("-sl").output() else {
+        return BTreeMap::new();
+    };
+    let mut m = BTreeMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut f = line.split_whitespace();
+        let (Some(label), Some(_evaluations), Some(packets)) = (f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let Some(uid) = label.strip_prefix("fleet-antispoof-") else {
+            continue;
+        };
+        if let (Ok(uid), Ok(packets)) = (uid.parse::<u32>(), packets.parse::<u64>()) {
+            m.insert(uid, packets);
+        }
+    }
+    m
+}
+
+/// Rules that let a workload reach a **co-located** sandbox, with policy enforced by uid.
+///
+/// # The problem these solve
+///
+/// Intra-node traffic never touches the overlay, so nothing corrects its source — and for a
+/// workload the bind interposer cannot reach, the kernel picks the *destination's* address
+/// rather than the sandbox's own. The anti-spoof rule then drops it, correctly: a packet from
+/// A carrying B's address, arriving at B, is an impersonation.
+///
+/// # Why identity does not need to be in the packet
+///
+/// A source address is only a *carrier* for identity. Here the identity is already available
+/// where it matters: pf matches `user` on the way out, and a uid is the one thing a workload
+/// cannot change. So the decision is made at the sender and the kernel's choice of source is
+/// simply allowed to stand.
+///
+/// ```text
+/// block drop out quick inet from any to <target> user <uid>   # denied pairs, FIRST
+/// pass  out quick inet from <target> to <target>              # the source the kernel picks
+/// pass  in  quick inet from <target> to <target>              # so the inbound deny lets it by
+/// ```
+///
+/// Ordering is the design, and each line earns its place:
+///
+/// * the denies come first, so a pair policy forbids is dropped before anything permits it;
+/// * `from <target> to <target>` is deliberately narrow — a sandbox that binds a *neighbour's*
+///   address and aims elsewhere matches none of this and still meets the anti-spoof rule,
+///   which is emitted after these and is unchanged (measured: its counter still rises);
+/// * the inbound pass is what stops [`compile`]'s default-deny from eating traffic that has
+///   already been vetted on the way out.
+///
+/// # The obligation this creates
+///
+/// That inbound pass admits co-located traffic **on the strength of it having been checked
+/// outbound**. So the mirroring here has to be complete: a policy that is not mirrored is a
+/// policy that is not enforced between neighbours. Both directions are therefore mirrored —
+/// a target's `allow_from` and a sender's `allow_to` — and a pair is denied if *either* says
+/// so, matching what [`compile`] does with addresses.
+///
+/// A sender whose App cannot be identified is treated as denied wherever a target restricts
+/// its inbound. An address is only mapped to an App once that App reports it, so a replica
+/// that has just started would otherwise get a window in which it is subject to no policy.
+///
+/// # What it costs
+///
+/// The receiving workload sees **its own address** as the peer, not the sender's. Identity is
+/// enforced, not conveyed — right for policy, wrong for a workload that authenticates by peer
+/// address. There is no knob that recovers this; it is the price of not rewriting the packet.
+pub fn intra_node_rules(
+    policies: &[Policy],
+    app_ips: &BTreeMap<String, Vec<String>>,
+    identities: &[Identity],
+) -> String {
+    // Same merge as `compile`: two policies naming one target are additive, so a target's
+    // allow-list is the union of everything said about it.
+    /// A target's merged allow-lists: (who may reach it, who it may reach). `None` on a side
+    /// means no policy restricts that direction. Same shape `compile` uses.
+    type Lists<'a> = (Option<Vec<&'a str>>, Option<Vec<&'a str>>);
+
+    let mut merged: BTreeMap<&str, Lists> = BTreeMap::new();
+    for p in policies {
+        let e = merged.entry(p.target.as_str()).or_insert((None, None));
+        if let Some(from) = &p.allow_from {
+            e.0.get_or_insert_with(Vec::new)
+                .extend(from.iter().map(String::as_str));
+        }
+        if let Some(to) = &p.allow_to {
+            e.1.get_or_insert_with(Vec::new)
+                .extend(to.iter().map(String::as_str));
+        }
+    }
+
+    // Which App each address belongs to, for the addresses that are local sandboxes.
+    let mut app_of: BTreeMap<&str, &str> = BTreeMap::new();
+    for (app, ips) in app_ips {
+        for ip in ips {
+            app_of.insert(ip.as_str(), app.as_str());
+        }
+    }
+    let locals: Vec<(&Identity, Option<&str>)> = identities
+        .iter()
+        .filter(|i| is_ip(&i.ip))
+        .map(|i| (i, app_of.get(i.ip.as_str()).copied()))
+        .collect();
+    if locals.is_empty() {
+        return String::new();
+    }
+
+    let mut s = String::new();
+    for (sender, sender_app) in &locals {
+        for (target, target_app) in &locals {
+            let lists = target_app.and_then(|a| merged.get(a));
+            let denied_inbound = match (lists.and_then(|l| l.0.as_ref()), sender_app) {
+                // The target restricts who may reach it, and this sender is not on the list —
+                // or cannot be identified, which is treated the same way.
+                (Some(from), Some(app)) => !from.contains(app),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let denied_egress = match (
+                sender_app
+                    .and_then(|a| merged.get(a))
+                    .and_then(|l| l.1.as_ref()),
+                target_app,
+            ) {
+                (Some(to), Some(app)) => !to.contains(app),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if denied_inbound || denied_egress {
+                s.push_str(&format!(
+                    "block drop out quick inet from any to {} user {}\n",
+                    target.ip, sender.uid
+                ));
+            }
+        }
+    }
+    // Everything not denied above may use the source the kernel picked for it.
+    for (target, _) in &locals {
+        s.push_str(&format!("pass out quick inet from {0} to {0}\n", target.ip));
+        s.push_str(&format!("pass in quick inet from {0} to {0}\n", target.ip));
     }
     s
 }
@@ -147,10 +329,18 @@ pub struct Policy {
 /// pf's `flags` keyword is TCP-only: TCP is matched on the SYN (`flags S/SA`) so only *new*
 /// connections are denied, while UDP has no such handshake to key on and relies on pf's
 /// state table — a datagram belonging to an existing state never reaches the ruleset at all.
+///
+/// `listen_map` gives, per replica address, where that replica's published ports actually
+/// listen (see [`crate::listenport`]). It matters for exactly one rule below and the reason is
+/// easy to miss: pf applies **translation before filtering on the way in**, so by the time a
+/// filter rule is evaluated, a redirect has already rewritten the destination port. A grant
+/// written against the published port would match nothing, the default-deny underneath would
+/// take the packet, and an Ingress would stop working with no rule anywhere looking wrong.
 pub fn compile(
     policies: &[Policy],
     app_ips: &BTreeMap<String, Vec<String>>,
     exposed: &BTreeMap<String, Vec<u16>>,
+    listen_map: &BTreeMap<String, crate::listenport::Assignment>,
 ) -> String {
     /// A target's merged allow-lists: (who may reach it, who it may reach). `None` on a
     /// side means no policy restricts that direction.
@@ -214,6 +404,13 @@ pub fn compile(
                 // less than an outside client already has. Every other port of the App
                 // stays behind the deny.
                 for port in exposed.get(*target).into_iter().flatten() {
+                    // The port the packet carries once it reaches the filter, which is the
+                    // private one for a replica that binds its own sockets — see this
+                    // function's docs for why using the published port here would silently
+                    // close the Ingress.
+                    let port = listen_map
+                        .get(t.as_str())
+                        .map_or(*port, |a| a.listen_port(*port));
                     s.push_str(&format!(
                         "pass in quick inet proto tcp from any to {t} port {port} flags S/SA\n"
                     ));
@@ -270,6 +467,49 @@ pub struct NetPolicy {
     hooked: bool,
     was_enabled: bool,
     last: String,
+    last_translation: String,
+    /// Anti-spoof drop counts at the previous report, so only a rise is mentioned.
+    last_drops: BTreeMap<u32, u64>,
+}
+
+/// Splice a ruleset together in the order pf demands.
+///
+/// pf requires translation rules (`rdr`, `nat`) to appear **before** any filter rule, and
+/// rejects the entire ruleset otherwise — so appending everything to the end of the system
+/// config, which is where the filter rules already are, silently disables all enforcement
+/// rather than adding to it.
+///
+/// Translation therefore goes in ahead of the first filter rule, and filter rules go on the
+/// end. The section boundary is the first line beginning `anchor`, `pass`, `block` or
+/// `load anchor`; `nat-anchor`, `rdr-anchor` and `scrub-anchor` are deliberately not in that
+/// list, since they belong to the earlier sections and inserting before them would put our
+/// rules ahead of the system's own translation.
+fn compose(base: &str, translation: &str, filter: &str) -> String {
+    let starts_filter = |line: &str| {
+        let l = line.trim_start();
+        l.starts_with("anchor")
+            || l.starts_with("pass")
+            || l.starts_with("block")
+            || l.starts_with("load anchor")
+    };
+    let mut out = String::new();
+    let mut placed = translation.trim().is_empty();
+    for line in base.lines() {
+        if !placed && starts_filter(line) {
+            out.push_str("# fleet port redirects\n");
+            out.push_str(translation);
+            placed = true;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !placed {
+        out.push_str("# fleet port redirects\n");
+        out.push_str(translation);
+    }
+    out.push_str("\n# fleet network policy\n");
+    out.push_str(filter);
+    out
 }
 
 impl NetPolicy {
@@ -278,6 +518,9 @@ impl NetPolicy {
     }
 
     /// Recompile + reload pf policy, but only when the ruleset changed.
+    // Each input is a distinct, independently-sourced part of the ruleset; bundling them into
+    // a struct would only move the same list one line up.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
         policies: &[Policy],
@@ -286,18 +529,37 @@ impl NetPolicy {
         identities: &[Identity],
         overlay_cidr: &str,
         overlay_port: u16,
+        listen: &BTreeMap<String, (String, crate::listenport::Assignment)>,
     ) {
         if !keg::network::is_root() {
             return;
         }
+        // The redirects and the ports the policy matches on are derived from the SAME
+        // assignment here, rather than passed in separately. They have to agree — a redirect
+        // rewrites the destination port before the filter sees it — and deriving both from
+        // one input is what makes disagreeing impossible rather than merely unlikely.
+        let translation = crate::listenport::redirect_rules(listen);
+        let by_ip: BTreeMap<String, crate::listenport::Assignment> = listen
+            .values()
+            .map(|(ip, a)| (ip.clone(), a.clone()))
+            .collect();
         // Identity first: it is what every rule below depends on being true, and it
         // applies whether or not any NetworkPolicy exists.
         let rules = format!(
-            "{}{}",
+            "{}{}{}{}",
+            // FIRST, ahead of the anti-spoof rules: co-located traffic carries the
+            // destination's address rather than the sender's, and these are what decide it —
+            // by uid, at the sender. Anything they do not match falls through to anti-spoof
+            // exactly as before, which is what keeps a forged neighbour address blocked.
+            intra_node_rules(policies, app_ips, identities),
             identity_rules(identities, overlay_cidr, overlay_port),
-            compile(policies, app_ips, exposed)
+            // Before the policy rules, and `quick`: this drops traffic that was addressed to
+            // a private port on somewhere it was never meant to be reachable, which no policy
+            // below would have had a reason to consider.
+            crate::listenport::confine_rules(listen, overlay_cidr),
+            compile(policies, app_ips, exposed, &by_ip)
         );
-        if rules == self.last {
+        if rules == self.last && translation == self.last_translation {
             return;
         }
         if !self.hooked {
@@ -308,7 +570,7 @@ impl NetPolicy {
             }
         }
         let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
-        let combined = format!("{base}\n# fleet network policy\n{rules}");
+        let combined = compose(&base, &translation, &rules);
         // Feed the ruleset to `pfctl -f -` on stdin rather than staging it in a shared temp
         // file: a fixed, predictable path under a world-writable dir (`/tmp/...`) that root
         // then loads is a symlink/TOCTOU foothold — a local user could pre-plant the path or
@@ -316,6 +578,39 @@ impl NetPolicy {
         // as root. Nothing touches the filesystem this way.
         let _ = load_ruleset(&combined);
         self.last = rules;
+        self.last_translation = translation;
+    }
+
+    /// Say something when a sandbox's traffic is being silently thrown away.
+    ///
+    /// `block drop` returns nothing to the sender, so a workload whose packets this rule
+    /// catches simply hangs — no error, no log, nothing to search for. The usual cause is a
+    /// workload the bind interposer could not be injected into: its source address is never
+    /// corrected, and for a destination on its **own node** nothing else corrects it either,
+    /// because intra-node traffic does not pass through the overlay. See docs/networking.md.
+    ///
+    /// Only reports a *rise*, and only once per report, so a node that dropped something an
+    /// hour ago stays quiet.
+    pub fn report_drops(&mut self, ip_of_uid: &BTreeMap<u32, String>) {
+        if !keg::network::is_root() {
+            return;
+        }
+        for (uid, count) in antispoof_drops() {
+            let before = self.last_drops.get(&uid).copied().unwrap_or(0);
+            // A reload resets the counters; treat a decrease as a fresh start rather than
+            // reporting a negative rise.
+            if count > before {
+                tracing::warn!(
+                    uid,
+                    ip = ip_of_uid.get(&uid).map(String::as_str).unwrap_or("?"),
+                    dropped = count - before,
+                    "a sandbox is sending from an address that is not its own, and pf is \
+                     discarding it silently. Most often a workload the bind interposer could \
+                     not be injected into (see docs/networking.md, L1)"
+                );
+            }
+            self.last_drops.insert(uid, count);
+        }
     }
 
     /// Restore pf on shutdown (root).
@@ -364,6 +659,232 @@ pub(crate) fn load_ruleset(ruleset: &str) -> std::io::Result<std::process::ExitS
 
 #[cfg(test)]
 mod tests {
+    /// Each sandbox's anti-spoof rule carries its own label, which is what lets a drop be
+    /// attributed back to the workload it silently cost.
+    #[test]
+    fn anti_spoof_rules_are_labelled_per_sandbox() {
+        let rules = identity_rules(&ids(), "100.64.0.0/10", 51820);
+        assert!(rules.contains("label \"fleet-antispoof-21002\""), "{rules}");
+        assert!(rules.contains("label \"fleet-antispoof-21003\""), "{rules}");
+        // Distinct per sandbox, or the counter could not say which one is affected.
+        assert_ne!(antispoof_label(21002), antispoof_label(21003));
+    }
+
+    // --- intra-node (uid-keyed) enforcement -------------------------------------------
+    //
+    // These matter more than their size suggests. The inbound `pass ... from <t> to <t>`
+    // admits co-located traffic on the strength of it having been vetted OUTBOUND, so a
+    // policy these fail to mirror is a policy that is not enforced between neighbours.
+
+    /// An app map matching `ids()` — which are 100.64.0.2 (uid 21002) and 100.64.0.3
+    /// (uid 21003). The shared `app_ips()` fixture uses different addresses, and an address
+    /// that no App claims is deliberately treated as unidentifiable, so reusing it here would
+    /// have every sender denied for the wrong reason.
+    fn local_ips() -> BTreeMap<String, Vec<String>> {
+        [
+            ("db".to_string(), vec!["100.64.0.2".to_string()]),
+            ("api".to_string(), vec!["100.64.0.3".to_string()]),
+        ]
+        .into()
+    }
+
+    /// With no policy at all, neighbours may talk — and the only rules are the permissive
+    /// ones. Nothing is denied, because nothing said to deny it.
+    #[test]
+    fn with_no_policy_neighbours_may_reach_each_other() {
+        let r = intra_node_rules(&[], &local_ips(), &ids());
+        assert!(!r.contains("block"), "nothing should be denied: {r}");
+        assert!(r.contains("pass out quick inet from 100.64.0.2 to 100.64.0.2"));
+        assert!(r.contains("pass in quick inet from 100.64.0.2 to 100.64.0.2"));
+    }
+
+    /// A target's inbound allow-list is mirrored by uid: a sender not on it is denied at the
+    /// source, where its identity is, rather than at the target, where its address is wrong.
+    #[test]
+    fn an_inbound_policy_is_mirrored_onto_the_senders_uid() {
+        // db admits only `web`, which is not local here — so api (uid 21003) is denied.
+        let r = intra_node_rules(&[inbound("db", &["web"])], &local_ips(), &ids());
+        assert!(
+            r.contains("block drop out quick inet from any to 100.64.0.2 user 21003"),
+            "api's uid must be denied at the source: {r}"
+        );
+        // …and the deny must precede the pass that would otherwise admit it.
+        let deny = r.find("block drop out quick inet from any to 100.64.0.2 user 21003");
+        let pass = r.find("pass out quick inet from 100.64.0.2 to 100.64.0.2");
+        assert!(
+            deny < pass,
+            "the deny must come first, or it never applies:\n{r}"
+        );
+    }
+
+    /// The allowed sender is NOT denied — the mirror grants by omission, the same way
+    /// `compile` does.
+    #[test]
+    fn a_permitted_sender_is_left_alone() {
+        let r = intra_node_rules(&[inbound("db", &["api"])], &local_ips(), &ids());
+        assert!(
+            !r.contains("to 100.64.0.2 user 21003"),
+            "api is on db's allow-list and must not be denied: {r}"
+        );
+    }
+
+    /// The sender's OWN egress policy is mirrored too. Without this, adding the permissive
+    /// rules would let a locked-down App reach a neighbour it is forbidden to talk to — the
+    /// address-matched egress rule cannot catch it, because the address is wrong.
+    #[test]
+    fn an_egress_policy_is_mirrored_too() {
+        let r = intra_node_rules(&[egress("api", &["web"])], &local_ips(), &ids());
+        assert!(
+            r.contains("block drop out quick inet from any to 100.64.0.2 user 21003"),
+            "api may only reach web, so its uid must be denied toward db: {r}"
+        );
+    }
+
+    /// Either direction denying is enough — matching `compile`, where the target's inbound
+    /// deny and the sender's egress deny both apply.
+    #[test]
+    fn either_direction_denying_is_enough() {
+        let both = intra_node_rules(
+            &[inbound("db", &["api"]), egress("api", &["web"])],
+            &local_ips(),
+            &ids(),
+        );
+        assert!(
+            both.contains("block drop out quick inet from any to 100.64.0.2 user 21003"),
+            "db admits api, but api may not reach db — the pair must still be denied: {both}"
+        );
+    }
+
+    /// A sender whose App is unknown is denied wherever a target restricts inbound. An
+    /// address is only mapped to an App once that App reports it, so trusting the gap would
+    /// give a just-started replica a window in which no policy applies to it.
+    #[test]
+    fn an_unidentifiable_sender_is_denied_rather_than_trusted() {
+        // Only `db` is mapped; 100.64.1.3 belongs to no known App.
+        let partial: BTreeMap<String, Vec<String>> =
+            [("db".to_string(), vec!["100.64.0.2".to_string()])].into();
+        let r = intra_node_rules(&[inbound("db", &["api"])], &partial, &ids());
+        assert!(
+            r.contains("block drop out quick inet from any to 100.64.0.2 user 21003"),
+            "an unidentifiable sender must not be admitted by default: {r}"
+        );
+    }
+
+    /// The permissive rules are deliberately narrow: `from <t> to <t>` and nothing wider. A
+    /// sandbox binding a NEIGHBOUR's address and aiming elsewhere matches none of them and
+    /// still meets the anti-spoof rule.
+    #[test]
+    fn the_permissive_rules_only_cover_the_self_addressed_case() {
+        let r = intra_node_rules(&[], &local_ips(), &ids());
+        for line in r.lines().filter(|l| l.starts_with("pass ")) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (from, to) = (f[f.len() - 3], f[f.len() - 1]);
+            assert_eq!(
+                from, to,
+                "a permissive rule must only admit traffic addressed to itself: {line}"
+            );
+        }
+    }
+
+    /// **An Ingress grant must name the port the packet will actually carry.**
+    ///
+    /// pf translates before it filters on the way in, so for a replica whose published port is
+    /// redirected to a private one, the packet reaching the filter carries the *private*
+    /// port. A grant written against the published port matches nothing, the default-deny
+    /// below it takes the packet, and the Ingress stops working — with every rule in the
+    /// ruleset looking perfectly reasonable.
+    #[test]
+    fn an_ingress_grant_follows_the_port_the_replica_listens_on() {
+        let exposed: BTreeMap<String, Vec<u16>> = [("db".to_string(), vec![5432])].into();
+        // 100.64.0.5 is `db`'s address in these fixtures; it listens on 20000 instead.
+        let mut moved = crate::listenport::Assignment::default();
+        moved.moved.insert(5432, 20000);
+        let listen: BTreeMap<String, crate::listenport::Assignment> =
+            [("100.64.0.5".to_string(), moved)].into();
+
+        let rules = compile(&[inbound("db", &["api"])], &app_ips(), &exposed, &listen);
+        assert!(
+            rules.contains("pass in quick inet proto tcp from any to 100.64.0.5 port 20000"),
+            "the grant must name the port the packet carries after translation: {rules}"
+        );
+        assert!(
+            !rules.contains("to 100.64.0.5 port 5432"),
+            "a grant on the published port would never match: {rules}"
+        );
+
+        // …and a replica that was not moved is untouched, which is every replica by default.
+        let plain = compile(
+            &[inbound("db", &["api"])],
+            &app_ips(),
+            &exposed,
+            &no_moves(),
+        );
+        assert!(
+            plain.contains("pass in quick inet proto tcp from any to 100.64.0.5 port 5432"),
+            "an unmoved replica keeps its published port: {plain}"
+        );
+    }
+
+    /// pf rejects a ruleset whose translation rules follow a filter rule — and a rejected
+    /// ruleset means *nothing* is enforced, not that the redirects are missing. So the
+    /// ordering is asserted directly, on a base that has the same shape as the system's.
+    #[test]
+    fn translation_is_spliced_before_the_filter_section() {
+        let base = "scrub-anchor \"com.apple/*\"\n\
+                    nat-anchor \"com.apple/*\"\n\
+                    rdr-anchor \"com.apple/*\"\n\
+                    anchor \"com.apple/*\"\n\
+                    load anchor \"com.apple\" from \"/etc/pf.anchors/com.apple\"\n";
+        let out = super::compose(
+            base,
+            "rdr inet proto tcp from any to 1.2.3.4 -> 1.2.3.4\n",
+            "block drop out quick inet from any to any\n",
+        );
+        let rdr = out.find("rdr inet proto tcp").expect("redirect missing");
+        // Matched at the start of a line: "anchor" is also a substring of "scrub-anchor",
+        // "nat-anchor" and "rdr-anchor", and finding one of those instead would compare
+        // against the wrong boundary entirely.
+        let filter_anchor = out.find("\nanchor \"com.apple/*\"").unwrap();
+        let block = out
+            .find("block drop out quick")
+            .expect("filter rule missing");
+        assert!(
+            rdr < filter_anchor,
+            "redirect landed after the filter anchor"
+        );
+        assert!(rdr < block, "redirect landed after a filter rule");
+        // ...but not ahead of the system's own translation anchors, which belong first.
+        assert!(
+            out.find("rdr-anchor").unwrap() < rdr,
+            "our redirect jumped ahead of the system rdr-anchor"
+        );
+    }
+
+    /// With nothing to redirect the base must come through untouched — no stray marker, and
+    /// certainly no empty translation section that changes how pf parses the rest.
+    #[test]
+    fn no_redirects_leaves_the_base_alone() {
+        let base = "anchor \"com.apple/*\"\n";
+        let out = super::compose(base, "", "block drop in all\n");
+        assert!(!out.contains("port redirects"));
+        assert!(out.starts_with("anchor \"com.apple/*\"\n"));
+        assert!(out.contains("block drop in all"));
+    }
+
+    /// A base with no filter section at all (an empty or minimal /etc/pf.conf) must still
+    /// come out in a valid order rather than dropping the redirects on the floor.
+    #[test]
+    fn a_base_without_filter_rules_still_gets_its_redirects() {
+        let out = super::compose(
+            "",
+            "rdr inet from any to 1.2.3.4 -> 1.2.3.4\n",
+            "block drop in all\n",
+        );
+        let rdr = out.find("rdr inet").expect("redirect missing");
+        let block = out.find("block drop in all").unwrap();
+        assert!(rdr < block);
+    }
+
     use super::*;
 
     fn app_ips() -> BTreeMap<String, Vec<String>> {
@@ -377,6 +898,11 @@ mod tests {
     }
     /// No Ingress publishes anything — the shape most of these tests want.
     fn no_ingress() -> BTreeMap<String, Vec<u16>> {
+        BTreeMap::new()
+    }
+    /// No replica listens anywhere but on the port it published — the ordinary case, and what
+    /// every test below assumes unless it says otherwise.
+    fn no_moves() -> BTreeMap<String, crate::listenport::Assignment> {
         BTreeMap::new()
     }
     fn inbound(target: &str, from: &[&str]) -> Policy {
@@ -397,7 +923,12 @@ mod tests {
     #[test]
     fn compiles_allow_list_and_default_deny() {
         // only `api` may reach `db`
-        let rules = compile(&[inbound("db", &["api"])], &app_ips(), &no_ingress());
+        let rules = compile(
+            &[inbound("db", &["api"])],
+            &app_ips(),
+            &no_ingress(),
+            &no_moves(),
+        );
 
         // api -> db allowed, on both protocols
         assert!(
@@ -420,7 +951,12 @@ mod tests {
     /// is not default-deny at all, and that was true of every policy before this.
     #[test]
     fn a_denied_app_is_denied_on_udp_too() {
-        let rules = compile(&[inbound("db", &[])], &app_ips(), &no_ingress());
+        let rules = compile(
+            &[inbound("db", &[])],
+            &app_ips(),
+            &no_ingress(),
+            &no_moves(),
+        );
         assert!(rules.contains("block drop in quick inet proto udp from any to 100.64.0.5"));
         assert!(
             rules.contains("block drop in quick inet proto tcp from any to 100.64.0.5 flags S/SA")
@@ -434,7 +970,12 @@ mod tests {
     /// Egress restricts who the target may CALL, inside the cluster only.
     #[test]
     fn egress_allows_the_named_apps_and_denies_the_rest_of_the_cluster() {
-        let rules = compile(&[egress("web", &["api"])], &app_ips(), &no_ingress());
+        let rules = compile(
+            &[egress("web", &["api"])],
+            &app_ips(),
+            &no_ingress(),
+            &no_moves(),
+        );
         assert!(rules.contains("pass out quick inet from 100.64.2.1 to 100.64.1.3"));
         assert!(rules.contains(
             "block drop out quick inet proto tcp from 100.64.2.1 to 100.64.0.0/10 flags S/SA"
@@ -452,7 +993,12 @@ mod tests {
     /// question, not an orchestration one.
     #[test]
     fn egress_never_blocks_traffic_leaving_the_cluster() {
-        let rules = compile(&[egress("web", &["api"])], &app_ips(), &no_ingress());
+        let rules = compile(
+            &[egress("web", &["api"])],
+            &app_ips(),
+            &no_ingress(),
+            &no_moves(),
+        );
         for line in rules.lines().filter(|l| l.starts_with("block drop out")) {
             assert!(
                 line.ends_with("100.64.0.0/10") || line.ends_with("100.64.0.0/10 flags S/SA"),
@@ -466,7 +1012,12 @@ mod tests {
     /// merely restricts who it calls stop answering anyone, which is a baffling failure.
     #[test]
     fn an_egress_only_policy_keeps_the_target_answerable() {
-        let rules = compile(&[egress("web", &["api"])], &app_ips(), &no_ingress());
+        let rules = compile(
+            &[egress("web", &["api"])],
+            &app_ips(),
+            &no_ingress(),
+            &no_moves(),
+        );
         assert!(
             rules.contains("pass in quick inet from any to 100.64.2.1"),
             "inbound stays open, and stateful so replies match state: {rules}"
@@ -477,6 +1028,7 @@ mod tests {
             &[egress("web", &["api"]), inbound("web", &["api"])],
             &app_ips(),
             &no_ingress(),
+            &no_moves(),
         );
         assert!(
             !both.contains("pass in quick inet from any to 100.64.2.1"),
@@ -492,7 +1044,7 @@ mod tests {
             allow_from: Some(vec!["api".into()]),
             allow_to: Some(vec!["cache".into()]),
         };
-        let rules = compile(&[p], &app_ips(), &no_ingress());
+        let rules = compile(&[p], &app_ips(), &no_ingress(), &no_moves());
         assert!(rules.contains("pass in quick inet proto tcp from 100.64.1.3 to 100.64.2.1"));
         assert!(rules.contains("pass out quick inet from 100.64.2.1 to 100.64.3.7"));
         assert!(rules.contains("block drop in quick inet proto udp from any to 100.64.2.1"));
@@ -513,6 +1065,7 @@ mod tests {
             &[inbound("db", &["api"]), inbound("db", &["web"])],
             &app_ips(),
             &no_ingress(),
+            &no_moves(),
         );
         assert!(
             rules.contains("pass in quick inet proto tcp from 100.64.1.3 to 100.64.0.5 flags S/SA"),
@@ -535,6 +1088,7 @@ mod tests {
             &[inbound("web", &["api"]), egress("web", &["db"])],
             &app_ips(),
             &no_ingress(),
+            &no_moves(),
         );
         assert!(rules.contains("pass in quick inet proto tcp from 100.64.1.3 to 100.64.2.1"));
         assert!(rules.contains("pass out quick inet from 100.64.2.1 to 100.64.0.5"));
@@ -552,7 +1106,12 @@ mod tests {
     #[test]
     fn an_ingress_published_port_stays_reachable_through_a_policy() {
         let exposed: BTreeMap<String, Vec<u16>> = [("db".to_string(), vec![5432])].into();
-        let rules = compile(&[inbound("db", &["api"])], &app_ips(), &exposed);
+        let rules = compile(
+            &[inbound("db", &["api"])],
+            &app_ips(),
+            &exposed,
+            &no_moves(),
+        );
 
         // The published port is open to anyone…
         assert!(rules
@@ -576,7 +1135,12 @@ mod tests {
     #[test]
     fn only_the_published_port_is_granted() {
         let exposed: BTreeMap<String, Vec<u16>> = [("db".to_string(), vec![5432])].into();
-        let rules = compile(&[inbound("db", &["api"])], &app_ips(), &exposed);
+        let rules = compile(
+            &[inbound("db", &["api"])],
+            &app_ips(),
+            &exposed,
+            &no_moves(),
+        );
         assert_eq!(
             rules.matches("port 5432").count(),
             2, // tcp + udp
@@ -585,7 +1149,12 @@ mod tests {
         assert!(!rules.contains("port 9999"));
 
         // And an App with no Ingress gets no such grant at all.
-        let plain = compile(&[inbound("db", &["api"])], &app_ips(), &no_ingress());
+        let plain = compile(
+            &[inbound("db", &["api"])],
+            &app_ips(),
+            &no_ingress(),
+            &no_moves(),
+        );
         assert!(!plain.contains("from any to 100.64.0.5 port"));
     }
 
@@ -633,13 +1202,23 @@ mod tests {
         );
         assert_eq!(
             rules.lines().count(),
-            4,
-            "two rules per sandbox — anti-spoof and the overlay-port block — both outbound"
+            6,
+            "three per sandbox: anti-spoof, the overlay-port block, and the state-recording \
+             pass — all outbound"
         );
         assert!(
             rules.lines().all(|l| l.contains(" out ")),
             "every identity rule is outbound: {rules}"
         );
+        // The third one passes, so be explicit that it is a record and not a grant: it must
+        // never be `quick`, or it would override the two blocks above it.
+        for l in rules.lines().filter(|l| l.starts_with("pass ")) {
+            assert!(
+                !l.contains("quick"),
+                "the state-recording pass must not be quick, or it overrides the blocks: {l}"
+            );
+            assert!(l.contains("keep state"), "it exists to create state: {l}");
+        }
     }
 
     /// The SEND rule is scoped to the overlay: traffic leaving the cluster is sourced from
@@ -654,9 +1233,13 @@ mod tests {
             // address, which is the whole reason it needs its own rule.
             .filter(|l| l.contains("from ! "))
         {
+            // The label is the last thing on the line and says nothing about scope; strip it
+            // so this still checks that the rule ENDS at the overlay scope rather than
+            // merely mentioning it somewhere.
+            let scope = line.split(" label \"").next().unwrap_or(line);
             assert!(
-                line.ends_with("to 100.64.0.0/10 user 21002")
-                    || line.ends_with("to 100.64.0.0/10 user 21003"),
+                scope.ends_with("to 100.64.0.0/10 user 21002")
+                    || scope.ends_with("to 100.64.0.0/10 user 21003"),
                 "every outbound identity rule must be scoped to the overlay: {line}"
             );
         }
@@ -672,11 +1255,22 @@ mod tests {
             &[egress("web", &["api"])],
             &app_ips(),
             &no_ingress(),
+            &no_moves(),
         ));
-        let last_identity = all.rfind("user != ").or(all.rfind("from ! ")).unwrap();
-        let first_pass = all.find("pass ").unwrap();
+        // Compared by line, and ignoring identity's own state-recording pass — that one is
+        // part of identity, not one of the policy passes this is about, and it is not `quick`
+        // so it overrides nothing.
+        let lines: Vec<&str> = all.lines().collect();
+        let last_block = lines
+            .iter()
+            .rposition(|l| l.contains("from ! ") || l.contains("user != "))
+            .expect("an anti-spoof rule");
+        let first_policy_pass = lines
+            .iter()
+            .position(|l| l.starts_with("pass ") && !l.contains("label \"fleetid-"))
+            .expect("a policy pass");
         assert!(
-            last_identity < first_pass,
+            last_block < first_policy_pass,
             "identity enforcement must precede the passes it protects:\n{all}"
         );
     }
@@ -744,11 +1338,27 @@ mod tests {
         let rules = format!(
             "{}{}",
             identity_rules(&ids(), "100.64.0.0/10", 51820),
-            compile(&policies, &app_ips(), &exposed)
+            compile(&policies, &app_ips(), &exposed, &no_moves())
         );
-        // Exactly what `apply` loads: the system ruleset, then ours.
+        // (see `translation_is_spliced_before_the_filter_section` for the ordering rule)
+        // Exactly what `apply` loads, spliced the same way — including redirects, so this
+        // also proves translation lands in a section pf accepts. Appending them alongside
+        // the filter rules would make pfctl reject the whole ruleset, which reads as "policy
+        // applied" while enforcing nothing.
+        let translation = crate::listenport::redirect_rules(
+            &[(
+                "web-1".to_string(),
+                ("100.64.5.7".to_string(), {
+                    let mut a = crate::listenport::Assignment::default();
+                    a.moved.insert(8080, 20000);
+                    a
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        );
         let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
-        let combined = format!("{base}\n# fleet network policy\n{rules}");
+        let combined = compose(&base, &translation, &rules);
 
         let mut child = match Command::new("pfctl")
             .args(["-n", "-f", "-"])
@@ -792,7 +1402,12 @@ mod tests {
             ("api".to_string(), vec!["10.0.0.9\npass in all".to_string()]),
         ]
         .into();
-        let rules = compile(&[inbound("db", &["api"])], &app_ips, &no_ingress());
+        let rules = compile(
+            &[inbound("db", &["api"])],
+            &app_ips,
+            &no_ingress(),
+            &no_moves(),
+        );
 
         // Only the one valid IP target produces rules.
         assert!(

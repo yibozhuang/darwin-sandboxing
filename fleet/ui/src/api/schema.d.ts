@@ -486,11 +486,7 @@ export interface components {
             /** Format: uint */
             total: number;
         };
-        /**
-         * @description An App: the unit of work. Its own Service by default (name in cluster DNS).
-         *
-         *     Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence, and the App would run without the setting its author believed they had asked for (a missed `max_unavailable` costs a rollout budget; a missed volume setting can cost data). Admission parses this type, so the author sees the bad key by name.
-         */
+        /** @description Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence, and the App would run without the setting its author believed they had asked for (a missed `max_unavailable` costs a rollout budget; a missed volume setting can cost data). Admission parses this type, so the author sees the bad key by name. */
         AppSpec: {
             /** @description Where this App's replicas sit relative to **other Apps** — co-locate with them, or stay off the nodes they run on. Like `placement`, this constrains *eligibility*, not strategy. */
             affinity?: components["schemas"]["AppAffinity"];
@@ -505,6 +501,8 @@ export interface components {
             /** @description Readiness/liveness probe: the agent checks each replica, gates its Service endpoint on readiness, and restarts a replica that fails repeatedly. */
             health?: components["schemas"]["Probe"];
             image: string;
+            /** @description How this App's replicas come by their listening sockets. See [`ListenMode`]. Set it only for a workload that cannot receive the handover — the default is stronger. */
+            listen_mode?: components["schemas"]["ListenMode"];
             /**
              * Format: uint32
              * @description Rolling-update headroom: how many **extra** replicas may run while a roll is in progress (default 0). With `max_surge: 1, max_unavailable: 0` the replacement is placed and ready *before* an outdated replica is taken down, so serving capacity never dips below `replicas` — at the cost of one replica's resources for the roll.
@@ -641,6 +639,14 @@ export interface components {
              */
             resource_version: number;
         };
+        /**
+         * @description An App: the unit of work. Its own Service by default (name in cluster DNS).
+         *
+         *     How a replica comes by the sockets it listens on.
+         *
+         *     Every replica is reachable at `<its address>:<the port it published>` either way; this is about what happens underneath.
+         */
+        ListenMode: "handover" | "self";
         /** @description Common header on every resource. `resource_version` is the cluster-global monotonic revision (the Raft log index in production) used for watches and optimistic concurrency; the system sets `uid`/`resource_version`/timestamps. */
         Metadata: {
             annotations?: {

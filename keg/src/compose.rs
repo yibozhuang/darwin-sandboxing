@@ -122,6 +122,7 @@ impl Service {
             // address. Here they share the host's, so declaring this managed would deny
             // every bind and stop the services from listening at all.
             listen_ports: None,
+            listen_self: false,
         }
     }
 }

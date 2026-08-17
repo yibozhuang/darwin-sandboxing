@@ -115,6 +115,46 @@ pub struct Resources {
 
 /// An App: the unit of work. Its own Service by default (name in cluster DNS).
 ///
+/// How a replica comes by the sockets it listens on.
+///
+/// Every replica is reachable at `<its address>:<the port it published>` either way; this is
+/// about what happens underneath.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ListenMode {
+    /// The agent binds the published ports on the replica's own address and hands the
+    /// sockets to it; the replica may not bind anything at all.
+    ///
+    /// The default, and the stronger of the two — a workload that never binds cannot bind a
+    /// neighbour's address. It does require the bind interposer to reach the process.
+    #[default]
+    Handover,
+    /// The replica binds for itself, on a private port the agent allocates for it and tells
+    /// it about (`PORT`, `FLEET_PORT_<published>`); its published port is redirected there.
+    /// It may bind that port and nothing else.
+    ///
+    /// For a workload the interposer cannot reach and which therefore cannot listen at all
+    /// under `handover` — macOS strips `DYLD_INSERT_LIBRARIES` from the binaries it protects,
+    /// and from everything they go on to run, so an App whose entrypoint is a system shell is
+    /// in this position however it was built.
+    ///
+    /// The cost, worth knowing before choosing it: the profile can restrict which *port* the
+    /// replica binds but not which *address*, so it binds the wildcard. pf confines that
+    /// private port to the overlay and loopback, so it is not reachable from outside the
+    /// node — but the replica does hold the port number against the whole machine, and the
+    /// confinement is a firewall rule rather than something the kernel refuses outright the
+    /// way it refuses a bind under `handover`. It cannot reach a neighbour's traffic: that is
+    /// a different port, and not one it is allowed to bind.
+    #[serde(rename = "self")]
+    SelfBind,
+}
+
+impl ListenMode {
+    pub fn is_default(&self) -> bool {
+        *self == ListenMode::Handover
+    }
+}
+
 /// Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence,
 /// and the App would run without the setting its author believed they had asked for
 /// (a missed `max_unavailable` costs a rollout budget; a missed volume setting can
@@ -131,6 +171,10 @@ pub struct AppSpec {
     pub networks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
+    /// How this App's replicas come by their listening sockets. See [`ListenMode`]. Set it
+    /// only for a workload that cannot receive the handover — the default is stronger.
+    #[serde(default, skip_serializing_if = "ListenMode::is_default")]
+    pub listen_mode: ListenMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
     /// Node label selector; empty = schedule anywhere. Placement *strategy* is not an App

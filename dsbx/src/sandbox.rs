@@ -199,9 +199,46 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     // refused), so including them would break ordinary IPC while protecting nothing. Nothing
     // else needs an exception — the interposer pins outbound sources with `connectx` and
     // `IP_PKTINFO`, neither of which binds.
-    if iso.listen_ports.is_some() {
+    if let Some(ports) = &iso.listen_ports {
         p.push_str("(deny network-bind)\n");
         p.push_str("(allow network-bind (local unix-socket))\n");
+        // Under `self` the process binds for itself, so exactly its own ports come back —
+        // and nothing else. Seatbelt enforces a port filter for real (verified: the listed
+        // port binds, the next one returns EPERM, and with no allow rule at all even the
+        // listed one is refused), but it cannot filter the ADDRESS, so this permits the
+        // wildcard too. That is why the port has to be one no one else on the machine wants:
+        // it bounds what the grant can reach to traffic already destined for this sandbox.
+        if iso.listen_mode == crate::policy::ListenMode::SelfBind {
+            for port in ports.iter().map(|p| p.bind()).filter(|p| *p != 0) {
+                p.push_str(&format!("(allow network-bind (local ip \"*:{port}\"))\n"));
+            }
+        }
+
+        // …and separately, restrict what it may RECEIVE on.
+        //
+        // `network-bind` and `network-inbound` are different gates, and the second closes a
+        // hole the first cannot. Taking away `bind` does not take away every route to a
+        // port: `connectx` carries a source port, Seatbelt classes it as `network-outbound`,
+        // and a sandbox could claim an unheld UDP port that way and receive datagrams
+        // addressed to it. Measured, before this rule existed.
+        //
+        // Denying inbound and re-allowing only the declared ports makes that claim useless —
+        // the port may be taken, but the kernel refuses to deliver anything to it
+        // ("Operation not permitted", measured, with the interception reproduced as a
+        // control). It is an allow-list of a handful of ports rather than a deny-list of
+        // 65535, so it stays small; SBPL stops compiling in the low thousands of filters.
+        //
+        // Replies to the sandbox's OWN outbound connections are unaffected — verified —
+        // because this governs accepting incoming traffic, not responses to traffic it sent.
+        p.push_str("(deny network-inbound)\n");
+        // The port the socket is BOUND to, which is not always the one callers use: a socket
+        // placed elsewhere still has to be allowed to receive on where it actually sits, or
+        // the sandbox is handed a socket the kernel then refuses to deliver to.
+        for port in ports.iter().map(|p| p.bind()).filter(|p| *p != 0) {
+            p.push_str(&format!(
+                "(allow network-inbound (local tcp \"*:{port}\") (local udp \"*:{port}\"))\n"
+            ));
+        }
     }
 
     // --- GPU (Metal) ---
@@ -489,14 +526,22 @@ mod tests {
     fn a_managed_sandbox_cannot_bind_at_all() {
         let iso = Isolation {
             allow_network: true,
-            listen_ports: Some(vec![8080]),
+            listen_ports: Some(vec![8080.into()]),
             ..Default::default()
         };
         let p = build_profile(&iso, Path::new("/bin/echo"));
         assert!(p.contains("(deny network-bind)"), "{p}");
-        // Not per-port: its OWN declared port must not be re-allowed either. It arrives as
-        // an already-bound socket, and re-allowing it would hand a neighbour the same key.
-        assert!(!p.contains("\"*:8080\""), "{p}");
+        // Not per-port: its OWN declared port must not be re-allowed *for binding*. It
+        // arrives as an already-bound socket, and re-allowing the bind would hand a
+        // neighbour the same key. (The port does legitimately appear in the
+        // `network-inbound` allow-list, which is a different gate — hence checking the bind
+        // rules specifically rather than the whole profile for the string.)
+        assert!(
+            !p.lines()
+                .filter(|l| l.contains("network-bind"))
+                .any(|l| l.contains("8080")),
+            "the declared port must not be re-allowed for binding:\n{p}"
+        );
         let grant = p.find("(allow network*)").expect("network grant");
         let deny = p.find("(deny network-bind)").expect("bind deny");
         assert!(deny > grant, "the deny must come after the grant:\n{p}");
@@ -509,7 +554,7 @@ mod tests {
     fn unix_sockets_survive_the_bind_deny() {
         let iso = Isolation {
             allow_network: true,
-            listen_ports: Some(vec![8080]),
+            listen_ports: Some(vec![8080.into()]),
             ..Default::default()
         };
         let p = build_profile(&iso, Path::new("/bin/echo"));

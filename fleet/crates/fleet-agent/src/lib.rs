@@ -16,14 +16,18 @@ use std::sync::Arc;
 // Public because [`reconcile`] takes a `&mut health::Health`: the probe state has to
 // outlive one pass (a replica's startup grace is measured across them), so the caller owns
 // it — and a caller outside this crate could not name the type otherwise.
+pub mod flowattr;
 pub mod health;
 pub mod hwinfo;
 pub mod ingress;
+pub mod ipedit;
 mod keg_runtime;
+pub mod listenport;
 mod logserver;
 mod net;
 mod netpolicy;
 pub mod overlay;
+pub mod pfstate;
 mod remote;
 mod sandbox_ip;
 pub mod usage;
@@ -71,7 +75,15 @@ pub struct SandboxSpec {
     /// sandbox's own address before confining it and hands the sockets over, so the workload
     /// never performs a bind and cannot take a co-located neighbour's port on the
     /// neighbour's address — whether or not that port was ever declared.
-    pub listen_ports: Option<Vec<u16>>,
+    ///
+    /// Each entry is `(published, listen)`: the port callers reach this replica on, and the
+    /// port its socket is bound to. Equal unless the replica binds its own sockets, which
+    /// earns it a private port nothing else on the node uses (see [`crate::listenport`]) and
+    /// a pf redirect from the first to the second.
+    pub listen_ports: Option<Vec<(u16, u16)>>,
+    /// Whether the replica binds those sockets itself rather than being handed them. Only
+    /// for a workload the bind interposer cannot reach, which cannot listen otherwise.
+    pub listen_self: bool,
 }
 
 impl SandboxSpec {
@@ -89,6 +101,15 @@ impl SandboxSpec {
     /// running replica (each stored hash would suddenly mismatch). This digest must be identical
     /// for the same spec across every build and machine, forever.
     fn config_hash(&self) -> String {
+        format!("{:016x}", fnv1a64(self.canonical().as_bytes()))
+    }
+
+    /// The exact bytes [`config_hash`](Self::config_hash) digests.
+    ///
+    /// Split out so a test can assert the *format* rather than a magic number: what matters
+    /// about this string is that a spec which used to produce certain bytes still produces
+    /// them, since anything else recreates every running sandbox on upgrade.
+    fn canonical(&self) -> String {
         use std::fmt::Write as _;
         let mut env: Vec<&String> = self.env.iter().collect();
         env.sort(); // a mere reordering in the manifest must not force a needless restart
@@ -120,13 +141,26 @@ impl SandboxSpec {
         // exactly what it was before any of this existed.
         if let Some(ports) = &self.listen_ports {
             let _ = writeln!(canon, "listen-managed");
+            // Switching how a replica gets its sockets is a different profile — one denies
+            // every bind, the other permits one port — so it has to recreate the sandbox.
+            // Written only when set, so a handover replica's digest is what it always was.
+            if self.listen_self {
+                let _ = writeln!(canon, "listen-self");
+            }
             let mut listen = ports.clone();
             listen.sort_unstable();
-            for p in listen {
-                let _ = writeln!(canon, "listen\t{p}");
+            for (published, bind) in listen {
+                // The bind port is only written when it differs, so a replica that was never
+                // moved hashes exactly as it did before relocation existed — otherwise every
+                // sandbox in every cluster would be recreated once on upgrade for no reason.
+                if published == bind {
+                    let _ = writeln!(canon, "listen\t{published}");
+                } else {
+                    let _ = writeln!(canon, "listen\t{published}\t{bind}");
+                }
             }
         }
-        format!("{:016x}", fnv1a64(canon.as_bytes()))
+        canon
     }
 }
 
@@ -945,6 +979,35 @@ pub async fn reconcile(
         .collect();
     ip.reconcile(&placed_here);
 
+    // Private listen ports for the replicas that bind their own sockets. Empty unless an App
+    // asked for it — a handover replica publishes and binds the same port, exactly as before.
+    // Computed from the desired set alone, never from what is running, so it cannot flap
+    // while a replica restarts (see `listenport`).
+    //
+    // Only with root, and for the same reason `listen_ports` is: without per-sandbox
+    // addresses every replica shares the host loopback and there is no pf to redirect a
+    // published port to a private one. Handing a replica a private port there would move it
+    // off the port callers use and leave nothing to bring them back together — it would be
+    // unreachable, in the setup people run without sudo to try things out.
+    let listen_assign = if keg::network::is_root() {
+        let mut replicas: Vec<crate::listenport::Replica> = Vec::new();
+        for (app, spec) in &parsed {
+            let spec: &AppSpec = spec;
+            for (replica, home) in app.placement() {
+                if home == node {
+                    replicas.push(crate::listenport::Replica {
+                        name: replica,
+                        published: spec.ports.clone(),
+                        binds_own: spec.listen_mode == fleet_api::kinds::ListenMode::SelfBind,
+                    });
+                }
+            }
+        }
+        crate::listenport::assign(&replicas)
+    } else {
+        BTreeMap::new()
+    };
+
     for (app, spec) in &parsed {
         let spec: &AppSpec = spec;
         if let Some(h) = &spec.health {
@@ -980,11 +1043,42 @@ pub async fn reconcile(
                 // there are no per-sandbox addresses, every replica shares the host
                 // loopback, and reserving ports would just make co-located replicas of the
                 // same App fight over one socket.
-                listen_ports: sandbox_uid.is_some().then(|| spec.ports.clone()),
+                // Published and bound on the same port, unless this replica binds its own
+                // sockets and was given a private port for them.
+                listen_ports: sandbox_uid.is_some().then(|| {
+                    let a = listen_assign.get(&replica);
+                    spec.ports
+                        .iter()
+                        .map(|p| (*p, a.map_or(*p, |a| a.listen_port(*p))))
+                        .collect()
+                }),
+                // Tied to the same condition as `listen_ports`: a mode describes how those
+                // sockets are obtained, so claiming one where none are managed would be a
+                // statement about nothing.
+                listen_self: sandbox_uid.is_some()
+                    && spec.listen_mode == fleet_api::kinds::ListenMode::SelfBind,
             };
             // Give each replica its identity: FLEET_REPLICA=<app>-<i>, FLEET_APP=<app>.
             sb.env.push(format!("FLEET_REPLICA={replica}"));
             sb.env.push(format!("FLEET_APP={}", app.metadata.name));
+            // A replica that binds for itself has to be told where. Callers still use the
+            // published port — pf redirects it — so this is the only place the private port
+            // appears, and it is only set for replicas that have one.
+            if let Some(a) = listen_assign.get(&replica) {
+                for (published, listen) in &a.moved {
+                    sb.env.push(format!("FLEET_PORT_{published}={listen}"));
+                }
+                // `PORT` is what a great many workloads already read, but it names no
+                // particular service — so it is set only when the App publishes one port and
+                // there is nothing it could ambiguously refer to. Pushed after the App's own
+                // env so it wins: the manifest's `PORT` is the published one, and binding
+                // that is exactly what the profile refuses.
+                if let [only] = spec.ports[..] {
+                    if let Some(listen) = a.moved.get(&only) {
+                        sb.env.push(format!("PORT={listen}"));
+                    }
+                }
+            }
             // Persistent volumes: a stable per-replica host dir, shared read+write, with
             // its path exposed via env (survives restart + reschedule-to-same-node).
             let mut blocked = false;
@@ -1265,11 +1359,23 @@ pub async fn reconcile(
             })
         })
         .collect();
+    // Where each self-binding replica actually listens, paired with its address. The same
+    // assignment those replicas were started with, so the pf rules and the sockets cannot
+    // disagree. Empty on a node where no App asked for it.
+    let listen_by_replica = {
+        let mut m: BTreeMap<String, (String, crate::listenport::Assignment)> = BTreeMap::new();
+        for (name, a) in &listen_assign {
+            if let Some(addr) = ip.ip(name) {
+                m.insert(name.clone(), (addr.clone(), a.clone()));
+            }
+        }
+        m
+    };
     // Applied whenever there is anything to say — an identity to enforce OR a policy to
     // compile. Gating on policies alone would mean anti-spoofing only existed in clusters
     // that happened to declare a NetworkPolicy, which is backwards: the identity is what
     // a policy would rest on.
-    if !policies.is_empty() || !identities.is_empty() {
+    if !policies.is_empty() || !identities.is_empty() || !listen_by_replica.is_empty() {
         // Where each App actually is on the network. From `status.addresses` — the control
         // plane's view of every replica's overlay IP, injected on read from the heartbeats
         // — plus this node's own assignments.
@@ -1345,7 +1451,14 @@ pub async fn reconcile(
             &identities,
             fleet_server::subnet::OVERLAY_CIDR,
             overlay_port,
+            &listen_by_replica,
         );
+        // …and then say whether any of it is quietly discarding a sandbox's traffic. A
+        // `block drop` returns nothing, so without this the only symptom is a workload that
+        // hangs.
+        let ip_of_uid: BTreeMap<u32, String> =
+            identities.iter().map(|i| (i.uid, i.ip.clone())).collect();
+        pol.report_drops(&ip_of_uid);
     }
 
     let have: HashSet<&str> = running.iter().map(|r| r.name.as_str()).collect();
@@ -3272,6 +3385,7 @@ mod tests {
             // of this existed, or upgrading the agent would roll every running replica in
             // the cluster.
             listen_ports: None,
+            listen_self: false,
         };
         assert_eq!(
             sb.config_hash(),
@@ -3289,11 +3403,49 @@ mod tests {
         // The App's ports decide which sockets get pre-bound, so changing them has to
         // recreate the replica.
         let mut listens = sb.clone();
-        listens.listen_ports = Some(vec![8080]);
+        listens.listen_ports = Some(vec![(8080, 8080)]);
         assert_ne!(
             listens.config_hash(),
             sb.config_hash(),
             "a change to the App's declared ports must roll the replica"
+        );
+
+        // Being moved onto a different listen port is a different sandbox — a different
+        // socket is pre-bound and a different port is allowed — so it must roll too.
+        let mut moved = sb.clone();
+        moved.listen_ports = Some(vec![(8080, 20000)]);
+        assert_ne!(
+            moved.config_hash(),
+            listens.config_hash(),
+            "a replica moved to a different listen port must roll"
+        );
+
+        // A replica that publishes ports and takes the handover — which is every replica in
+        // every existing cluster — must canonicalize EXACTLY as it did before listen modes
+        // and port mappings existed, or upgrading the agent recreates the whole fleet for
+        // nothing. Asserted on the bytes rather than on a digest copied from this build,
+        // which would only prove it had not changed since the day it was written down.
+        let mut ho = sb.clone();
+        ho.listen_ports = Some(vec![(8080, 8080), (443, 443)]);
+        let canon = ho.canonical();
+        assert!(
+            canon.ends_with("listen-managed\nlisten\t443\nlisten\t8080\n"),
+            "the handover form is no longer what it was; every sandbox would be recreated on \
+             upgrade. Tail was: {:?}",
+            &canon[canon.len().saturating_sub(60)..]
+        );
+        assert!(
+            !canon.contains("listen-self"),
+            "a handover replica must write nothing about the mode"
+        );
+
+        // Switching to self-bind IS a different profile and must roll.
+        let mut selfb = ho.clone();
+        selfb.listen_self = true;
+        assert_ne!(
+            selfb.config_hash(),
+            ho.config_hash(),
+            "changing how a replica gets its sockets must recreate it"
         );
 
         // Becoming managed at all is a different profile — every bind is denied — so it must

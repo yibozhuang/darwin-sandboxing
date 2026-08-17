@@ -745,7 +745,32 @@ fn claimprobe_opts(port: u16, reuse: bool, hold_ms: u64) -> Result<String> {
             println!("claim-held {}", u16::from_be(got.sin_port));
             use std::io::Write as _;
             std::io::stdout().flush().ok();
-            std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+            // Taking the port is only half the attack — the question that matters is whether
+            // anything is DELIVERED to it. Report that explicitly.
+            let mut tv = libc::timeval {
+                tv_sec: (hold_ms / 1000) as libc::time_t,
+                tv_usec: ((hold_ms % 1000) * 1000) as libc::suseconds_t,
+            };
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &mut tv as *mut libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            let mut buf = [0u8; 64];
+            let n = libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0);
+            if n > 0 {
+                println!(
+                    "claim-received {}",
+                    String::from_utf8_lossy(&buf[..n as usize])
+                );
+            } else {
+                println!(
+                    "claim-received-nothing ({})",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
         libc::close(fd);
         if !ok {

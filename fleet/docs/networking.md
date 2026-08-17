@@ -117,6 +117,63 @@ Costs, honestly: socket options set before `bind` are lost, `SO_REUSEPORT` multi
 apps collapse onto one socket, and an App must **declare** every port it listens on — an
 undeclared one is now refused rather than quietly bound. That is the trade: fail closed.
 
+### `listen_mode: self` — for a workload that cannot be injected into
+
+Everything above depends on the handover reaching the process, and the handover arrives
+through the injected interposer. Where the injection cannot happen, nothing else supplies a
+socket — the profile denies **every** bind, which is the point — so the workload's own `bind`
+returns `EPERM` and it never serves. Measured, on exactly that setup:
+
+```
+[dsbx] warning: /bin/sh is SIP-protected, so macOS will strip DYLD_INSERT_LIBRARIES …
+bind 0.0.0.0:8080 failed: Operation not permitted (os error 1)
+```
+
+Not a rare corner: macOS strips `DYLD_INSERT_LIBRARIES` from any binary carrying the
+`restricted` flag, and the stripped environment is inherited by everything that binary goes on
+to exec, so an App whose entrypoint is a system shell is in this position however it was
+built. It can run and make outbound connections; it cannot listen.
+
+An App declares `listen_mode: self` for that case. The agent then gives each such replica a
+**private port that nothing else on the node uses**, tells it where (`PORT`, and
+`FLEET_PORT_<published>` per port), permits it to bind that port and nothing else, and
+redirects its published port there:
+
+```
+rdr inet proto tcp from any to <replica IP> port <published> -> <replica IP> port <private>
+```
+
+Callers are unaffected — they still use the published port — so two replicas that both publish
+`8080` sit side by side, each reached at its own address on `8080` while listening on `20000`
+and `20001` underneath.
+
+**Why the private port is what makes it safe.** Seatbelt can restrict which *port* a process
+binds but not which *address* (`local ip` takes only `*` or `localhost`, and `localhost` means
+any address the machine holds). So the replica really can bind the wildcard — but on a number
+no neighbour uses, so there is no neighbour traffic there to collect. Verified both ways: the
+granted port binds, the next one returns `EPERM`, and with no grant at all even the granted one
+is refused.
+
+**What it costs, and why it is still opt-in.** The wildcard bind is unavoidable, so the
+private port is live on every address the node holds. pf is what bounds it — the port is
+confined to the overlay range and loopback, so it is not reachable from the LAN (verified: a
+connection to `<node LAN address>:<private port>` times out while the intended path is
+unaffected):
+
+```
+table <fleetlisten> const { 100.64.0.0/10, 127.0.0.0/8 }
+block drop in quick inet proto tcp from any to ! <fleetlisten> port <private>
+```
+
+What remains is narrower but real: the replica does hold that port against the whole machine,
+so nothing else on the node can use that number, and the confinement is a pf rule rather than
+something the kernel refuses outright the way it refuses a bind under `handover`. That is why
+this stays a per-App choice with `handover` as the default. A replica in handover mode is
+given no private port, no redirect, no confinement rule and no extra environment; it publishes
+and binds the same port it always did.
+
+> code: `fleet-agent::listenport` · `dsbx::policy::ListenMode` · `AppSpec::listen_mode`
+
 > **What the deny does not cover, measured.** `bind()` is not the only way to take a port.
 > `connectx` accepts a source *port*, and Seatbelt classes it as `network-outbound`, so a
 > `network-bind` deny never sees it: a sandbox can claim an unheld **UDP** port that way,
@@ -257,6 +314,171 @@ overlay can tell those apart, so the boundary is drawn one layer down instead: p
 every sandbox uid access to the overlay port. The agent is the only legitimate speaker and it
 runs as root, so no workload rule matches it.
 
+### Traffic that leaves without an address
+
+The rule in L0 stops a sandbox putting a *neighbour's* address on a packet. It does not put
+the sandbox's *own* address on one, and where the interposer cannot run nothing does: the
+kernel picks the source, which for a packet routed out the tunnel is the node's gateway
+address. Such a packet is anonymous — the receiving node cannot tell which sandbox sent it,
+and every L3 rule matches on a source address.
+
+pf cannot supply the missing identity. Source translation there keys on addresses and ports
+only: `nat ... user`, `pass out ... nat-to` and `binat ... user` are all rejected by macOS's
+parser, and `nat ... tagged` parses but never matches, because NAT is evaluated *before* the
+outbound filter that would set the tag. Keying on the destination does work — give each
+sandbox a private view address of each peer — but only for a workload that aims at that
+address, which one resolving a **name** does not.
+
+So the sender is identified where the packet already is. The overlay reads and parses every
+packet on this path anyway, and `proc_listpids` + `PROC_PIDFDSOCKETINFO` map the source port
+back to the process holding that socket, whose uid gives the sandbox's address directly —
+the two are derived from each other (L0). The address is written on, and the header and
+transport checksums are patched incrementally rather than recomputed, so a packet that
+arrived malformed still fails validation at the far end instead of being handed a fresh,
+valid checksum over corrupt data.
+
+This is not a new hop. It is the same read the overlay already performs to route the packet;
+nothing is proxied and nothing is forwarded that was not being forwarded before. It costs a
+lookup per *flow*, cached and reconfirmed against the exact socket it came from, so a
+recycled port cannot inherit the previous holder's identity. A packet already carrying a
+sandbox address — anything the interposer reached — never reaches the lookup at all.
+
+**Fragments are handled as a datagram, not as packets.** A datagram larger than the tunnel's
+1400-byte MTU is split, and only the *first* piece carries a transport header — the rest have
+no ports, so nothing identifies their sender. Stamping them differently from the first would
+be worse than dropping them, since a receiver cannot reassemble pieces claiming different
+senders. So the address decided for the first fragment is remembered for that datagram and
+applied to its siblings; all of them leave under one source.
+
+A **miss** is remembered too, briefly, and that is load-bearing rather than tidy: establishing
+that nobody owns a port is the expensive case, since it can only be settled by looking at
+everything. A workload that sends a burst and exits leaves those packets queued, every one of
+them unattributable, and paying for that per packet would stall the single thread carrying the
+whole node's traffic — seconds of it, caused by one workload.
+
+Three outcomes, and only one of them is new:
+
+| the packet | what happens |
+|---|---|
+| already carries a sandbox address | untouched — L0's rules already vouch for it |
+| owned by a sandbox, sourced from the gateway | stamped with that sandbox's address |
+| owned by the node itself (the agent proxying an Ingress to a remote backend) | untouched — it *is* the node, and impersonates nothing |
+| owner cannot be determined | dropped, and counted |
+
+**Three answers, tried in order of cost**, because a socket does not always outlive its own
+packet — a workload that sends one datagram and exits leaves nothing to look up, and measured,
+**none** of 30 such datagrams were still findable by the time the packet came off the tunnel:
+
+1. **The live socket**, via `libproc`. Current, and costs no process execution.
+2. **A background sweep** (1.4 ms, ~0.7% of a core at its 200 ms interval) records which
+   sandbox holds which port, so a socket that existed long enough to be seen stays attributable
+   after it closes.
+3. **pf's state table**, for a socket too short-lived for any sweep — which no polling interval
+   can fix. pf carries no uid, but it stamps every state entry with the rule that created it,
+   and it *can* match `user` on the way out. So each sandbox gets one rule of its own:
+
+   ```
+   pass out inet from any to 100.64.0.0/10 user <uid> keep state label "fleetid-<uid>"
+   ```
+
+   It grants nothing — not `quick`, placed after the anti-spoof block, and there is no
+   default-deny outbound for it to override. It exists so pf leaves a record, and that record
+   outlives the socket. Send-and-exit datagrams went from 0/30 attributable to 10/10.
+
+What is left unattributable is a flow pf never recorded — traffic from something that is not a
+sandbox at all, which is passed under the node's own address rather than dropped. The default
+can still be changed with `FLEET_OVERLAY_ATTRIBUTION`: `best-effort` forwards an
+unattributable packet anonymously rather than dropping it, and `off` disables the mechanism.
+
+### Reaching a **co-located** sandbox, when the source address is wrong
+
+Everything above fixes the source of traffic that crosses the tunnel. Intra-node traffic never
+goes near it — a destination in the node's own `/24` is delivered locally — so nothing corrects
+the source there, and the interposer is the only thing that would have.
+
+What the kernel picks in that case is worse than an arbitrary address. Measured, uid 21003
+(address `100.64.0.3`) connecting to a co-located `100.64.0.2`:
+
+```
+no pf rules:   connected, kernel chose source 100.64.0.2   <- the DESTINATION's address
+anti-spoof on: timed out, drop counter 0 -> 5
+```
+
+pf is right to drop it. A packet from sandbox A carrying sandbox B's address, arriving at B,
+is an impersonation — every `NetworkPolicy` rule matches on source, so admitting it would hand
+A whatever B is permitted. The rule is doing its job; there is simply nothing left to give the
+packet a correct source.
+
+**So stop treating the address as the identity.** An address is only a *carrier*, and
+intra-node the identity itself is already available: pf matches `user` on the way out, and a
+uid is the one thing a workload cannot change. The decision is therefore made at the sender,
+and the kernel's choice of source is allowed to stand — see `intra_node_rules` below.
+
+**And it is not silent.** Each sandbox's anti-spoof rule carries a label
+(`fleet-antispoof-<uid>`), and the agent reports a rise in its drop counter, naming the
+sandbox and its address — so the symptom is a line in the log rather than a workload that
+hangs for no visible reason.
+
+**Why the obvious fixes are not fixes**, recorded so they are not re-attempted:
+
+- *Let the packet through when the source equals the destination.* This is the only shape the
+  kernel actually produces, so it looks safe. It is not: it would let sandbox A reach B while
+  appearing to **be** B, and any policy that admits an App's own address — a clustered app
+  naming itself — would then admit A. Blocking self-addressed traffic at the receiver instead
+  would break a workload legitimately connecting to itself, which is indistinguishable.
+- *Have pf rewrite the source.* Source translation cannot be keyed on identity: `nat ... user`,
+  `pass out ... nat-to` and `binat ... user` are all rejected by macOS's parser, and
+  `nat ... tagged` never matches because NAT runs before the outbound filter.
+- *Give each sandbox a private name→address map, so it aims at a per-sandbox view address that
+  pf `nat` can key on.* This would be the best answer — entirely in-kernel, agent nowhere near
+  the data path, and it would fix same-node and cross-node with one mechanism. `/etc/hosts` is
+  read in-process and beats live DNS, so a chroot would deliver it. **It cannot be built:** a
+  chroot cannot run a dynamically linked binary. The dyld shared cache is the only copy of
+  libSystem, and the kernel refuses to map a *copy* of it — `syscall to map cache into shared
+  region failed` — because the shared region is machine-global. Mapping the same file would
+  work but needs a hardlink or bind mount across volumes, and macOS offers neither.
+- *Route the node's own `/24` through the tunnel so the agent attributes it like cross-node.*
+  Possible, and worse than it sounds: making those addresses non-local gets the packets to the
+  agent but breaks the **return** path, since the reply is addressed to a source the agent
+  invented and which is no longer local either. That means stateful, bidirectional NAT in the
+  agent — connection tracking, timeouts, port handling — where cross-node needs only a
+  stateless stamp. Not the plan.
+
+**What is done instead: decide at the source.**
+
+The address is only a *carrier* for identity. Intra-node, pf already has the identity itself —
+`user` matches outbound, and a uid is the one thing a workload cannot change. So policy for
+co-located traffic is enforced where the sender is, and the kernel's choice of source address
+is simply allowed to stand:
+
+```
+block drop out quick inet from any to <target> user <uid>   # denied pairs, first
+pass  out quick inet from <target> to <target>              # the source the kernel picks
+block drop out quick inet from ! <ip> to <overlay> user <uid>   # anti-spoof, unchanged
+pass  in  quick inet from <target> to <target>              # so the inbound deny doesn't eat it
+```
+
+Ordering is the design. Measured, all three cases behave:
+
+| | |
+|---|---|
+| an allowed pair | **reaches** — the gap closes |
+| a denied pair | blocked, by uid, at the source |
+| a sandbox binding a *neighbour's* address | blocked; the anti-spoof counter still rises |
+
+No NAT, nothing in the data path, entirely in-kernel, and built only from mechanisms already
+relied on. Two things it costs, and both are real:
+
+- **The receiving workload sees its own address as the peer**, not the sender's. Identity is
+  enforced, not conveyed — fine for policy, wrong for an application that authenticates by
+  peer address.
+- **The outbound mirroring must be complete.** `pass in from <target> to <target>` admits
+  co-located traffic on the strength of it having been vetted on the way out, so a policy that
+  is not mirrored outbound is a policy that is not enforced intra-node. That is the part to
+  get right.
+
+> code: `fleet-agent::flowattr` · `fleet-agent::ipedit` · `fleet-agent::overlay::egress_action`
+
 The tunnel MTU is set to **1400**, below the underlay's. A fresh `utun` defaults to 1500, so
 a full-size packet plus 28 bytes of IPv4/UDP encapsulation would exceed a typical link and
 fragment every time; the spare bytes also leave room for an underlay that is itself
@@ -385,6 +607,22 @@ which is an argument for ChaCha20-Poly1305, the same choice WireGuard makes.)
   in the survivors' subnets, discovery updates, and peers re-learn the routes.
 - **Agent restart** — it re-derives its subnet and re-creates its aliases, tunnels, and
   `pf` rules from the control plane.
+- **Cross-node traffic silently disappearing, `overlay: egress packet with no identifiable
+  sender` in the log** — a workload is sending datagrams from sockets it closes immediately,
+  which cannot be attributed to a sandbox and are dropped by default (L1, "Traffic that
+  leaves without an address"). `fleet-agent`'s `unattributed` counter is the confirmation;
+  `FLEET_OVERLAY_ATTRIBUTION=best-effort` forwards them anonymously instead.
+- **An App that never becomes reachable, with `bind ... Operation not permitted` in its
+  output** — its entrypoint is a binary macOS strips the injection from, so it never received
+  a listening socket. Set `listen_mode: self` on the App (L0, "`listen_mode: self`").
+- **An App that reaches other nodes fine but times out talking to something on its own node**
+  — check whether a `NetworkPolicy` forbids the pair: co-located traffic is decided by uid at
+  the sender (L1, "Reaching a co-located sandbox"), so a denial appears as a timeout at the
+  sender rather than a refusal at the target. `pfctl -sr | grep 'to <target ip> user'` shows
+  which uids are denied.
+- **A replica listening on a port in the 20000s rather than the one it published** — that is
+  `listen_mode: self` working; pf redirects the published port to it, and
+  `FLEET_PORT_<published>` in its environment names it.
 
 ## Life of a packet
 
@@ -392,9 +630,15 @@ Two Redis replicas, one on node 1 talking to one on node 7:
 
 1. The client resolves `redis.fleet` → a list of replica IPs and picks `100.64.7.9`.
 2. It connects to `100.64.7.9:6379` — the **standard** Redis port, on the peer's own IP.
-3. The packet leaves node 1's utun (destination is a remote `/24`), is UDP-wrapped, and is
-   sent to node 7.
-4. `pf` on node 7 checks the `NetworkPolicy` (source app allowed?), and node 7's utun
+3. The packet leaves node 1's utun (destination is a remote `/24`). If it carries the
+   sender's own address it is forwarded as-is; if it left anonymously — the sender had no
+   interposer, so the kernel used the gateway address — the overlay identifies the owning
+   sandbox and writes its address on.
+4. It is UDP-wrapped and sent to node 7.
+5. `pf` on node 7 checks the `NetworkPolicy` (source app allowed?) — which is why step 3
+   matters, since the rule matches on exactly that source address — and node 7's utun
    delivers the packet to the replica's socket.
-5. Had both replicas been on the *same* node, steps 3–4 collapse into a plain local
-   connection — the overlay is never involved.
+6. Had both replicas been on the *same* node, steps 3–5 collapse into a plain local
+   connection — the overlay is never involved, and so neither is the identification in
+   step 3. Co-located traffic is policed by pf on the sending side instead, where the uid is
+   available directly.

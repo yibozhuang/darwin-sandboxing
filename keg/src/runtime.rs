@@ -89,8 +89,26 @@ pub struct RunOpts {
     pub gid: Option<u32>, // …and this gid, shared so a shared cache stays writable
     /// `Some` = the caller manages listening: these ports are bound on the sandbox's own
     /// address and handed to it, and every other IP bind is denied. `None` = unmanaged.
+    ///
+    /// Each entry is `(port, bind)` — the port the process asks for, and the port its socket
+    /// is actually bound to. They are the same unless the caller had to place the socket
+    /// somewhere else because a co-located sandbox already held the port; the process is
+    /// handed a socket when it asks for the port it expects either way.
     #[serde(default)]
-    pub listen_ports: Option<Vec<u16>>,
+    pub listen_ports: Option<Vec<(u16, u16)>>,
+    /// Let the process bind those ports itself, instead of being handed already-bound
+    /// sockets.
+    ///
+    /// The handover is the stronger arrangement and stays the default, but it only reaches a
+    /// process the bind interposer can be injected into — and macOS strips the injection from
+    /// binaries it protects, for their whole process tree. A workload entered through one
+    /// cannot listen at all otherwise.
+    ///
+    /// The profile still permits nothing but the listed ports. It cannot restrict which
+    /// *address* they are bound on, though, so only set this where the ports handed to this
+    /// sandbox are used by nothing else on the machine.
+    #[serde(default)]
+    pub listen_self: bool,
 }
 
 fn append_arr(t: &mut toml::Table, key: &str, items: &[String]) {
@@ -173,8 +191,28 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
         // take a neighbour's. Emitted even when empty — the key's *presence* is what says
         // "managed", and an empty list legitimately means "listens on nothing".
         if let Some(ports) = &o.listen_ports {
-            let p: Vec<toml::Value> = ports.iter().map(|n| toml::Value::from(*n as i64)).collect();
+            // A bare number in the ordinary case, where the socket sits on the port callers
+            // use; the two-field form only when they differ, so a policy file stays readable
+            // and an existing one keeps its meaning.
+            let p: Vec<toml::Value> = ports
+                .iter()
+                .map(|(port, bind)| {
+                    if port == bind {
+                        toml::Value::from(*port as i64)
+                    } else {
+                        let mut m = toml::map::Map::new();
+                        m.insert("port".into(), toml::Value::from(*port as i64));
+                        m.insert("bind".into(), toml::Value::from(*bind as i64));
+                        toml::Value::Table(m)
+                    }
+                })
+                .collect();
             t.insert("listen_ports".into(), p.into());
+            // Only meaningful alongside the ports, and only worth writing when it differs
+            // from the default — a policy file that says nothing still means handover.
+            if o.listen_self {
+                t.insert("listen_mode".into(), toml::Value::from("self"));
+            }
         }
         // Writes the workload needs. These only take effect where they fall inside
         // what the run grants (see run_args) — the policy can narrow, never widen.

@@ -26,10 +26,11 @@
 //! data path's shape honest and the later change to one layer.
 
 use crate::utun::Utun;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 /// How long a peer stays in the active set after its last packet. Long enough that a
 /// periodically-chatty pair (a health check, a slow poll) never thrashes, short enough
@@ -230,10 +231,122 @@ impl PeerSet {
     }
 }
 
+/// What to do with an egress packet that carries no sandbox identity.
+///
+/// Such a packet is anonymous: it left the workload under the node's gateway address, so the
+/// node receiving it cannot tell which sandbox sent it, and every `NetworkPolicy` rule — all
+/// of which match on a source address — has nothing to match.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Attribution {
+    /// Identify the sender and stamp its address on; drop the packet if it cannot be
+    /// identified. The default, because an unattributable packet is one whose sender the
+    /// node cannot vouch for, and forwarding it asks a peer to trust what this node could
+    /// not establish.
+    #[default]
+    Enforce,
+    /// Identify and stamp where possible, but forward unchanged rather than drop. Weaker:
+    /// anonymous traffic still leaves, and any policy naming a source will deny it at the far
+    /// end. For operators who would rather degrade identity than lose a flow.
+    BestEffort,
+    /// Leave every packet alone.
+    Off,
+}
+
+impl Attribution {
+    /// Read the mode from the environment. Anything unrecognised falls back to the default
+    /// rather than being reported — a typo in a variable must not silently weaken this.
+    pub fn from_env() -> Self {
+        match std::env::var("FLEET_OVERLAY_ATTRIBUTION")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" => Attribution::Off,
+            "best-effort" | "besteffort" | "open" => Attribution::BestEffort,
+            _ => Attribution::Enforce,
+        }
+    }
+}
+
+/// What should happen to one egress packet. Split out so the rule is testable without a utun.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Egress {
+    /// Already carries a sandbox address; send as-is.
+    AsIs,
+    /// Anonymous but identified: stamp this address on before sending.
+    Stamp(Ipv4Addr),
+    /// Anonymous and unidentifiable.
+    Drop,
+}
+
+/// Decide what to do with a packet leaving through the tunnel.
+///
+/// Only traffic sourced from the **gateway address** is touched. That is precisely the
+/// anonymous case: the kernel picks the interface address when a workload never chose one,
+/// which is what an uninjected binary does. A packet already carrying some other address in
+/// the node's own `/24` is left alone — it has an identity, and pf's anti-spoof rules have
+/// already established that the sender may use it, so second-guessing that here would only
+/// add a way to get it wrong.
+///
+/// Pure: `owner` is the uid the caller resolved for the flow, or `None` if nobody owns it.
+pub fn egress_action(
+    src: Ipv4Addr,
+    gateway: Option<Ipv4Addr>,
+    owner: Option<u32>,
+    mode: Attribution,
+) -> Egress {
+    if mode == Attribution::Off || Some(src) != gateway {
+        return Egress::AsIs;
+    }
+    match owner {
+        // A sandbox: give it the address it should have been using.
+        Some(uid) => match gateway.and_then(|gw| crate::sandbox_ip::ip_for_uid(uid, gw)) {
+            Some(ip) => Egress::Stamp(ip),
+            // Owned, but not by a sandbox — the agent's own traffic, which legitimately
+            // speaks as the node. Ingress proxying is the case that matters: a gateway
+            // connection to a backend on another node originates here, as root, and
+            // travels the same tunnel. Dropping it would take out every Ingress whose
+            // backend is remote. Nothing is impersonated by letting it past: it keeps the
+            // gateway address, which is no sandbox's identity.
+            None => Egress::AsIs,
+        },
+        // Nobody owns the port, so there is no basis for saying who sent this.
+        None if mode == Attribution::Enforce => Egress::Drop,
+        None => Egress::AsIs,
+    }
+}
+
+/// What ties the fragments of one datagram together: its identification field, its endpoints
+/// and its protocol. Deliberately keyed on the address the fragments actually carry — the
+/// pre-stamp one — because that is what a later piece will arrive with.
+type FragKey = (u16, u32, u32, u8);
+
+/// How long a fragmented datagram's stamp is remembered.
+///
+/// Bounded by how long a receiver will hold pieces waiting for the rest; keeping it beyond
+/// that serves nothing, and keeping it too briefly loses the tail of a slow datagram.
+const FRAG_TTL: Duration = Duration::from_secs(30);
+
+/// Cap on datagrams tracked at once, so a workload that emits first-fragments and never
+/// finishes them cannot grow this without limit.
+const FRAG_MAX: usize = 4096;
+
 pub struct Overlay {
     utun: Arc<Utun>,
     udp: Arc<UdpSocket>,
     peers: Arc<PeerSet>,
+    /// The utun's own address. A packet sourced from it is one no workload put an address on.
+    gateway: Option<Ipv4Addr>,
+    /// Resolves a flow to the uid behind it, so an anonymous packet can be given its
+    /// sender's address.
+    attributor: Arc<crate::flowattr::Attributor>,
+    attribution: Attribution,
+    /// Packets dropped for having no identifiable sender. Worth counting on its own: it is
+    /// the one failure here that is silent from the workload's side.
+    unattributed: AtomicU64,
+    /// The address stamped on each fragmented datagram in flight, so its later pieces get the
+    /// same one. See [`Overlay::attribute`].
+    fragments: RwLock<HashMap<FragKey, (Ipv4Addr, Instant)>>,
     /// This node's own `/24` (from its gateway IP), or `None` if it couldn't be parsed. A
     /// legitimate ingress packet is destined for a local sandbox IP in this `/24`; anything
     /// else is not ours to deliver. Used to drop misrouted/spoofed datagrams at ingress so
@@ -263,6 +376,14 @@ impl Overlay {
             utun: Arc::new(utun),
             udp: Arc::new(udp),
             peers: Arc::new(PeerSet::default()),
+            gateway: gateway_ip
+                .split('/')
+                .next()
+                .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+            attributor: Arc::new(crate::flowattr::Attributor::new()),
+            attribution: Attribution::from_env(),
+            unattributed: AtomicU64::new(0),
+            fragments: RwLock::new(HashMap::new()),
             my_net,
         })
     }
@@ -274,6 +395,106 @@ impl Overlay {
 
     pub fn utun_name(&self) -> &str {
         self.utun.name()
+    }
+
+    /// How many packets were dropped for having no identifiable sender.
+    pub fn unattributed_drops(&self) -> u64 {
+        self.unattributed.load(Ordering::Relaxed)
+    }
+
+    /// Give an outbound packet the address of the sandbox that sent it, if it left without
+    /// one. Returns whether the packet should still be forwarded.
+    ///
+    /// The common case costs nothing: a workload whose source is already pinned fails the
+    /// gateway comparison on the second line and never reaches the lookup. Only anonymous
+    /// traffic pays, and only once per flow — the answer is cached (and re-confirmed against
+    /// the socket it came from, so a recycled port cannot inherit an identity).
+    fn attribute(&self, pkt: &mut [u8]) -> bool {
+        if self.attribution == Attribution::Off {
+            return true;
+        }
+        let Some(src) = crate::ipedit::source(pkt) else {
+            return true;
+        };
+        if Some(src) != self.gateway {
+            return true;
+        }
+
+        // A datagram too large for the tunnel is fragmented, and only the FIRST piece carries
+        // a transport header. The rest have no ports, so nothing identifies their sender —
+        // and stamping them differently from the first would be worse than dropping them,
+        // since a receiver cannot reassemble pieces that claim different senders.
+        //
+        // So the answer is remembered for the datagram, not just the flow: the first fragment
+        // is attributed the ordinary way, and its siblings are given the same address.
+        let frag = crate::ipedit::fragment(pkt);
+        let key = frag.and_then(|f| {
+            Some((
+                f.id,
+                u32::from(src),
+                u32::from(crate::ipedit::dest(pkt)?),
+                crate::ipedit::protocol(pkt)?,
+            ))
+        });
+        if frag.is_some_and(|f| f.is_continuation()) {
+            let stamp = key.and_then(|k| {
+                let table = self.fragments.read().unwrap();
+                table
+                    .get(&k)
+                    .filter(|(_, at)| Instant::now().duration_since(*at) < FRAG_TTL)
+                    .map(|(ip, _)| *ip)
+            });
+            return match stamp {
+                Some(ip) => {
+                    crate::ipedit::set_source(pkt, ip);
+                    true
+                }
+                // Its first fragment was never seen or has expired, so this piece cannot be
+                // placed. Treated exactly like any other unattributable packet.
+                None => self.no_identity(),
+            };
+        }
+
+        // The whole flow, not just the port: it lets the attributor fall back to pf's state
+        // table, which is the only thing that still remembers a socket that has closed.
+        let owner = crate::ipedit::flow(pkt).and_then(|f| self.attributor.owner_uid_for(f));
+        let action = egress_action(src, self.gateway, owner, self.attribution);
+        // Remember the stamp for the pieces still to come.
+        if let (Egress::Stamp(ip), Some(k), true) = (action, key, frag.is_some_and(|f| f.more)) {
+            let mut table = self.fragments.write().unwrap();
+            let now = Instant::now();
+            table.retain(|_, (_, at)| now.duration_since(*at) < FRAG_TTL);
+            if table.len() < FRAG_MAX {
+                table.insert(k, (ip, now));
+            }
+        }
+        match action {
+            Egress::AsIs => true,
+            Egress::Stamp(ip) => {
+                crate::ipedit::set_source(pkt, ip);
+                true
+            }
+            Egress::Drop => self.no_identity(),
+        }
+    }
+
+    /// What happens to a packet whose sender could not be established. Returns whether to
+    /// forward it anyway.
+    fn no_identity(&self) -> bool {
+        if self.attribution != Attribution::Enforce {
+            return true;
+        }
+        let n = self.unattributed.fetch_add(1, Ordering::Relaxed);
+        // Every packet of a flow that cannot be attributed hits this, so logging each one
+        // would bury the node in a message it can do nothing about. Powers of two keep the
+        // first occurrence visible and the rest proportionate.
+        if n == 0 || n.is_power_of_two() {
+            tracing::warn!(
+                dropped = n + 1,
+                "overlay: egress packet with no identifiable sender"
+            );
+        }
+        false
     }
 
     /// Replace the directory of node endpoints. No per-subnet routes — the single /10
@@ -295,6 +516,14 @@ impl Overlay {
 
     /// Spawn the two forwarding loops (egress utun->UDP, ingress UDP->utun).
     pub fn run(self: Arc<Self>) {
+        // Watch which sandbox holds which port, so a datagram whose socket has already closed
+        // by the time its packet is read can still be attributed. Only worth running when
+        // attribution is actually in use.
+        if self.attribution != Attribution::Off {
+            self.attributor
+                .clone()
+                .run_sweeper(crate::flowattr::SWEEP_INTERVAL);
+        }
         let egress = self.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -303,7 +532,9 @@ impl Overlay {
                     Ok(n) if n >= 20 => {
                         if let Some(dst) = dest_of(&buf[..n]) {
                             if let Some(ep) = egress.peers.endpoint_for(dst) {
-                                let _ = egress.udp.send_to(&buf[..n], ep);
+                                if egress.attribute(&mut buf[..n]) {
+                                    let _ = egress.udp.send_to(&buf[..n], ep);
+                                }
                             }
                         }
                     }
@@ -413,6 +644,75 @@ pub async fn run_overlay(store: Arc<dyn fleet_api::Store>, node: String, adverti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GW: Option<Ipv4Addr> = Some(Ipv4Addr::new(100, 64, 5, 1));
+
+    /// Traffic that already carries a sandbox address is never rewritten. pf's anti-spoof
+    /// rules have already bound that address to the uid that sent it, so re-deciding it here
+    /// could only introduce a disagreement between the two.
+    #[test]
+    fn an_identified_packet_is_left_alone() {
+        let sbx: Ipv4Addr = "100.64.5.7".parse().unwrap();
+        for mode in [
+            Attribution::Enforce,
+            Attribution::BestEffort,
+            Attribution::Off,
+        ] {
+            assert_eq!(egress_action(sbx, GW, None, mode), Egress::AsIs);
+            assert_eq!(egress_action(sbx, GW, Some(21009), mode), Egress::AsIs);
+        }
+    }
+
+    /// The anonymous case: sourced from the gateway because no address was ever chosen.
+    #[test]
+    fn an_anonymous_packet_gets_its_owners_address() {
+        let gw = GW.unwrap();
+        assert_eq!(
+            egress_action(gw, GW, Some(21007), Attribution::Enforce),
+            Egress::Stamp("100.64.5.7".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn an_unidentifiable_packet_is_dropped_by_default() {
+        let gw = GW.unwrap();
+        assert_eq!(
+            egress_action(gw, GW, None, Attribution::Enforce),
+            Egress::Drop
+        );
+        assert_eq!(
+            egress_action(gw, GW, None, Attribution::BestEffort),
+            Egress::AsIs,
+            "best-effort forwards rather than drops"
+        );
+        assert_eq!(egress_action(gw, GW, None, Attribution::Off), Egress::AsIs);
+    }
+
+    /// A uid outside the sandbox range must not become an address — otherwise any process on
+    /// the node that got a packet onto the tunnel would be handed a sandbox identity computed
+    /// from its uid — but it must still be allowed through.
+    ///
+    /// The agent's own traffic is exactly this case, and it is not hypothetical: an Ingress
+    /// whose backend sits on another node is proxied from the agent, as root, over this
+    /// tunnel. Dropping it would break every such Ingress. Passing it impersonates nothing,
+    /// because it keeps the gateway address, which belongs to no sandbox.
+    #[test]
+    fn a_non_sandbox_uid_keeps_the_node_address_and_is_not_dropped() {
+        let gw = GW.unwrap();
+        for uid in [0, 501, 20999, 21255, 30000] {
+            assert_eq!(
+                egress_action(gw, GW, Some(uid), Attribution::Enforce),
+                Egress::AsIs,
+                "uid {uid} must neither gain a sandbox address nor be dropped"
+            );
+        }
+    }
+
+    /// Unrecognised settings must not quietly disable this.
+    #[test]
+    fn the_default_mode_is_the_strict_one() {
+        assert_eq!(Attribution::default(), Attribution::Enforce);
+    }
 
     #[test]
     fn routes_by_slash24() {

@@ -158,6 +158,7 @@ impl Runtime for KegRuntime {
                 memory: s.memory,
                 cpus: s.cpus,
                 listen_ports: s.listen_ports.clone(),
+                listen_self: s.listen_self,
                 ..Default::default()
             };
             // start() only runs for a replica that isn't already alive. Restart in place from

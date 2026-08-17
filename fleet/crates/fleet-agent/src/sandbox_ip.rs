@@ -137,6 +137,25 @@ pub fn uid_for(ip: &str) -> Option<u32> {
     host_octet(ip).map(|h| UID_BASE + h as u32)
 }
 
+/// The inverse of [`uid_for`]: which address in `net`'s `/24` a uid belongs to.
+///
+/// Exists because the pairing is a derivation rather than an allocation, so it runs both
+/// ways with nothing stored. The overlay uses it to recover a sandbox's address after
+/// identifying the uid that owns a flow, for traffic that left the workload without its
+/// address on it (see [`crate::flowattr`]).
+///
+/// `None` for anything outside the sandbox range — the host octet has to land in 1..=254,
+/// which also means an arbitrary uid seen on the node (a system daemon, the agent itself)
+/// cannot be mistaken for a sandbox.
+pub fn ip_for_uid(uid: u32, net: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    let host = uid.checked_sub(UID_BASE)?;
+    if !(1..=254).contains(&host) {
+        return None;
+    }
+    let [a, b, c, _] = net.octets();
+    Some(std::net::Ipv4Addr::new(a, b, c, host as u8))
+}
+
 fn alias(ip: &str, add: bool) -> std::io::Result<std::process::ExitStatus> {
     let mut c = Command::new("ifconfig");
     c.arg("lo0")
@@ -203,6 +222,30 @@ mod tests {
         assert_eq!(uid_for("100.64.5.7"), Some(21007));
         assert_eq!(uid_for("100.64.9.7"), Some(21007), "node-local by nature");
         assert_eq!(uid_for("garbage"), None);
+    }
+
+    #[test]
+    fn uid_and_ip_derive_from_each_other() {
+        let net: std::net::Ipv4Addr = "100.64.5.1".parse().unwrap();
+        for host in 1u8..=254 {
+            let ip = format!("100.64.5.{host}");
+            let uid = uid_for(&ip).unwrap();
+            assert_eq!(
+                ip_for_uid(uid, net).map(|a| a.to_string()),
+                Some(ip.clone()),
+                "round trip failed for {ip}"
+            );
+        }
+        // Anything not in the sandbox range must not resolve to an address, or a uid that
+        // merely exists on the node could be read as a sandbox identity.
+        assert_eq!(ip_for_uid(0, net), None);
+        assert_eq!(ip_for_uid(501, net), None, "a human's uid is not a sandbox");
+        assert_eq!(
+            ip_for_uid(UID_BASE, net),
+            None,
+            "host octet 0 is the network"
+        );
+        assert_eq!(ip_for_uid(UID_BASE + 255, net), None, "255 is broadcast");
     }
 
     #[test]
