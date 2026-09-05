@@ -33,6 +33,11 @@ only *reach* changes.
 
 Every sandbox gets one IP from its node's subnet and binds its standard ports on it.
 
+Each node has 253 sandbox addresses. The scheduler leaves excess replicas pending, and a
+root agent refuses to launch a replica until it has an allocated IP and UID. A running
+replica retains that identity until removal succeeds. Retired replicas are removed before
+replacement addresses are allocated; a failed removal prevents reuse.
+
 macOS has no network namespaces, so a stock server calling `bind(0.0.0.0:8080)` would grab
 that port on *every* address and collide with its co-located siblings. fleet injects a
 tiny dylib (`DYLD_INSERT_LIBRARIES`) that intercepts `bind()`: when the app asks for a
@@ -181,40 +186,23 @@ and binds the same port it always did.
 
 > code: `fleet-agent::listenport` · `dsbx::policy::ListenMode` · `AppSpec::listen_mode`
 
-> **What the deny does not cover, measured.** `bind()` is not the only way to take a port.
-> `connectx` accepts a source *port*, and Seatbelt classes it as `network-outbound`, so a
-> `network-bind` deny never sees it: a sandbox can claim an unheld **UDP** port that way,
-> disconnect, and then receive datagrams addressed to it on any local address. Demonstrated
-> end to end, so treat it as real.
+> **UDP connections and listener ownership.** `connectx` can choose an unheld source port
+> without calling `bind`. The inbound deny prevents unsolicited datagrams on a disconnected
+> claim, but packets from a connected peer are classified as replies and remain permitted.
+> A receive allow-list alone therefore cannot protect an existing wildcard UDP listener:
+> `SO_REUSEADDR` lets a connected claim take its traffic through a more specific match.
 >
-> Three things bound it. It is **UDP only** — the TCP path dies, since `listen()` on such a
-> socket returns EINVAL. It only works on a port **nothing already holds** — a bound port
-> refuses the claim with `EADDRINUSE`, wildcard and specific address alike. And that is why
-> declared ports are safe: dsbx pre-binds each one in *both* socket types before the sandbox
-> is confined, so the claim loses the race by construction.
+> Managed sandboxes cannot enable UDP `SO_REUSEADDR` or `SO_REUSEPORT`: Seatbelt denies those
+> socket options even through direct syscalls. The launcher uses reuse while reserving a
+> specific address, then clears it before handing the UDP descriptor over. Existing listeners
+> keep their traffic; TCP reuse for restart and ordinary outbound UDP replies still work.
+> UDP workloads that require shared ports must use a separate, unmanaged policy.
 >
-> The residual is therefore UDP on ports **no App declared** — the same class of gap as
-> before, narrowed to one protocol. Declaring ports is what closes it. A sandbox that needs
-> no outbound network at all can be shut completely, since denying `network-outbound` does
-> stop `connectx`. Pinned by `a_declared_udp_port_resists_a_connectx_claim`, which asserts
-> both halves: declared refuses, undeclared succeeds.
->
-> **The precise rule, since "the port is taken" is not quite it:** a sandbox can intercept
-> UDP to `<addr>:<port>` **iff nothing holds `<addr>:<port>` specifically**. With
-> `SO_REUSEADDR` the claim stops failing and instead sits on `0.0.0.0:<port>` *beside* the
-> owner — but macOS delivers to the most specific match, so the owner keeps its traffic and
-> the claimant collects only what is aimed at addresses nobody bound. This is why the
-> pre-bind uses the sandbox's **own address** and not the wildcard; binding `0.0.0.0` there
-> would look equivalent and quietly end the protection. Two further facts worth not
-> re-learning: the `<1024` privileged-port rule does **not** apply to this path (a non-root
-> uid claimed 53, 80 and 443), so cluster DNS is safe only because the agent already holds
-> its port; and no SBPL filter expresses "deny outbound that names a local port" — the one
-> that matches, `(local ip "*:*")`, also blocks ordinary `connect`.
->
-> The IPv6 form of the claim is **narrower**, not wider: it takes `[::]` and intercepts IPv6,
-> but does not receive IPv4 even with `v6only = 0` — where an ordinary `bind([::])` does. So
-> it reaches nothing on today's IPv4 overlay, and becomes relevant only if an IPv6 overlay is
-> ever added.
+> This does not forbid choosing an otherwise unheld port for an outbound UDP connection.
+> Declared listeners are reserved before the workload starts; `listen_ports` is not an
+> outbound source-port allow-list. A sandbox that needs no network can deny outbound access
+> altogether. The native connected-claim regression tests both interception without managed
+> listening and refusal with it, including when no interposer is injected.
 
 > **Loopback is an unrestricted channel out of every sandbox.** A sandbox is a local
 > process, so it can dial `127.0.0.1:<anything>` on its node — measured, including from a
@@ -650,15 +638,13 @@ Two Redis replicas, one on node 1 talking to one on node 7:
    step 3. Co-located traffic is policed by pf on the sending side instead, where the uid is
    available directly.
 
-### Upgrading root-owned storage
+### Storage locations
 
-Root container records and bundles live in `/var/db/dsbx/containers`; discovery also reads the
-legacy image-store sibling `containers` directory. Running instances retain their paths.
-A restart moves a stopped legacy bundle and publishes its new record atomically; an interrupted
-move is recoverable, and conflicting directories are never overwritten.
+Root container records and bundles live in `/var/db/dsbx/containers`. Unprivileged containers
+live beside the image store in `containers`. Each runtime reads and writes only its current
+location and record format. Storage is not automatically migrated.
 
 The root agent defaults volume data to `/var/db/fleet/volumes`, where per-sandbox UIDs can
 traverse its parents. Unprivileged agents keep `$HOME/.fleet/volumes`; `FLEET_VOLUME_ROOT`
-remains an explicit override. Legacy volume paths trigger the normal controller-authorized
-rollout, and their data moves only after the replica stops. Managed data is recursively handed
-to its UID before startup, without following symlinks. Host paths retain operator ownership.
+remains an explicit override. Managed data is recursively handed to its UID before startup,
+without following symlinks. Host paths retain operator ownership.

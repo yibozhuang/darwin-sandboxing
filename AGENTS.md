@@ -89,6 +89,7 @@ or the `web-ui` job fails on stale generated types.
       **persistent** — spawn-per-operation doubles ECDH from 4.5ms to 9ms.
       See `fleet/docs/secrets.md`.
 - **No credentials in code, ever.** Never log or commit them.
+- **Do not add automatic migrations.**
 - **This repo knows nothing about who deploys it.** Comments, docs, tests and examples
   describe the *system*, never a particular installation. Concretely, don't write:
     * a **specific deployment** — "the homelab", a 3-node cluster, real node names

@@ -31,6 +31,8 @@ these policies from Dsbxfiles.
   **no public hard cap** (no cgroups) → reactive poll-and-signal **soft** caps.
 - **Detachment**: dsbx double-forks + `setsid` so a sandbox reparents to launchd and outlives
   its launcher (this is why the fleet agent fork+execs dsbx rather than running it in-process).
+- **Removal** waits for the supervisor to exit. A timeout or signal failure must return an
+  error and retain the state, so callers cannot reuse an identity that is still active.
 
 ## macOS pitfalls (these cost real time)
 
@@ -100,20 +102,15 @@ these policies from Dsbxfiles.
   with a non-SIP binary (dsbx has `__tcpprobe` for exactly this). Also note `fleet exec`
   returns its OWN exit status, not the inner command's, and `nc -z` exits 0 on timeout — so
   read printed output, never exit codes.
-- **A bind deny does NOT stop `connectx` from claiming a port.** `connectx` carries a source
-  *port* and Seatbelt classes it as `network-outbound`, so `(deny network-bind)` never sees
-  it: a sandbox can claim an unheld **UDP** port, disconnect, and receive datagrams for it on
-  any local address (demonstrated end to end). Bounds, all measured — UDP only (`listen()` on
-  such a socket = EINVAL); a port something already holds refuses it with `EADDRINUSE`; hence
-  pre-binding declared ports in **both** socket types is what defends them. Residual: UDP on
-  undeclared ports. `(deny network-outbound)` stops it outright. Never claim "a managed
-  sandbox cannot bind anything" without this caveat.
-  The precise rule is **"iff nothing holds `<addr>:<port>` SPECIFICALLY"** — with
-  `SO_REUSEADDR` the claim coexists with a holder instead of failing, but macOS delivers to
-  the most specific match, so the owner keeps its traffic. That is why `prebind` binds the
-  sandbox's own address, never `0.0.0.0`. Also measured: the `<1024` privileged-port rule
-  does NOT apply here (a non-root uid claimed 53/80/443), and no SBPL filter expresses "deny
-  outbound naming a local port" — `(local ip "*:*")` matches but also kills plain `connect`.
+- **Connected UDP replies bypass the inbound receive gate.** A `connectx` claim left
+  connected to a known sender can steal a same-UID wildcard listener's traffic when sharing
+  is enabled, even with `listen_ports = []`. Managed profiles deny `socket-option-set` for
+  UDP `SO_REUSEADDR` and `SO_REUSEPORT`; prebinding clears UDP reuse before handover. Keep
+  these together: denying new options alone leaves an inherited sharing-capable socket.
+  TCP reuse remains permitted for TIME_WAIT, and ordinary UDP request/reply still works.
+  A connection can choose an otherwise unheld source port; do not describe the inbound rule
+  as an outbound source-port restriction. Test a connected claim, not only one disconnected
+  before receiving, and retain an unmanaged positive control proving interception occurred.
 - **A unix-socket bind CAN be filtered by path** — `(deny network-bind (local unix-socket
   (subpath "…")))` works, as do `path-literal` and `regex`, and they leave unix sockets
   elsewhere untouched. Useful to know, but note it does not isolate two sandboxes sharing a

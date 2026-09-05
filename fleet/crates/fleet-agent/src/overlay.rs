@@ -331,12 +331,40 @@ const FRAG_TTL: Duration = Duration::from_secs(30);
 /// finishes them cannot grow this without limit.
 const FRAG_MAX: usize = 4096;
 
+const RETURN_MAX: usize = 65536;
+
+struct ReturnFlow {
+    gateway: Ipv4Addr,
+    expires: Instant,
+    closing: bool,
+}
+
+impl ReturnFlow {
+    fn refresh(&mut self, pkt: &[u8], now: Instant) {
+        let header = usize::from(pkt[0] & 15) * 4;
+        if pkt[9] == crate::flowattr::IPPROTO_TCP {
+            let flags = pkt.get(header + 13).copied().unwrap_or(0);
+            if flags & 0x12 == 0x02 {
+                // A new connection may reuse the same tuple after its predecessor closes.
+                self.closing = false;
+            }
+            self.closing |= flags & 0x05 != 0;
+        }
+        self.expires = now
+            + Duration::from_secs(if self.closing || pkt[9] == crate::flowattr::IPPROTO_UDP {
+                60
+            } else {
+                86400
+            });
+    }
+}
+
 /// Reverse translation is essential for TCP: the kernel's local tuple still names the
 /// gateway after the tunnel stamps a sandbox source. Replies must recover that tuple.
 /// Flow and fragment tables are bounded; expiry follows TCP idle, UDP and closing flows.
 #[derive(Default)]
 struct Returns {
-    flows: HashMap<crate::pfstate::Flow, (Ipv4Addr, Instant)>,
+    flows: HashMap<crate::pfstate::Flow, ReturnFlow>,
     fragments: HashMap<FragKey, (Ipv4Addr, Instant)>,
     swept: Option<Instant>,
 }
@@ -347,20 +375,9 @@ impl Returns {
             .swept
             .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10))
         {
-            self.flows.retain(|_, (_, expires)| *expires > now);
+            self.flows.retain(|_, flow| flow.expires > now);
             self.fragments.retain(|_, (_, expires)| *expires > now);
             self.swept = Some(now);
-        }
-    }
-
-    fn ttl(pkt: &[u8]) -> Duration {
-        let header = usize::from(pkt[0] & 15) * 4;
-        if pkt[9] == crate::flowattr::IPPROTO_UDP
-            || pkt.get(header + 13).is_some_and(|flags| flags & 5 != 0)
-        {
-            Duration::from_secs(60)
-        } else {
-            Duration::from_secs(86400)
         }
     }
 
@@ -376,14 +393,18 @@ impl Returns {
             dst: ip,
             dport: flow.sport,
         };
-        if !self.flows.contains_key(&reply) && self.flows.len() >= 65536 {
+        if !self.flows.contains_key(&reply) && self.flows.len() >= RETURN_MAX {
             return false;
         }
-        let ttl = Self::ttl(pkt);
         if !crate::ipedit::set_source(pkt, ip) {
             return false;
         }
-        self.flows.insert(reply, (flow.src, now + ttl));
+        let mapping = self.flows.entry(reply).or_insert(ReturnFlow {
+            gateway: flow.src,
+            expires: now,
+            closing: false,
+        });
+        mapping.refresh(pkt, now);
         true
     }
 
@@ -411,15 +432,15 @@ impl Returns {
         let Some(flow) = crate::ipedit::flow(pkt) else {
             return true;
         };
-        let Some((ip, expires)) = self
+        let Some(mapping) = self
             .flows
             .get_mut(&flow)
-            .filter(|(_, expires)| *expires > now)
+            .filter(|mapping| mapping.expires > now)
         else {
             return true;
         };
-        *expires = now + Self::ttl(pkt);
-        let ip = *ip;
+        mapping.refresh(pkt, now);
+        let ip = mapping.gateway;
         if frag.more {
             if self.fragments.len() >= FRAG_MAX && !self.fragments.contains_key(&key) {
                 return false;
@@ -795,6 +816,72 @@ mod tests {
         );
         table.sweep(now + Duration::from_secs(61));
         assert!(table.flows.is_empty() && table.fragments.is_empty());
+    }
+
+    #[test]
+    fn tcp_close_survives_final_acks_in_both_directions() {
+        let now = Instant::now();
+        let ip = "100.64.5.7".parse().unwrap();
+        for closed_by_peer in [false, true] {
+            let mut table = Returns::default();
+            let mut request = transport("100.64.5.1", "100.64.9.4", 42000, 8080, 6);
+            assert!(table.stamp(&mut request, ip, now));
+            let mut reply = transport("100.64.9.4", "100.64.5.7", 8080, 42000, 6);
+            if closed_by_peer {
+                reply[33] = 0x11;
+                assert!(table.restore(&mut reply, now));
+            } else {
+                request = transport("100.64.5.1", "100.64.9.4", 42000, 8080, 6);
+                request[33] = 0x11;
+                assert!(table.stamp(&mut request, ip, now));
+            }
+            // Both directions may send ACKs after the FIN; neither reopens the mapping.
+            request = transport("100.64.5.1", "100.64.9.4", 42000, 8080, 6);
+            reply = transport("100.64.9.4", "100.64.5.7", 8080, 42000, 6);
+            assert!(table.stamp(&mut request, ip, now));
+            assert!(table.restore(&mut reply, now));
+            table.sweep(now + Duration::from_secs(61));
+            assert!(table.flows.is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_tcp_connections_release_capacity() {
+        let now = Instant::now();
+        let ip = "100.64.5.7".parse().unwrap();
+        let mut table = Returns::default();
+        for n in 0..RETURN_MAX {
+            let dst = if n < 32768 {
+                "100.64.9.4"
+            } else {
+                "100.64.10.4"
+            };
+            let port = 1024 + (n % 32768) as u16;
+            let mut fin = transport("100.64.5.1", dst, port, 8080, 6);
+            fin[33] = 0x11;
+            assert!(table.stamp(&mut fin, ip, now));
+            let mut ack = transport("100.64.5.1", dst, port, 8080, 6);
+            assert!(table.stamp(&mut ack, ip, now));
+        }
+        let request = transport("100.64.5.1", "100.64.11.4", 42000, 8080, 6);
+        assert!(!table.stamp(&mut request.clone(), ip, now));
+        assert!(table.stamp(&mut request.clone(), ip, now + Duration::from_secs(61)));
+        assert_eq!(table.flows.len(), 1);
+    }
+
+    #[test]
+    fn a_new_tcp_syn_reopens_a_reused_tuple() {
+        let now = Instant::now();
+        let ip = "100.64.5.7".parse().unwrap();
+        let mut table = Returns::default();
+        let mut fin = transport("100.64.5.1", "100.64.9.4", 42000, 8080, 6);
+        fin[33] = 0x11;
+        assert!(table.stamp(&mut fin, ip, now));
+        let mut syn = transport("100.64.5.1", "100.64.9.4", 42000, 8080, 6);
+        syn[33] = 0x02;
+        assert!(table.stamp(&mut syn, ip, now + Duration::from_secs(1)));
+        table.sweep(now + Duration::from_secs(61));
+        assert_eq!(table.flows.len(), 1);
     }
 
     const GW: Option<Ipv4Addr> = Some(Ipv4Addr::new(100, 64, 5, 1));

@@ -223,7 +223,7 @@ pub trait Runtime: Send + Sync {
     async fn prune(&self, keep: &BTreeSet<String>) -> anyhow::Result<()> {
         for r in self.list().await {
             if !keep.contains(&r.name) {
-                let _ = self.stop(&r.name).await;
+                self.stop(&r.name).await?;
             }
         }
         Ok(())
@@ -240,42 +240,10 @@ pub fn volume_root() -> std::path::PathBuf {
             if keg::network::is_root() {
                 "/var/db/fleet/volumes".into()
             } else {
-                legacy_volume_root()
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into()))
+                    .join(".fleet/volumes")
             }
         })
-}
-
-fn legacy_volume_root() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into()))
-        .join(".fleet/volumes")
-}
-
-/// Prepare stopped data for the new path without moving files beneath a running process.
-/// The desired mount always names `current`, so a legacy workload follows the normal
-/// controller-authorized rollout before the next pass moves its data.
-fn prepare_volume_dir(
-    current: &std::path::Path,
-    legacy: Option<&std::path::Path>,
-    live: bool,
-) -> anyhow::Result<std::path::PathBuf> {
-    if let Some(old) = legacy.filter(|old| *old != current && old.exists()) {
-        anyhow::ensure!(
-            !current.exists(),
-            "both volume locations exist: {} and {}; refusing to overwrite data",
-            old.display(),
-            current.display()
-        );
-        if live {
-            return Ok(old.to_path_buf());
-        }
-        std::fs::create_dir_all(current.parent().unwrap())?;
-        std::fs::rename(old, current)?;
-        if keg::network::is_root() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    Ok(current.to_path_buf())
 }
 
 /// Host paths this node is willing to share into a sandbox (`--host-path-allow`,
@@ -858,27 +826,8 @@ pub async fn reconcile(
     host_paths: &HostPathPolicy,
     secrets: Option<&SecretDelivery<'_>>,
 ) -> anyhow::Result<Reconciled> {
-    reconcile_with_legacy(
-        store, rt, node, ip, pol, hp, vol_root, host_paths, secrets, None,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn reconcile_with_legacy(
-    store: &Arc<dyn Store>,
-    rt: &dyn Runtime,
-    node: &str,
-    ip: &mut SandboxIp,
-    pol: &mut NetPolicy,
-    hp: &mut health::Health,
-    vol_root: &std::path::Path,
-    host_paths: &HostPathPolicy,
-    secrets: Option<&SecretDelivery<'_>>,
-    legacy_root: Option<&std::path::Path>,
-) -> anyhow::Result<Reconciled> {
     let apps = store.list("App", None).await?;
-    let running = rt.list().await;
+    let mut running = rt.list().await;
     let mut actions = 0;
 
     // Replicas the scheduler assigned to this node -> how to run them.
@@ -1028,7 +977,16 @@ async fn reconcile_with_legacy(
         .filter(|(_, home)| home == node)
         .map(|(replica, _)| replica)
         .collect();
-    ip.reconcile(&placed_here);
+    // Removal must succeed before an address or UID can be reassigned. Do this before
+    // allocating replacements, including when a stale record was omitted from `list`.
+    rt.prune(&placed_here).await?;
+    actions += running
+        .iter()
+        .filter(|r| !placed_here.contains(&r.name))
+        .count();
+    running.retain(|r| placed_here.contains(&r.name));
+    let running_names = running.iter().map(|r| r.name.clone()).collect();
+    ip.reconcile(&placed_here, &running_names);
 
     // Private listen ports for the replicas that bind their own sockets. Empty unless an App
     // asked for it — a handover replica publishes and binds the same port, exactly as before.
@@ -1081,7 +1039,13 @@ async fn reconcile_with_legacy(
             // files below are created owned by it. `None` without root: no per-sandbox
             // address to derive one from, and nothing to enforce.
             let sandbox_uid = if keg::network::is_root() {
-                ip.ip(&replica).and_then(|a| crate::sandbox_ip::uid_for(a))
+                match ip.uid(&replica) {
+                    Ok(uid) => Some(uid),
+                    Err(e) => {
+                        tracing::error!(%replica, "refusing to start without an identity: {e}");
+                        continue;
+                    }
+                }
             } else {
                 None
             };
@@ -1144,10 +1108,6 @@ async fn reconcile_with_legacy(
             let mut blocked = false;
             if !spec.volumes.is_empty() {
                 let replica_dir = vol_root.join(replica_dirname(&sb.namespace, &sb.app, &replica));
-                let old_dir = legacy_root
-                    .map(|root| root.join(replica_dirname(&sb.namespace, &sb.app, &replica)));
-                let live = running.iter().any(|r| r.name == replica);
-                let actual_dir = prepare_volume_dir(&replica_dir, old_dir.as_deref(), live)?;
                 let mut vmarks = BTreeMap::new();
                 for vol in &spec.volumes {
                     // Defense in depth: the server rejects unsafe volume names, but never
@@ -1188,7 +1148,7 @@ async fn reconcile_with_legacy(
                     // Shared READ-ONLY — the agent owns this directory's content, and a
                     // workload writing to it would only be editing a copy we overwrite.
                     if let Some(cname) = vol.source.config() {
-                        let dir = actual_dir.join(&vol.name);
+                        let dir = replica_dir.join(&vol.name);
                         match configs.get(&(sb.namespace.clone(), cname.to_string())) {
                             Some(data) => {
                                 if let Err(e) = project_config(&dir, data, sb.uid) {
@@ -1242,7 +1202,7 @@ async fn reconcile_with_legacy(
                     // start rather than running a workload with no credentials — a silent
                     // empty directory is the worst outcome for a secret.
                     if let Some(sname) = vol.source.secret() {
-                        let dir = actual_dir.join(&vol.name);
+                        let dir = replica_dir.join(&vol.name);
                         match secret_keys.get(&(sb.namespace.clone(), sname.to_string())) {
                             Some(keys) => {
                                 let d = secrets.expect("fetched only when delivery is available");
@@ -1283,7 +1243,7 @@ async fn reconcile_with_legacy(
                     }
                     // Managed volume: a stable per-replica dir fleet owns and reclaims.
                     node_declares_volumes = true;
-                    let dir = actual_dir.join(&vol.name);
+                    let dir = replica_dir.join(&vol.name);
                     std::fs::create_dir_all(&dir)?;
                     // The agent creates this as root, but the sandbox runs as its own
                     // uid — so hand it over, or a stateful workload finds its own
@@ -1311,7 +1271,7 @@ async fn reconcile_with_legacy(
                 // App actually has managed data — a hostPath-only App owns nothing here.
                 if !vmarks.is_empty() {
                     write_volume_marker(
-                        &actual_dir,
+                        &replica_dir,
                         &VolumeMarker {
                             app: sb.app.clone(),
                             namespace: sb.namespace.clone(),
@@ -1602,7 +1562,9 @@ async fn reconcile_with_legacy(
             .map(|r| r.name.clone()),
     );
     let removed = running.iter().filter(|r| !keep.contains(&r.name)).count();
-    let _ = rt.prune(&keep).await;
+    if keep != placed_here {
+        rt.prune(&keep).await?;
+    }
     actions += removed;
 
     // Volume lifecycle GC — level-triggered: reclaim fleet-provisioned volume dirs
@@ -1614,9 +1576,6 @@ async fn reconcile_with_legacy(
     // Volume list can't be fetched: deleting data off a degraded read would be
     // catastrophic.
     let mut marked = scan_marked_dirs(vol_root);
-    if let Some(old) = legacy_root {
-        marked.extend(scan_marked_dirs(old));
-    }
     if node_declares_volumes || !marked.is_empty() {
         if let Ok(vols) = store.list("Volume", None).await {
             let alive: BTreeSet<(String, String)> = apps
@@ -1867,10 +1826,7 @@ pub async fn run(
     // Give Health the reconcile cadence so its wall-clock startup grace is `period × threshold`.
     let mut hp = health::Health::new(resync);
     let vol_root = volume_root();
-    let legacy_root = (keg::network::is_root() && std::env::var_os("FLEET_VOLUME_ROOT").is_none())
-        .then(legacy_volume_root)
-        .filter(|old| old != &vol_root);
-    if legacy_root.is_some() {
+    if keg::network::is_root() && std::env::var_os("FLEET_VOLUME_ROOT").is_none() {
         use std::os::unix::fs::PermissionsExt;
         let setup = || -> std::io::Result<()> {
             std::fs::create_dir_all(&vol_root)?;
@@ -1882,19 +1838,6 @@ pub async fn run(
         if let Err(e) = setup() {
             tracing::error!("could not prepare system volume root: {e}");
             return;
-        }
-    }
-    // Cached envelopes are agent-only state; unlike mounted data, they can move immediately.
-    if let Some(old) = &legacy_root {
-        let cache = old.join(".secret-cache");
-        let target = vol_root.join(".secret-cache");
-        if cache.exists() && !target.exists() {
-            if let Err(e) =
-                std::fs::create_dir_all(&vol_root).and_then(|_| std::fs::rename(cache, target))
-            {
-                tracing::error!("could not migrate cached deliveries: {e}");
-                return;
-            }
         }
     }
     // Refuse to reconcile if volume data would land somewhere every sandbox can read
@@ -1929,7 +1872,7 @@ pub async fn run(
             store: st,
             me: format!("node:{node}"),
         });
-        match reconcile_with_legacy(
+        match reconcile(
             &store,
             rt.as_ref(),
             &node,
@@ -1939,7 +1882,6 @@ pub async fn run(
             &vol_root,
             &host_paths,
             delivery.as_ref(),
-            legacy_root.as_deref(),
         )
         .await
         {
@@ -2027,25 +1969,6 @@ mod tests {
     }
 
     #[test]
-    fn volume_migration_preserves_live_paths_and_stopped_data() {
-        let root =
-            std::env::temp_dir().join(format!("fleet-volume-migration-{}", std::process::id()));
-        let old = root.join("legacy/replica");
-        let new = root.join("system/replica");
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("data"), b"persisted").unwrap();
-        assert_eq!(prepare_volume_dir(&new, Some(&old), true).unwrap(), old);
-        assert!(!new.exists());
-        assert_eq!(prepare_volume_dir(&new, Some(&old), false).unwrap(), new);
-        assert_eq!(std::fs::read(new.join("data")).unwrap(), b"persisted");
-        assert!(!old.exists());
-        assert_eq!(prepare_volume_dir(&new, Some(&old), false).unwrap(), new);
-        std::fs::create_dir_all(&old).unwrap();
-        assert!(prepare_volume_dir(&new, Some(&old), false).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn managed_volume_ownership_walk_does_not_follow_symlinks() {
         use std::os::unix::fs::symlink;
         let root = std::env::temp_dir().join(format!("fleet-volume-owner-{}", std::process::id()));
@@ -2055,109 +1978,6 @@ mod tests {
         chown_to(&root.join("data"), Some(unsafe { libc::getuid() })).unwrap();
         assert!(root.join("data/link").is_symlink());
         assert!(!root.join("missing-target").exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[tokio::test]
-    async fn legacy_volume_paths_roll_before_their_data_moves() {
-        let root = std::env::temp_dir().join(format!("fleet-volume-roll-{}", std::process::id()));
-        let legacy = root.join("legacy");
-        let current = root.join("current");
-        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
-        ensure_node(&store, "node-a").await;
-        let mut app = Object::new("App", "web").with_spec(&AppSpec {
-            image: "web:1".into(),
-            replicas: 1,
-            volumes: vec![fleet_api::kinds::VolumeMount {
-                name: "data".into(),
-                env: None,
-                source: fleet_api::kinds::VolumeSource::Managed {
-                    reclaim: Some("retain".into()),
-                },
-            }],
-            ..Default::default()
-        });
-        app.status = serde_json::json!({"placement":{"web-0":"node-a"}});
-        store.create(app).await.unwrap();
-        let rt = MockRuntime::default();
-        let mut ip = SandboxIp::new();
-        let mut pol = NetPolicy::new();
-        let mut hp = health::Health::default();
-        let paths = HostPathPolicy::default();
-        reconcile(
-            &store, &rt, "node-a", &mut ip, &mut pol, &mut hp, &legacy, &paths, None,
-        )
-        .await
-        .unwrap();
-        let relative = "default~web-web-0/data";
-        std::fs::write(legacy.join(relative).join("saved"), b"retained").unwrap();
-        reconcile_with_legacy(
-            &store,
-            &rt,
-            "node-a",
-            &mut ip,
-            &mut pol,
-            &mut hp,
-            &current,
-            &paths,
-            None,
-            Some(&legacy),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            rt.started().len(),
-            1,
-            "wait for the controller's rollout authorization"
-        );
-        assert!(legacy.join(relative).exists());
-        assert!(!current.join(relative).exists());
-        let mut app = store.get("App", "default", "web").await.unwrap();
-        app.status["rolling"] = serde_json::json!(["web-0"]);
-        store.update(app).await.unwrap();
-        reconcile_with_legacy(
-            &store,
-            &rt,
-            "node-a",
-            &mut ip,
-            &mut pol,
-            &mut hp,
-            &current,
-            &paths,
-            None,
-            Some(&legacy),
-        )
-        .await
-        .unwrap();
-        assert!(rt.list().await.is_empty());
-        assert!(
-            legacy.join(relative).exists(),
-            "stopping does not discard volume data"
-        );
-        reconcile_with_legacy(
-            &store,
-            &rt,
-            "node-a",
-            &mut ip,
-            &mut pol,
-            &mut hp,
-            &current,
-            &paths,
-            None,
-            Some(&legacy),
-        )
-        .await
-        .unwrap();
-        assert_eq!(rt.started().len(), 2);
-        assert_eq!(
-            rt.started()[1].mounts,
-            vec![current.join(relative).to_string_lossy().into_owned()]
-        );
-        assert_eq!(
-            std::fs::read(current.join(relative).join("saved")).unwrap(),
-            b"retained"
-        );
-        assert!(!legacy.join(relative).exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3282,6 +3102,74 @@ mod tests {
             store.update(cur).await.unwrap();
         } else {
             store.create(obj).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_cannot_release_an_address_to_a_replacement() {
+        struct RetiringRuntime {
+            inner: MockRuntime,
+            fail_stop: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl Runtime for RetiringRuntime {
+            async fn list(&self) -> Vec<Running> {
+                self.inner.list().await
+            }
+            async fn start(&self, spec: &SandboxSpec) -> anyhow::Result<()> {
+                assert!(self.inner.list().await.iter().all(|r| r.name != "old-0"));
+                self.inner.start(spec).await
+            }
+            async fn stop(&self, name: &str) -> anyhow::Result<()> {
+                if self.fail_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("removal failed");
+                }
+                self.inner.stop(name).await
+            }
+        }
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        place_app(&store, "new", 1, "node-a").await;
+        let rt = RetiringRuntime {
+            inner: MockRuntime::default(),
+            fail_stop: true.into(),
+        };
+        rt.inner.running.lock().unwrap().push(Running {
+            name: "old-0".into(),
+            app: "old".into(),
+            image: "old:1".into(),
+            ready: true,
+            ip: Some("100.64.5.2".into()),
+            spec_hash: None,
+        });
+        let mut ip = SandboxIp::new();
+        ip.set_subnet("100.64.5.0/24");
+        for fail in [true, false] {
+            rt.fail_stop
+                .store(fail, std::sync::atomic::Ordering::Relaxed);
+            let result = reconcile(
+                &store,
+                &rt,
+                "node-a",
+                &mut ip,
+                &mut NetPolicy::new(),
+                &mut health::Health::default(),
+                &no_volumes(),
+                &HostPathPolicy::default(),
+                None,
+            )
+            .await;
+            if fail {
+                assert!(result.is_err());
+                assert_eq!(ip.ip("old-0").map(String::as_str), Some("100.64.5.2"));
+                assert!(ip.ip("new-0").is_none());
+                assert!(rt.inner.started().is_empty());
+            } else {
+                result.unwrap();
+                assert!(ip.ip("old-0").is_none());
+                assert_eq!(ip.ip("new-0").map(String::as_str), Some("100.64.5.2"));
+                assert_eq!(rt.inner.started().len(), 1);
+            }
         }
     }
 

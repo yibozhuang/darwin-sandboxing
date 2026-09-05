@@ -113,6 +113,7 @@ fn with_overlay(f: impl FnOnce(&UdpSocket, &Arc<Overlay>)) {
     let peer_addr = peer.local_addr().unwrap();
 
     let overlay = Arc::new(Overlay::new(GATEWAY, 0).expect("overlay"));
+    let _route = common::OverlayRoute(overlay.utun_name().to_string());
     let mut dir = BTreeMap::new();
     dir.insert(PEER_NET.to_string(), peer_addr);
     overlay.set_directory(dir);

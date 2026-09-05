@@ -93,6 +93,23 @@ fn prebind(ip: &str, ports: &[crate::policy::ListenPort]) -> Vec<PreBound> {
                     libc::close(fd);
                     continue;
                 }
+                // Reuse is needed only while taking this specific address beside a
+                // wildcard reservation. Do not hand that capability to a UDP workload:
+                // its profile forbids enabling it on sockets it creates for itself too.
+                if ty == libc::SOCK_DGRAM {
+                    let zero: libc::c_int = 0;
+                    if libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_REUSEADDR,
+                        &zero as *const libc::c_int as *const libc::c_void,
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    ) != 0
+                    {
+                        libc::close(fd);
+                        continue;
+                    }
+                }
                 // Must survive the exec — this fd IS the grant.
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {

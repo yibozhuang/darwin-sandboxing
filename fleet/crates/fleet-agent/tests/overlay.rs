@@ -46,6 +46,7 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
     // Our overlay: utun gateway 100.64.250.1, with 100.64.251.0/24 -> the peer in the
     // directory. Peering itself is on demand, so nothing is peered until traffic flows.
     let overlay = Arc::new(fleet_agent::overlay::Overlay::new("100.64.250.1", 0).expect("overlay"));
+    let _route = common::OverlayRoute(overlay.utun_name().to_string());
     let mut nodes = BTreeMap::new();
     nodes.insert("100.64.251.0/24".to_string(), peer_ep);
     overlay.set_directory(nodes);
@@ -88,7 +89,4 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
         1,
         "the packet promoted its destination from directory to peer"
     );
-
-    // The route outlives the utun it points at, so give it back before releasing the lock.
-    common::release_overlay_route();
 }

@@ -192,7 +192,7 @@ impl Runtime for KegRuntime {
             // still-unpacking tree), while staying correct: `resolve_digest` re-checks the
             // registry (falling back to the last-pulled digest when offline), so a re-pushed tag
             // is re-pulled and an unchanged one reused. Anything else — no record, changed
-            // image/digest, or an incomplete/pre-digest bundle — falls through to remove + create.
+            // image/digest, or an incomplete bundle — falls through to remove + create.
             match keg::instance::get(&s.name) {
                 Some(inst)
                     if inst.image == s.image
@@ -203,8 +203,8 @@ impl Runtime for KegRuntime {
                 {
                     keg::instance::restart_with(&s.name, &opts)
                 }
-                // Missing/incomplete bundle, changed digest, changed image, or a pre-digest
-                // record -> clean (re-)create, which pulls the current digest.
+                // Missing/incomplete bundle, changed digest, or changed image -> clean
+                // (re-)create, which pulls the current digest.
                 Some(_) => {
                     let _ = keg::instance::remove(&s.name, true);
                     keg::instance::create(&s.name, &s.image, &opts).map(|_| ())
@@ -228,12 +228,12 @@ impl Runtime for KegRuntime {
         tokio::task::spawn_blocking(move || {
             for i in keg::instance::list() {
                 if app_of(&i.name).is_some() && !keep.contains(&i.name) {
-                    let _ = keg::instance::remove(&i.name, true);
+                    keg::instance::remove(&i.name, true)?;
                 }
             }
+            Ok(())
         })
-        .await?;
-        Ok(())
+        .await?
     }
 
     async fn stop(&self, name: &str) -> anyhow::Result<()> {

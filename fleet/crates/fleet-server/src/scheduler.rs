@@ -289,6 +289,11 @@ pub async fn schedule(
             // (index needed for both `infos` and `placed_on`, and we mutate infos[j])
             #[allow(clippy::needless_range_loop)]
             for j in 0..infos.len() {
+                // Replacing one victim releases exactly one address. A node already
+                // above the limit cannot accommodate this replica through preemption.
+                if infos[j].replicas > crate::subnet::SANDBOX_CAPACITY {
+                    continue;
+                }
                 // Preemption is still bound by the App's HARD constraints — a
                 // high-priority replica may only take a node it is actually eligible for,
                 // by label and by a `required` cross-App affinity alike.

@@ -202,6 +202,11 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
     if let Some(ports) = &iso.listen_ports {
         p.push_str("(deny network-bind)\n");
         p.push_str("(allow network-bind (local unix-socket))\n");
+        // A connected UDP socket can receive packets as replies even when inbound is
+        // denied. Sharing lets connectx put such a socket beside another listener and
+        // steal its traffic. Forbid UDP sharing in the kernel, including direct syscalls.
+        // TCP still needs SO_REUSEADDR for ordinary listener restarts after TIME_WAIT.
+        p.push_str("(deny socket-option-set (require-all (socket-protocol 17) (socket-option-name SO_REUSEADDR SO_REUSEPORT)))\n");
         // Under `self` the process binds for itself, so exactly its own ports come back —
         // and nothing else. Seatbelt enforces a port filter for real (verified: the listed
         // port binds, the next one returns EPERM, and with no allow rule at all even the
@@ -222,11 +227,10 @@ pub fn build_profile(iso: &Isolation, command_path: &Path) -> String {
         // and a sandbox could claim an unheld UDP port that way and receive datagrams
         // addressed to it. Measured, before this rule existed.
         //
-        // Denying inbound and re-allowing only the declared ports makes that claim useless —
-        // the port may be taken, but the kernel refuses to deliver anything to it
-        // ("Operation not permitted", measured, with the interception reproduced as a
-        // control). It is an allow-list of a handful of ports rather than a deny-list of
-        // 65535, so it stays small; SBPL stops compiling in the low thousands of filters.
+        // This stops unsolicited datagrams on a disconnected claim. Connected sockets
+        // still receive replies, so the separate sharing restriction above is necessary
+        // to protect existing listeners. A connection may select an otherwise unheld
+        // local port; this rule is not a source-port restriction on outbound connections.
         //
         // Replies to the sandbox's OWN outbound connections are unaffected — verified —
         // because this governs accepting incoming traffic, not responses to traffic it sent.

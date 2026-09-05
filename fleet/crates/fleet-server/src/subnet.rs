@@ -17,6 +17,10 @@ use std::sync::Arc;
 /// still works. A second spelling of this constant would silently mis-scope that.
 pub const OVERLAY_CIDR: &str = "100.64.0.0/10";
 
+/// Usable sandbox addresses in each node's /24: .0 is the network, .1 the gateway,
+/// and .255 the broadcast address.
+pub const SANDBOX_CAPACITY: usize = 253;
+
 /// The `i`-th `/24` inside `100.64.0.0/10`: second octet 64..127, third 0..255.
 fn subnet_for(index: u32) -> String {
     let b = 64 + (index / 256) as u8;

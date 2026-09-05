@@ -427,7 +427,8 @@ fn main() {
         // it is the only way to observe which socket the kernel actually delivers to.
         let reuse = args.get(3).map(String::as_str) == Some("reuse");
         let hold_ms: u64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-        match claimprobe_opts(port, reuse, hold_ms) {
+        let connected_peer = args.get(5).and_then(|s| s.parse().ok());
+        match claimprobe_opts(port, reuse, hold_ms, connected_peer) {
             Ok(a) => println!("claimed {a}"),
             Err(e) => {
                 eprintln!("claimprobe: {e}");
@@ -618,6 +619,68 @@ fn handoverprobe(port: u16, case: &str) -> Result<String> {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     match case {
+        "udp-sharing" => unsafe {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let udp = std::net::UdpSocket::bind(wildcard)?;
+            for option in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
+                let mut value = 1i32;
+                let mut len = std::mem::size_of_val(&value) as libc::socklen_t;
+                anyhow::ensure!(
+                    libc::getsockopt(
+                        udp.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        (&mut value as *mut i32).cast(),
+                        &mut len
+                    ) == 0
+                        && value == 0,
+                    "UDP handover retained sharing"
+                );
+                value = 1;
+                let rc = libc::setsockopt(
+                    udp.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    option,
+                    (&value as *const i32).cast(),
+                    len,
+                );
+                anyhow::ensure!(
+                    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM),
+                    "UDP sharing was not refused"
+                );
+            }
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            anyhow::ensure!(raw >= 0, "TCP socket");
+            let tcp = OwnedFd::from_raw_fd(raw);
+            let one = 1i32;
+            anyhow::ensure!(
+                libc::setsockopt(
+                    tcp.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&one as *const i32).cast(),
+                    4
+                ) == 0,
+                "TCP reuse was refused"
+            );
+            Ok("udp-sharing=denied tcp-reuse=allowed".into())
+        },
+        "udp-reply" => unsafe {
+            use std::os::fd::FromRawFd;
+            // Let connect pick the ephemeral port: an explicit bind is forbidden.
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+            anyhow::ensure!(raw >= 0, "UDP socket");
+            let udp = std::net::UdpSocket::from_raw_fd(raw);
+            udp.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+            udp.connect((Ipv4Addr::LOCALHOST, port))?;
+            udp.send(b"echo")?;
+            let mut buf = [0; 4];
+            anyhow::ensure!(
+                udp.recv(&mut buf)? == 4 && &buf == b"echo",
+                "UDP reply was lost"
+            );
+            Ok("udp-reply=echo".into())
+        },
         "flags" => unsafe {
             use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
             let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
@@ -723,7 +786,12 @@ fn handoverprobe(port: u16, case: &str) -> Result<String> {
 /// does not touch it. What does stop it is an ordinary bind already holding the port: the
 /// claim then fails with `EADDRINUSE`. That is the property the pre-bind relies on, and this
 /// probe exists to keep it honest.
-fn claimprobe_opts(port: u16, reuse: bool, hold_ms: u64) -> Result<String> {
+fn claimprobe_opts(
+    port: u16,
+    reuse: bool,
+    hold_ms: u64,
+    connected_peer: Option<u16>,
+) -> Result<String> {
     use std::net::Ipv4Addr;
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
@@ -740,9 +808,16 @@ fn claimprobe_opts(port: u16, reuse: bool, hold_ms: u64) -> Result<String> {
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
-        let src = sockaddr_v4(Ipv4Addr::UNSPECIFIED, port);
+        let src = sockaddr_v4(
+            if connected_peer.is_some() {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            },
+            port,
+        );
         // Any destination will do; the source endpoint is the whole point.
-        let dst = sockaddr_v4(Ipv4Addr::LOCALHOST, 9);
+        let dst = sockaddr_v4(Ipv4Addr::LOCALHOST, connected_peer.unwrap_or(9));
         let ep = libc::sa_endpoints_t {
             sae_srcif: 0,
             sae_srcaddr: &src as *const libc::sockaddr_in as *const libc::sockaddr,
@@ -771,14 +846,16 @@ fn claimprobe_opts(port: u16, reuse: bool, hold_ms: u64) -> Result<String> {
         if hold_ms > 0 {
             // Shed the peer, so a connected socket doesn't filter out everyone else, then
             // keep the claim alive while the caller sends the traffic it is trying to steal.
-            let mut un: libc::sockaddr_in = std::mem::zeroed();
-            un.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
-            un.sin_family = libc::AF_UNSPEC as u8;
-            libc::connect(
-                fd,
-                &un as *const libc::sockaddr_in as *const libc::sockaddr,
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            );
+            if connected_peer.is_none() {
+                let mut un: libc::sockaddr_in = std::mem::zeroed();
+                un.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+                un.sin_family = libc::AF_UNSPEC as u8;
+                libc::connect(
+                    fd,
+                    &un as *const libc::sockaddr_in as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                );
+            }
             println!("claim-held {}", u16::from_be(got.sin_port));
             use std::io::Write as _;
             std::io::stdout().flush().ok();
@@ -1442,14 +1519,15 @@ fn cmd_delete(id: &str, force: bool) -> Result<()> {
     if s.alive() && !force {
         bail!("sandbox {id} is still running; kill it first or use --force");
     }
-    if s.alive() && force {
-        unsafe { libc::kill(-s.pid, libc::SIGKILL) };
-        // Don't return while the sandbox is still winding down: `delete` is destructive, and
-        // a caller that reuses the id immediately (a restart) would otherwise race the
-        // departing supervisor for this id's state directory and control socket. Bounded —
-        // `state::update_owned` is what keeps a timeout harmless rather than corrupting.
-        state::await_supervisor_exit(s.supervisor_pid, std::time::Duration::from_secs(2));
+    if s.alive() && force && unsafe { libc::kill(-s.pid, libc::SIGKILL) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            return Err(e).context("killing sandbox process group");
+        }
     }
+    // Keep the record on timeout: success permits a caller to reuse both the id and
+    // its process identity. Even an exited child can still have a supervisor winding down.
+    state::await_supervisor_exit(s.supervisor_pid, std::time::Duration::from_secs(2))?;
     state::remove(id)
 }
 

@@ -127,14 +127,15 @@ Costs, in exchange: socket options set before `bind` are lost, `SO_REUSEPORT` mu
 apps collapse onto one socket, and a workload must **declare** every port it listens on — an
 undeclared one now fails closed instead of quietly landing on a wildcard.
 
-**The limit of it, measured:** `bind()` is not the only way to take a port. `connectx` takes
-a source *port* and Seatbelt classes it as `network-outbound`, so the bind deny never sees
-it — a workload can claim an unheld **UDP** port that way and then receive datagrams sent to
-it on any local address. It is UDP only (`listen()` on such a socket returns EINVAL), and it
-fails with `EADDRINUSE` against a port something already holds — which is exactly why
-`listen_ports` pre-binds each declared port in *both* socket types. So declared ports are
-safe and the residual is UDP on undeclared ones. Denying `network-outbound` closes it
-outright for a sandbox that needs no network.
+**UDP connections:** `connectx` can choose an unheld source port without calling `bind`.
+The inbound deny blocks unsolicited datagrams on a disconnected claim; packets from a
+connected peer are replies and remain allowed. To prevent connected claims from stealing
+an existing wildcard listener's traffic, managed policies deny UDP `SO_REUSEADDR` and
+`SO_REUSEPORT` in the kernel. Handed-over UDP sockets have those flags cleared as well.
+TCP reuse and normal outbound UDP replies remain available. UDP applications that require
+shared ports need an unmanaged policy. `listen_ports` does not restrict source-port choice
+for an outbound connection when that port is otherwise unheld; deny outbound networking
+entirely if the workload needs none.
 
 The same dylib pins a sandbox's **outbound** source address (`DSBX_BIND_NET`, a CIDR):
 traffic to a destination inside that range is sourced from `DSBX_BIND_IP` rather than

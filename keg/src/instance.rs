@@ -1,14 +1,14 @@
 //! Named container instances — a running sandbox created from a keg image.
 //!
-//! Records live under `~/.keg/containers/<name>.json` with a persistent unpacked
-//! bundle; lifecycle ops (`ps`/`logs`/`stop`/`exec`/`stats`/`rm`/`restart`)
-//! delegate to dsbx using the instance name as the dsbx sandbox id. This is the
+//! Records and persistent bundles live under `/var/db/dsbx/containers` as root or
+//! beside the image store in `containers` otherwise. Lifecycle operations
+//! (`ps`/`logs`/`stop`/`exec`/`stats`/`rm`/`restart`) delegate to dsbx using the
+//! instance name as the dsbx sandbox id. This is the
 //! abstraction a compose-style manager would orchestrate.
 
 use crate::runtime::{self, RunOpts};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -37,12 +37,10 @@ pub struct Instance {
     pub image: String,
     /// The manifest digest the bundle was unpacked from ("sha256:<hex>"). Used to decide whether
     /// a restart can reuse the bundle or must re-pull (the image ref alone is ambiguous — a tag
-    /// can be re-pushed to new content). Empty on records written before this field existed.
-    #[serde(default)]
+    /// can be re-pushed to new content).
     pub digest: String,
     pub bundle: PathBuf,
     pub created: u64,
-    #[serde(default)]
     pub opts: RunOpts,
 }
 
@@ -60,9 +58,7 @@ fn home() -> PathBuf {
 /// traverse it — so it could not reach its own bundle, however the bundle itself is owned.
 /// Chowning the bundle is not enough when the path to it is closed.
 ///
-/// Only the *containers* directory moves. The image store keeps its `$HOME` location: a
-/// sandbox never reads the store, only the bundle unpacked from it, so moving the store too
-/// would orphan every already-pulled image for no benefit.
+/// The image store stays separate: a sandbox only reads its unpacked bundle.
 fn containers_dir() -> PathBuf {
     if crate::network::is_root() {
         return PathBuf::from("/var/db/dsbx/containers");
@@ -74,46 +70,34 @@ fn record_path(name: &str) -> PathBuf {
     containers_dir().join(format!("{name}.json"))
 }
 
-fn legacy_containers_dir() -> PathBuf {
-    home().join("containers")
-}
-
-fn read_instance(dir: &Path, current: &Path, name: &str) -> Option<Instance> {
+fn read_instance(dir: &Path, name: &str) -> Option<Instance> {
     if !valid_name(name) {
         return None;
     }
-    let mut inst: Instance =
+    let inst: Instance =
         serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).ok()?).ok()?;
     if inst.name != name {
         return None;
     }
-    // Recover a crash between moving a stopped bundle and publishing its new record.
-    if dir != current && inst.bundle == dir.join(name).join("bundle") && !inst.bundle.exists() {
-        let moved = current.join(name).join("bundle");
-        if bundle_complete(&moved) {
-            inst.bundle = moved;
-        }
-    }
     Some(inst)
 }
 
-fn list_in(current: &Path, legacy: &Path) -> Vec<Instance> {
-    let mut out = BTreeMap::new();
-    for dir in [legacy, current] {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let path = e.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
-                        if let Some(inst) = read_instance(dir, current, name) {
-                            out.insert(inst.name.clone(), inst);
-                        }
+fn list_in(dir: &Path) -> Vec<Instance> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(inst) = read_instance(dir, name) {
+                        out.push(inst);
                     }
                 }
             }
         }
     }
-    out.into_values().collect()
+    out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 fn write_record_at(dir: &Path, inst: &Instance) -> Result<()> {
@@ -125,38 +109,6 @@ fn write_record_at(dir: &Path, inst: &Instance) -> Result<()> {
     file.write_all(&serde_json::to_vec_pretty(inst)?)?;
     file.sync_all()?;
     std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
-/// Move only a STOPPED legacy instance. Running instances keep their paths until their
-/// normal restart, so open files, cwd and the existing sandbox profile remain valid.
-fn migrate_stopped(inst: &mut Instance, current: &Path, legacy: &Path) -> Result<()> {
-    if current == legacy {
-        return Ok(());
-    }
-    let old = legacy.join(&inst.name);
-    let new = current.join(&inst.name);
-    if inst.bundle == old.join("bundle") {
-        std::fs::create_dir_all(current)?;
-        if new.exists() {
-            bail!(
-                "both legacy and current bundles exist for {}; refusing to overwrite either",
-                inst.name
-            );
-        }
-        std::fs::rename(&old, &new).context("moving stopped container to the system directory")?;
-        inst.bundle = new.join("bundle");
-    }
-    if inst.bundle == new.join("bundle") {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
-        write_record_at(current, inst)?;
-        let old_record = legacy.join(format!("{}.json", inst.name));
-        if old_record.exists() {
-            std::fs::remove_file(old_record)?;
-        }
-    }
     Ok(())
 }
 
@@ -181,13 +133,11 @@ fn now() -> u64 {
 }
 
 pub fn get(name: &str) -> Option<Instance> {
-    let current = containers_dir();
-    read_instance(&current, &current, name)
-        .or_else(|| read_instance(&legacy_containers_dir(), &current, name))
+    read_instance(&containers_dir(), name)
 }
 
 pub fn list() -> Vec<Instance> {
-    list_in(&containers_dir(), &legacy_containers_dir())
+    list_in(&containers_dir())
 }
 
 /// Hand an unpacked bundle to the uid the sandbox runs as.
@@ -333,7 +283,6 @@ pub fn restart_with(name: &str, opts: &RunOpts) -> Result<()> {
     let _lk = materialize_lock().lock().unwrap();
     let mut inst = get(name).with_context(|| format!("no such container: {name}"))?;
     delete_state(name, true)?;
-    migrate_stopped(&mut inst, &containers_dir(), &legacy_containers_dir())?;
     // Only when the uid actually changed — the bundle was handed over at unpack, and a
     // recursive chown of a large image on every crash-restart would be pure cost.
     if let Some(uid) = opts.uid {
@@ -356,74 +305,12 @@ pub fn remove(name: &str, force: bool) -> Result<()> {
     delete_state(name, force)?;
     let _ = std::fs::remove_dir_all(containers_dir().join(name));
     let _ = std::fs::remove_file(record_path(name));
-    let legacy = legacy_containers_dir();
-    if legacy != containers_dir() {
-        let _ = std::fs::remove_dir_all(legacy.join(name));
-        let _ = std::fs::remove_file(legacy.join(format!("{name}.json")));
-    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn legacy_instances_stay_visible_until_their_bundle_can_move() {
-        let root = std::env::temp_dir().join(format!("keg-migrate-{}", std::process::id()));
-        let legacy = root.join("legacy");
-        let current = root.join("current");
-        let bundle = legacy.join("web-0/bundle");
-        std::fs::create_dir_all(&bundle).unwrap();
-        std::fs::write(bundle.join(COMPLETE_MARKER), b"web:1").unwrap();
-        std::fs::write(bundle.join("data"), b"persistent data").unwrap();
-        let mut inst = Instance {
-            name: "web-0".into(),
-            image: "web:1".into(),
-            digest: "digest".into(),
-            bundle: bundle.clone(),
-            created: 1,
-            opts: RunOpts::default(),
-        };
-        write_record_at(&legacy, &inst).unwrap();
-        assert_eq!(list_in(&current, &legacy)[0].bundle, bundle);
-        assert!(bundle.exists(), "discovery must not move a running bundle");
-        // Simulate a crash after the atomic move, before the new record was written.
-        std::fs::create_dir_all(&current).unwrap();
-        std::fs::rename(legacy.join("web-0"), current.join("web-0")).unwrap();
-        inst = read_instance(&legacy, &current, "web-0").unwrap();
-        assert_eq!(inst.bundle, current.join("web-0/bundle"));
-        migrate_stopped(&mut inst, &current, &legacy).unwrap();
-        migrate_stopped(&mut inst, &current, &legacy).unwrap();
-        assert_eq!(list_in(&current, &legacy).len(), 1);
-        assert!(!legacy.join("web-0.json").exists());
-        assert_eq!(
-            std::fs::read(inst.bundle.join("data")).unwrap(),
-            b"persistent data"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn bundle_migration_refuses_to_overwrite_existing_data() {
-        let root =
-            std::env::temp_dir().join(format!("keg-migrate-conflict-{}", std::process::id()));
-        let legacy = root.join("legacy");
-        let current = root.join("current");
-        std::fs::create_dir_all(legacy.join("web-0/bundle")).unwrap();
-        std::fs::create_dir_all(current.join("web-0/bundle")).unwrap();
-        let mut inst = Instance {
-            name: "web-0".into(),
-            image: "web:1".into(),
-            digest: String::new(),
-            bundle: legacy.join("web-0/bundle"),
-            created: 1,
-            opts: RunOpts::default(),
-        };
-        assert!(migrate_stopped(&mut inst, &current, &legacy).is_err());
-        assert!(inst.bundle.exists());
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     /// A crash-restart may reuse the on-disk bundle only when it is whole. The completion
     /// marker is written into staging *before* the atomic rename into place, so its presence

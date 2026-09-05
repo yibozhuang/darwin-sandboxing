@@ -777,19 +777,11 @@ fn a_sip_protected_entrypoint_is_warned_about() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **Claiming a port no longer gets you its traffic.**
-///
-/// `connectx` carries a source port and Seatbelt classes it as `network-outbound`, so the
-/// bind deny never sees it: a sandbox could take an unheld UDP port that way and receive
-/// datagrams addressed to it. That was a real, demonstrated interception.
-///
-/// It is closed by a *different* gate — `network-inbound`, denied and re-allowed only for
-/// the declared ports. The claim still succeeds (nothing stops it taking the port), but the
-/// kernel refuses to deliver, so the attack yields nothing. Asserting on delivery rather
-/// than on the claim is the whole point: an earlier test checked only that the port could be
-/// taken, which is true and harmless.
+/// A disconnected UDP claim cannot receive unsolicited datagrams on an undeclared port.
+/// `connectx` selects the source port through `network-outbound`; after disconnecting,
+/// delivery is subject to `network-inbound`. The connected case is tested separately below.
 #[test]
-fn a_claimed_port_receives_nothing() {
+fn a_disconnected_claim_receives_nothing() {
     let declared = 18530u16;
     let target = 18531u16; // deliberately NOT declared
     let dir = unique_dir("claim-recv");
@@ -834,6 +826,63 @@ fn a_claimed_port_receives_nothing() {
         !all.contains("VICTIM-TRAFFIC"),
         "a claimed port received traffic — the inbound allow-list is not holding: {all}"
     );
+}
+
+#[test]
+fn a_connected_claim_cannot_steal_a_wildcard_listeners_datagrams() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::net::UdpSocket;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    for (managed, injected) in [(false, true), (true, true), (true, false)] {
+        let victim = UdpSocket::bind("0.0.0.0:0").unwrap();
+        victim
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = victim.local_addr().unwrap().port();
+        let peer = sender.local_addr().unwrap().port();
+        let dir = unique_dir("connected-claim");
+        let policy = dir.join("policy.toml");
+        std::fs::write(&policy, format!(
+            "command = {DSBX:?}\nargs = [\"__claimprobe\", \"{target}\", \"reuse\", \"1500\", \"{peer}\"]\n\
+             env = [{}]\n[isolation]\nallow_network = true\n{}",
+            if injected { "\"DSBX_BIND_IP=127.0.0.1\"" } else { "" },
+            if managed { "listen_ports = []\n" } else { "" }
+        )).unwrap();
+        let mut child = Command::new(DSBX)
+            .args(["run", "-p"])
+            .arg(&policy)
+            .env("DSBX_ROOT", dir.join("root"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut output = String::new();
+        stdout.read_line(&mut output).unwrap();
+        sender
+            .send_to(b"VICTIM-TRAFFIC", ("127.0.0.1", target))
+            .unwrap();
+        stdout.read_to_string(&mut output).unwrap();
+        let result = child.wait_with_output().unwrap();
+        let mut buf = [0; 64];
+        let received = victim.recv(&mut buf).ok();
+        if managed {
+            assert!(!result.status.success(), "claim succeeded: {output}");
+            assert!(String::from_utf8_lossy(&result.stderr).contains("Address already in use"));
+            assert_eq!(
+                received.map(|n| &buf[..n]),
+                Some(b"VICTIM-TRAFFIC".as_slice())
+            );
+        } else {
+            assert!(result.status.success(), "control failed: {output}");
+            assert!(output.contains("claim-received VICTIM-TRAFFIC"), "{output}");
+            assert!(received.is_none(), "control did not intercept the datagram");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// **A handed-over socket must actually serve, not merely exist.**
@@ -1240,7 +1289,11 @@ fn every_datagram_on_the_same_socket_keeps_its_source() {
 
 #[test]
 fn socket_handover_keeps_nonblocking_and_close_on_exec() {
-    let port = 18193u16;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let (ok, out) = try_probe_cmd(
         "handover-flags",
         &["__handoverprobe", &port.to_string(), "flags"],
@@ -1252,6 +1305,47 @@ fn socket_handover_keeps_nonblocking_and_close_on_exec() {
         out.contains("nonblocking=true close_on_exec=true accept=WouldBlock"),
         "{out}"
     );
+}
+
+#[test]
+fn udp_handover_cannot_restore_sharing_and_tcp_reuse_still_works() {
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (ok, out) = try_probe_cmd(
+        "udp-sharing",
+        &["__handoverprobe", &port.to_string(), "udp-sharing"],
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &format!("listen_ports = [{port}]"),
+    );
+    assert!(
+        ok && out.contains("udp-sharing=denied tcp-reuse=allowed"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_managed_udp_client_still_receives_its_reply() {
+    let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let echo = std::thread::spawn(move || {
+        let mut buf = [0; 4];
+        let (n, peer) = server.recv_from(&mut buf).unwrap();
+        server.send_to(&buf[..n], peer).unwrap();
+    });
+    let (ok, out) = try_probe_cmd(
+        "udp-reply",
+        &["__handoverprobe", &port.to_string(), "udp-reply"],
+        &["DSBX_BIND_IP=127.0.0.1"],
+        "listen_ports = []",
+    );
+    echo.join().unwrap();
+    assert!(ok && out.contains("udp-reply=echo"), "{out}");
 }
 
 /// The pinning is opt-in and fails safe: no scope, or one that doesn't parse, means the

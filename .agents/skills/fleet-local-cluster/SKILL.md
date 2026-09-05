@@ -91,8 +91,15 @@ keg ps -a                         # keg container records
 
 See `fleet/docs/design.md` (architecture) and `fleet/docs/networking.md` (the IP model).
 
-## Networking and storage upgrades
+## Networking and storage
 
+- Each node has 253 sandbox addresses. Root launches require an allocated IP/UID, and
+  retired replicas must be successfully removed before their IPs and UIDs are reassigned.
+  Propagate removal failures; a failed or timed-out stop must keep the old reservation.
+- Overlay test locks do not own routes. A test arms cleanup only after creating its overlay,
+  and cleanup must match that interface; skipping on an existing route must leave it intact.
+- Reverse translations retain TCP closing state across final ACKs. Completed connections
+  must expire without exhausting the bounded table; a new SYN may reopen a reused tuple.
 - Self-bind private ports are reachable only at their owner's IPv4 address, including for
   local callers; reject other local addresses and IPv6 before local pf passes create state.
   Reserve mappings across reconciles and recover them from runtime records after restart.
@@ -101,6 +108,7 @@ See `fleet/docs/design.md` (architecture) and `fleet/docs/networking.md` (the IP
   anti-spoof deny, plus reverse destination translation for replies. Root network tests must
   load `NetPolicy::apply`, not an isolated pass rule. Only exact socket tuples or pf states
   newer than the current ruleset can establish identity; a remembered port alone cannot.
-- Root volumes migrate from the legacy home path after the controller authorizes a stop.
-  Never move a running workload's mounts. Startup recursively chowns managed data without
+- Root volumes use `/var/db/fleet/volumes`; unprivileged agents use `$HOME/.fleet/volumes`,
+  with `FLEET_VOLUME_ROOT` as an override. Use only the current storage layout; do not add
+  automatic migrations. Startup recursively chowns managed data without
   following symlinks; parent traversal must remain possible. Host paths are never chowned.

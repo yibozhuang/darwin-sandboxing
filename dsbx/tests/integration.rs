@@ -638,6 +638,33 @@ fn reusing_an_id_after_a_forced_delete_keeps_the_new_sandbox() {
 }
 
 #[test]
+fn delete_keeps_state_while_the_supervisor_is_still_alive() {
+    let root = unique_dir("delete-timeout");
+    let dir = root.join("waiting");
+    std::fs::create_dir(&dir).unwrap();
+    // The child has exited but its supervisor has not. Use this test process as the
+    // live supervisor: deletion may wait for it, but must neither signal it nor erase state.
+    let record = serde_json::json!({
+        "id": "waiting", "status": "exited", "pid": 0,
+        "supervisor_pid": std::process::id(), "command": "/bin/true",
+        "created_at": 0, "exited_at": 1, "exit_code": 0
+    });
+    std::fs::write(dir.join("state.json"), record.to_string()).unwrap();
+    let out = Command::new(DSBX)
+        .env("DSBX_ROOT", &root)
+        .args(["delete", "waiting", "--force"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("has not exited"), "{}", stderr(&out));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("state.json")).unwrap(),
+        record.to_string()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn create_start_gates_side_effects() {
     let root = unique_dir("cs");
     let d = unique_dir("csm");

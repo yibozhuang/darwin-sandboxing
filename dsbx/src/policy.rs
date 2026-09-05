@@ -200,8 +200,9 @@ pub struct Isolation {
     /// pre-bind to, and the sandbox would be left unable to listen at all.
     ///
     /// Unix sockets are exempt — a bound one is a filesystem object, already confined by
-    /// the write rules — and outbound is untouched: the interposer pins a source with
-    /// `connectx`/`IP_PKTINFO`, neither of which binds.
+    /// the write rules. Outbound connections remain available, but UDP socket sharing is
+    /// denied so a connected claim cannot steal an existing wildcard listener's traffic.
+    /// The interposer pins a source with `connectx`/`IP_PKTINFO`, neither of which binds.
     ///
     /// An entry is normally just a port number. It may instead name two: the port callers
     /// reach the sandbox on, and the port its socket is actually bound to. They differ when

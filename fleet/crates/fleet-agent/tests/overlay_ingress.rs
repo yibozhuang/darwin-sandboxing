@@ -88,6 +88,7 @@ fn a_datagram_from_a_peer_reaches_the_local_sandbox_socket() {
     ifconfig(&["lo0", "alias", PEER_EP, "up"]);
 
     let overlay = Arc::new(Overlay::new(GATEWAY, 0).expect("overlay"));
+    let _route = common::OverlayRoute(overlay.utun_name().to_string());
     let mut dir = BTreeMap::new();
     // The peer's /24 is reachable at PEER_EP; the port is irrelevant for ingress, which
     // matches on the sender's address only.
@@ -115,7 +116,6 @@ fn a_datagram_from_a_peer_reaches_the_local_sandbox_socket() {
 
     ifconfig(&["lo0", "-alias", SANDBOX]);
     ifconfig(&["lo0", "-alias", PEER_EP]);
-    common::release_overlay_route();
 
     let (n, from) = got.expect(
         "nothing reached the sandbox socket. The datagram was accepted and written into the \

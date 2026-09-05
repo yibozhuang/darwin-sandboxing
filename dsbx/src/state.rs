@@ -133,16 +133,23 @@ pub fn update_owned(id: &str, edit: impl FnOnce(&mut State)) -> bool {
 /// races the departing supervisor for the state directory and the control socket. The wait
 /// is on the SUPERVISOR, not the child: a SIGKILLed child stays a zombie until its parent
 /// reaps it, so `kill(child, 0)` keeps succeeding and would burn the whole timeout every
-/// time. Bounded because a wedged supervisor must not hang the CLI — [`update_owned`] is
-/// what makes the timeout safe rather than merely unlikely.
-pub fn await_supervisor_exit(supervisor_pid: i32, timeout: std::time::Duration) {
+/// time. A timeout returns an error so the caller keeps the state and cannot report a
+/// successful removal while the supervisor still owns it.
+pub fn await_supervisor_exit(supervisor_pid: i32, timeout: std::time::Duration) -> Result<()> {
     if supervisor_pid <= 0 {
-        return;
+        return Ok(());
     }
     let deadline = std::time::Instant::now() + timeout;
-    while unsafe { libc::kill(supervisor_pid, 0) } == 0 {
+    loop {
+        if unsafe { libc::kill(supervisor_pid, 0) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(e).context("checking supervisor exit");
+        }
         if std::time::Instant::now() >= deadline {
-            return;
+            bail!("supervisor {supervisor_pid} has not exited; keeping sandbox state");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
