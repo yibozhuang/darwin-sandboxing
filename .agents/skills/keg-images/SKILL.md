@@ -62,3 +62,11 @@ Host data is denied by default: a container sees only its bundle, the asset cach
 - Port **5000 is macOS AirPlay** — pick another.
 - A **mutable tag** is cached: if you rebuild the same `name:tag`, consumers that already pulled
   it keep the old copy until you `keg rmi <ref>` (or use a new tag).
+
+## Root container-store upgrades
+
+Root records and bundles live at `/var/db/dsbx/containers`. Discovery also reads the legacy
+image-store sibling `containers` directory, so detached instances remain manageable after an
+upgrade. Move a bundle only after the runtime confirms deletion/stopped state; recover an
+interrupted directory move through its completion marker and never overwrite a second bundle.
+The image store itself stays in its existing location.

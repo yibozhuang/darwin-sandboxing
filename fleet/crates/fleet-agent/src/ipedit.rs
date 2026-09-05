@@ -1,4 +1,4 @@
-//! Rewrite the source address of an IPv4 packet in place.
+//! Rewrite an address of an IPv4 packet in place.
 //!
 //! Used on the overlay's egress path to stamp a sandbox's own address onto traffic that left
 //! the workload without it (see [`crate::flowattr`] for why that happens and how the owner is
@@ -160,10 +160,19 @@ pub fn flow(pkt: &[u8]) -> Option<crate::pfstate::Flow> {
 /// The all-ones case is the other direction — a genuine UDP checksum that computes to zero is
 /// transmitted as `0xffff`, so it is patched like any other.
 pub fn set_source(pkt: &mut [u8], new: Ipv4Addr) -> bool {
+    set_address(pkt, new, 12)
+}
+
+/// Restore the destination on replies to a source-translated flow.
+pub fn set_dest(pkt: &mut [u8], new: Ipv4Addr) -> bool {
+    set_address(pkt, new, 16)
+}
+
+fn set_address(pkt: &mut [u8], new: Ipv4Addr, offset: usize) -> bool {
     let Some(hlen) = ihl(pkt) else {
         return false;
     };
-    let old = [pkt[12], pkt[13], pkt[14], pkt[15]];
+    let old: [u8; 4] = pkt[offset..offset + 4].try_into().unwrap();
     let new_bytes = new.octets();
     if old == new_bytes {
         return true;
@@ -189,13 +198,18 @@ pub fn set_source(pkt: &mut [u8], new: Ipv4Addr) -> bool {
                 let skip = proto == crate::flowattr::IPPROTO_UDP && cur == 0;
                 if !skip {
                     let p = patch(cur, &old, &new_bytes);
+                    let p = if proto == crate::flowattr::IPPROTO_UDP && p == 0 {
+                        0xffff
+                    } else {
+                        p
+                    };
                     pkt[off..off + 2].copy_from_slice(&p.to_be_bytes());
                 }
             }
         }
     }
 
-    pkt[12..16].copy_from_slice(&new_bytes);
+    pkt[offset..offset + 4].copy_from_slice(&new_bytes);
     true
 }
 
@@ -245,6 +259,20 @@ mod tests {
 
     fn ip_checksum_ok(p: &[u8]) -> bool {
         fold(ones_sum(&p[..20])) == 0xffff
+    }
+
+    #[test]
+    fn reverse_translation_preserves_header_and_transport_checksums() {
+        let mut p = udp_packet(
+            "100.64.9.4".parse().unwrap(),
+            "100.64.5.7".parse().unwrap(),
+            8080,
+            42000,
+            b"reply",
+        );
+        assert!(set_dest(&mut p, "100.64.5.1".parse().unwrap()));
+        assert!(ip_checksum_ok(&p));
+        assert_eq!(u16::from_be_bytes([p[26], p[27]]), udp_checksum(&p));
     }
 
     #[test]

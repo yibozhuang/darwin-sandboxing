@@ -1061,7 +1061,7 @@ fn send_probe(tag: &str, dest: &str, family: &str, mode: &str, env: &[&str], por
              args = [\"__connectprobe\", \"{dest}\", \"{family}\", \"{mode}\", \"{port}\"]\n\
              env = [{}]\n\n\
              [isolation]\n\
-             allow_network = true\n",
+             allow_network = true\nlisten_ports = []\n",
             env_list.join(", ")
         ),
     )
@@ -1204,6 +1204,53 @@ fn a_datagram_sent_without_connect_is_pinned_too() {
     assert_ne!(
         source_via("sendto-out", "1.1.1.1", "v4", "sendto", &env),
         "127.0.0.1"
+    );
+}
+
+#[test]
+fn every_datagram_on_the_same_socket_keeps_its_source() {
+    let Some(lan) = a_non_loopback_v4() else {
+        eprintln!("skipping: no non-loopback IPv4 for a distinct source");
+        return;
+    };
+    for mode in ["sendto-twice", "sendmsg-twice"] {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let pin = format!("DSBX_BIND_IP={lan}");
+        send_probe(
+            mode,
+            "127.0.0.1",
+            "v4",
+            mode,
+            &[&pin, "DSBX_BIND_NET=127.0.0.0/8"],
+            rx.local_addr().unwrap().port(),
+        );
+        let mut first = None;
+        for n in 1..=2 {
+            let (_, from) = rx.recv_from(&mut [0u8; 8]).unwrap();
+            assert_eq!(from.ip().to_string(), lan, "{mode} datagram {n}");
+            if let Some(port) = first {
+                assert_eq!(from.port(), port, "both sends must use the same socket");
+            }
+            first = Some(from.port());
+        }
+    }
+}
+
+#[test]
+fn socket_handover_keeps_nonblocking_and_close_on_exec() {
+    let port = 18193u16;
+    let (ok, out) = try_probe_cmd(
+        "handover-flags",
+        &["__handoverprobe", &port.to_string(), "flags"],
+        &["DSBX_BIND_IP=127.0.0.1"],
+        &format!("listen_ports = [{port}]"),
+    );
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("nonblocking=true close_on_exec=true accept=WouldBlock"),
+        "{out}"
     );
 }
 

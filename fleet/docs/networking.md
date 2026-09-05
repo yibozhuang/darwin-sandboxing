@@ -71,7 +71,7 @@ neighbour's address on a packet, which is what makes L3's rules trustworthy rath
 decorative, since every one of them matches on a source address. Scoped to the overlay,
 because traffic leaving the cluster is sourced from the node's own address by the route.
 
-> **Everything a sandbox must reach lives under `/var/db/dsbx/`**, root-owned and
+> **Runtime files live under `/var/db/dsbx/`**, root-owned and
 > search-traversable: the staged interposer (`cache/`), unpacked bundles (`containers/`),
 > private temp dirs (`tmp/`) and the shared asset cache (`models/`, group-writable + setgid
 > so every sandbox can still share it). This is not tidiness. A node's daemons run with
@@ -156,14 +156,21 @@ is refused.
 
 **What it costs, and why it is still opt-in.** The wildcard bind is unavoidable, so the
 private port is live on every address the node holds. pf is what bounds it — the port is
-confined to the overlay range and loopback, so it is not reachable from the LAN (verified: a
-connection to `<node LAN address>:<private port>` times out while the intended path is
-unaffected):
+confined to its owner's IPv4 address. Loopback, another replica's address, the LAN, and
+IPv6 cannot provide another route to the wildcard listener. For TCP and UDP, the rules are:
 
 ```
-table <fleetlisten> const { 100.64.0.0/10, 127.0.0.0/8 }
-block drop in quick inet proto tcp from any to ! <fleetlisten> port <private>
+block drop out quick on lo0 inet proto tcp from any to ! <replica IP> port <private>
+block drop out quick on lo0 inet6 proto tcp from any to any port <private>
+block drop in quick inet proto tcp from any to ! <replica IP> port <private>
+block drop in quick inet6 proto tcp from any to any port <private>
 ```
+
+The outbound checks precede every local pass rule, since a pass could otherwise create state
+that bypasses inbound filtering. Reservations persist across reconciles and agent restarts.
+Adding an App never renumbers existing listeners. Rules follow the ports actually held by
+running replicas until their authorized rollout stops them; exhaustion or a conflicting
+published port blocks the new configuration instead of sharing a private port.
 
 What remains is narrower but real: the replica does hold that port against the whole machine,
 so nothing else on the node can use that number, and the confinement is a pf rule rather than
@@ -365,30 +372,30 @@ Three outcomes, and only one of them is new:
 | owned by the node itself (the agent proxying an Ingress to a remote backend) | untouched — it *is* the node, and impersonates nothing |
 | owner cannot be determined | dropped, and counted |
 
-**Three answers, tried in order of cost**, because a socket does not always outlive its own
-packet — a workload that sends one datagram and exits leaves nothing to look up, and measured,
-**none** of 30 such datagrams were still findable by the time the packet came off the tunnel:
+The live lookup matches the complete protocol, local address/port and peer address/port.
+A wildcard UDP socket may match an unconnected datagram, but a same-port socket on another
+replica cannot supply its identity. A cached hit verifies the kernel socket handle and UID.
+Port-only sweep history is not used for packet attribution.
 
-1. **The live socket**, via `libproc`. Current, and costs no process execution.
-2. **A background sweep** (1.4 ms, ~0.7% of a core at its 200 ms interval) records which
-   sandbox holds which port, so a socket that existed long enough to be seen stays attributable
-   after it closes.
-3. **pf's state table**, for a socket too short-lived for any sweep — which no polling interval
-   can fix. pf carries no uid, but it stamps every state entry with the rule that created it,
-   and it *can* match `user` on the way out. So each sandbox gets one rule of its own:
+When the socket has closed, pf state can identify the exact flow through its creating rule's
+`fleetid-<uid>` label. Only states created after the latest successful ruleset load qualify:
+older states retain indices from retired rules, which could now name another sandbox. Since
+pf reports age in whole seconds, the ambiguous first second after a reload is excluded from
+this fallback. A live socket still works during that window; an unidentifiable datagram is
+dropped. Misses are briefly cached to keep bursts from triggering a full scan per packet.
 
-   ```
-   pass out inet from any to 100.64.0.0/10 user <uid> keep state label "fleetid-<uid>"
-   ```
+Before the tunnel can attribute an unpinned source, pf must admit it. Per-UID gateway-source
+rules check `allow_to`, reject local destinations and the overlay transport port, then admit
+TCP/UDP to permitted remote destinations. The ordinary anti-spoof block still rejects a
+neighbour's source address. The tunnel stamps the sender's IP and records the reverse tuple;
+replies recover the original gateway destination so the kernel can deliver them to the TCP
+or UDP socket. Both directions patch checksums incrementally. Return mappings and fragment
+caches are bounded; idle UDP and closing TCP flows expire after 60 seconds, other TCP flows
+after 24 hours.
 
-   It grants nothing — not `quick`, placed after the anti-spoof block, and there is no
-   default-deny outbound for it to override. It exists so pf leaves a record, and that record
-   outlives the socket. Send-and-exit datagrams went from 0/30 attributable to 10/10.
-
-What is left unattributable is a flow pf never recorded — traffic from something that is not a
-sandbox at all, which is passed under the node's own address rather than dropped. The default
-can still be changed with `FLEET_OVERLAY_ATTRIBUTION`: `best-effort` forwards an
-unattributable packet anonymously rather than dropping it, and `off` disables the mechanism.
+Known node-owned traffic keeps its gateway address. Traffic whose owner cannot be established
+is dropped by default. `FLEET_OVERLAY_ATTRIBUTION=best-effort` forwards those packets
+anonymously, and `off` disables attribution.
 
 ### Reaching a **co-located** sandbox, when the source address is wrong
 
@@ -642,3 +649,16 @@ Two Redis replicas, one on node 1 talking to one on node 7:
    connection — the overlay is never involved, and so neither is the identification in
    step 3. Co-located traffic is policed by pf on the sending side instead, where the uid is
    available directly.
+
+### Upgrading root-owned storage
+
+Root container records and bundles live in `/var/db/dsbx/containers`; discovery also reads the
+legacy image-store sibling `containers` directory. Running instances retain their paths.
+A restart moves a stopped legacy bundle and publishes its new record atomically; an interrupted
+move is recoverable, and conflicting directories are never overwritten.
+
+The root agent defaults volume data to `/var/db/fleet/volumes`, where per-sandbox UIDs can
+traverse its parents. Unprivileged agents keep `$HOME/.fleet/volumes`; `FLEET_VOLUME_ROOT`
+remains an explicit override. Legacy volume paths trigger the normal controller-authorized
+rollout, and their data moves only after the replica stops. Managed data is recursively handed
+to its UID before startup, without following symlinks. Host paths retain operator ownership.

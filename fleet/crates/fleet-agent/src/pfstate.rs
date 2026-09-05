@@ -36,6 +36,10 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 /// How long a reading of pf's tables is reused once it has answered.
+/// Only states created strictly after the last successful load can be mapped to the
+/// current rule indices. Holding this lock also prevents a reload during a table read.
+pub(crate) static RULE_EPOCH: RwLock<Option<Instant>> = RwLock::new(None);
+
 const TTL: Duration = Duration::from_millis(200);
 
 // A miss always re-reads, with no minimum gap. A snapshot cannot contain a flow created after
@@ -85,6 +89,10 @@ fn addr_port(s: &str) -> Option<(Ipv4Addr, u16)> {
 /// mistaking which of the two addresses is the real one would attribute a flow to the wrong
 /// sandbox — worse than not attributing it.
 pub fn parse_states(out: &str) -> HashMap<Flow, u32> {
+    parse_states_since(out, None)
+}
+
+fn parse_states_since(out: &str, since: Option<Duration>) -> HashMap<Flow, u32> {
     let mut m = HashMap::new();
     let mut open: Option<Flow> = None;
     for line in out.lines() {
@@ -114,7 +122,32 @@ pub fn parse_states(out: &str) -> HashMap<Flow, u32> {
                 .find_map(|p| p.trim().strip_prefix("rule "))
                 .and_then(|r| r.trim().parse::<u32>().ok())
             {
-                m.insert(flow, rule);
+                let age = line
+                    .trim()
+                    .strip_prefix("age ")
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|s| {
+                        let parts: Vec<u64> = s
+                            .split(':')
+                            .map(str::parse)
+                            .collect::<Result<_, _>>()
+                            .ok()?;
+                        (parts.len() == 3).then(|| {
+                            Duration::from_secs(
+                                parts[0]
+                                    .saturating_mul(3600)
+                                    .saturating_add(parts[1].saturating_mul(60))
+                                    .saturating_add(parts[2]),
+                            )
+                        })
+                    });
+                // pf prints whole seconds, so include a full second of uncertainty. Older
+                // states retain indices from retired rules and must never acquire a new UID.
+                if since.is_none_or(|elapsed| {
+                    age.is_some_and(|age| age.saturating_add(Duration::from_secs(1)) < elapsed)
+                }) {
+                    m.insert(flow, rule);
+                }
                 open = None;
             }
         }
@@ -187,26 +220,39 @@ impl PfState {
 
     /// The cached answer, if there is a snapshot and it has not expired.
     fn lookup(&self, flow: Flow) -> Option<u32> {
+        let epoch = RULE_EPOCH.read().unwrap();
         let c = self.cached.read().unwrap();
         let (states, rules, at) = c.as_ref()?;
-        if Instant::now().duration_since(*at) >= TTL {
+        if epoch.is_none_or(|epoch| *at < epoch) || Instant::now().duration_since(*at) >= TTL {
             return None;
         }
         states.get(&flow).and_then(|r| rules.get(r)).copied()
     }
 
     fn refresh(&self) {
+        let epoch = RULE_EPOCH.read().unwrap();
+        let Some(installed) = *epoch else {
+            return;
+        };
+        // Take elapsed time BEFORE reading states: new entries cannot appear older than
+        // the current rules just because invoking pfctl itself took time.
+        let elapsed = installed.elapsed();
         let (Some(s), Some(r)) = (run(&["-vvss"]), run(&["-vvsr"])) else {
             return;
         };
-        *self.cached.write().unwrap() =
-            Some((parse_states(&s), parse_rule_uids(&r), Instant::now()));
+        *self.cached.write().unwrap() = Some((
+            parse_states_since(&s, Some(elapsed)),
+            parse_rule_uids(&r),
+            Instant::now(),
+        ));
     }
 }
 
 fn run(args: &[&str]) -> Option<String> {
     let out = Command::new("pfctl").args(args).output().ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(test)]
@@ -239,6 +285,17 @@ ALL tcp 100.64.0.3:54979 -> 100.64.0.9:19511       FIN_WAIT_2:FIN_WAIT_2
             dst: "100.64.0.9".parse().unwrap(),
             dport,
         }
+    }
+
+    #[test]
+    fn old_states_cannot_be_reinterpreted_using_new_rule_indices() {
+        let text = STATES.replace("age 00:00:00", "age 00:00:20");
+        assert!(parse_states_since(&text, Some(Duration::from_secs(10))).is_empty());
+        assert!(parse_states_since(STATES, Some(Duration::from_millis(900))).is_empty());
+        assert_eq!(
+            parse_states_since(STATES, Some(Duration::from_secs(2))).len(),
+            2
+        );
     }
 
     #[test]

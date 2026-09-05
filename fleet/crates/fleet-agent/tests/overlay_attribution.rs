@@ -18,7 +18,6 @@
 use fleet_agent::overlay::Overlay;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,52 +117,33 @@ fn with_overlay(f: impl FnOnce(&UdpSocket, &Arc<Overlay>)) {
     dir.insert(PEER_NET.to_string(), peer_addr);
     overlay.set_directory(dir);
     overlay.clone().run();
-    std::thread::sleep(Duration::from_millis(400));
-    f(&peer, &overlay);
-    // The route is given back by the lock guard, on unwind as well as on success.
-}
-
-/// Load the identity rule the agent emits for a sandbox, run `f`, then put pf back exactly as
-/// it was.
-///
-/// The rule is what makes pf record which sandbox a flow belongs to — the record that
-/// outlives the socket. Without it loaded, a test of that path would be measuring its own
-/// absence.
-fn with_pf_identity(uid: u32, f: impl FnOnce()) {
-    let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
-    let was_enabled = Command::new("pfctl")
-        .args(["-s", "info"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("Status: Enabled"))
-        .unwrap_or(false);
-    let rules = format!(
-        "{base}\npass out inet from any to 100.64.0.0/10 user {uid} keep state \
-         label \"fleetid-{uid}\"\n"
-    );
-    load_pf(&rules);
-    let _ = Command::new("pfctl").arg("-e").output();
-
-    f();
-
-    let _ = Command::new("pfctl").args(["-f", "/etc/pf.conf"]).output();
-    if !was_enabled {
-        let _ = Command::new("pfctl").arg("-d").output();
+    // Load the production rules, including the quick anti-spoof block. A lone pass rule
+    // would conceal the very ordering problem this test needs to detect.
+    struct PolicyGuard(fleet_agent::netpolicy::NetPolicy);
+    impl Drop for PolicyGuard {
+        fn drop(&mut self) {
+            self.0.teardown();
+        }
     }
-}
-
-fn load_pf(rules: &str) {
-    use std::io::Write;
-    // Through stdin rather than a temp file, for the same reason the agent does it: a
-    // predictable path under a shared directory that root then loads is a foothold.
-    let mut c = Command::new("pfctl")
-        .args(["-f", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("pfctl -f -");
-    c.stdin.as_mut().unwrap().write_all(rules.as_bytes()).ok();
-    let _ = c.wait();
+    let mut policy = PolicyGuard(fleet_agent::netpolicy::NetPolicy::new());
+    policy
+        .0
+        .apply(
+            &[],
+            &BTreeMap::from([("sender".into(), vec![EXPECTED_SRC.into()])]),
+            &BTreeMap::new(),
+            &[fleet_agent::netpolicy::Identity {
+                uid: SANDBOX_UID,
+                ip: EXPECTED_SRC.into(),
+            }],
+            "100.64.0.0/10",
+            overlay.port(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    // pf reports state age in whole seconds; let the rule-generation ambiguity window pass.
+    std::thread::sleep(Duration::from_millis(1200));
+    f(&peer, &overlay);
 }
 
 fn source_of(pkt: &[u8]) -> Option<Ipv4Addr> {
@@ -224,7 +204,7 @@ fn an_uninjected_sandbox_leaves_under_its_own_address() {
 /// what neither could.
 #[test]
 #[ignore = "needs root; run: sudo -E cargo test -p fleet-agent --test overlay_attribution -- --ignored"]
-fn a_socket_that_outlives_a_sweep_is_attributable_after_it_closes() {
+fn a_live_socket_and_its_queued_datagram_remain_attributable() {
     if !can_run() {
         return;
     }
@@ -330,7 +310,7 @@ fn a_send_and_exit_datagram_is_still_attributed() {
     // asked for — which is exactly how this first went wrong, by making a test whose premise
     // is "nothing is attributable" quietly attributable.
     with_overlay(|peer, _overlay| {
-        with_pf_identity(SANDBOX_UID, || {
+        {
             peer.set_read_timeout(Some(Duration::from_millis(900)))
                 .unwrap();
             let mut attributed = 0;
@@ -352,7 +332,7 @@ fn a_send_and_exit_datagram_is_still_attributed() {
                 "a datagram whose socket is already gone must still leave under its sandbox's \
                  address — that is the whole point of consulting pf's state table"
             );
-        });
+        }
     });
 }
 
@@ -414,6 +394,155 @@ fn the_agents_own_traffic_still_crosses_the_tunnel() {
             source_of(&buf[..n]).map(|a| a.to_string()).as_deref(),
             Some(GATEWAY),
             "the node's own traffic must keep the node's address"
+        );
+    });
+}
+
+#[test]
+#[ignore = "needs root; loads production pf rules and loopback aliases"]
+fn private_listeners_reject_other_local_addresses_and_ipv6() {
+    use std::net::TcpListener;
+    use std::process::Command;
+    if !can_run() {
+        return;
+    }
+    with_overlay(|_, overlay| {
+        struct Aliases;
+        impl Drop for Aliases {
+            fn drop(&mut self) {
+                for ip in [EXPECTED_SRC, "100.64.240.8"] {
+                    let _ = Command::new("ifconfig")
+                        .args(["lo0", "inet", ip, "-alias"])
+                        .output();
+                }
+            }
+        }
+        let _aliases = Aliases;
+        for ip in [EXPECTED_SRC, "100.64.240.8"] {
+            assert!(Command::new("ifconfig")
+                .args(["lo0", "inet", ip, "alias"])
+                .status()
+                .unwrap()
+                .success());
+        }
+        let tcp = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let _v6 = TcpListener::bind(("::1", port)).unwrap();
+        let udp = UdpSocket::bind(("0.0.0.0", port)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(250)))
+            .unwrap();
+        let mut policy = fleet_agent::NetPolicy::new();
+        policy
+            .apply(
+                &[],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &[],
+                "100.64.0.0/10",
+                overlay.port(),
+                &BTreeMap::from([(
+                    "sender-0".into(),
+                    (
+                        EXPECTED_SRC.into(),
+                        fleet_agent::listenport::Assignment {
+                            moved: BTreeMap::from([(8080, port)]),
+                        },
+                    ),
+                )]),
+            )
+            .unwrap();
+        let connect = |ip: &str| {
+            std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::new(ip.parse().unwrap(), port),
+                Duration::from_millis(250),
+            )
+        };
+        assert!(connect(EXPECTED_SRC).is_ok());
+        for ip in ["127.0.0.1", "100.64.240.8", "::1"] {
+            assert!(connect(ip).is_err(), "private listener exposed via {ip}");
+        }
+        let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+        sender.send_to(b"own", (EXPECTED_SRC, port)).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(udp.recv_from(&mut buf).unwrap().0, 3);
+        for ip in ["127.0.0.1", "100.64.240.8"] {
+            sender.send_to(b"wrong", (ip, port)).unwrap();
+            assert!(
+                udp.recv_from(&mut buf).is_err(),
+                "UDP private listener exposed via {ip}"
+            );
+        }
+        // The enclosing guard restores pf, including on assertion failure.
+    });
+}
+
+#[test]
+#[ignore = "needs root; exercises a TCP handshake through production pf and the tunnel"]
+fn an_uninjected_tcp_connection_receives_its_reply() {
+    if !can_run() {
+        return;
+    }
+    with_overlay(|peer, overlay| {
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                if libc::setgid(SANDBOX_UID) != 0 || libc::setuid(SANDBOX_UID) != 0 {
+                    libc::_exit(91);
+                }
+                let result = std::net::TcpStream::connect_timeout(
+                    &format!("{PEER_HOST}:4249").parse().unwrap(),
+                    Duration::from_secs(5),
+                );
+                libc::_exit(if result.is_ok() { 0 } else { 92 });
+            }
+        }
+        let mut buf = [0u8; 2048];
+        let (n, _) = peer.recv_from(&mut buf).unwrap();
+        assert!(n >= 40);
+        assert_eq!(source_of(&buf[..n]), Some(EXPECTED_SRC.parse().unwrap()));
+        let h = usize::from(buf[0] & 15) * 4;
+        let sport = u16::from_be_bytes([buf[h], buf[h + 1]]);
+        let seq = u32::from_be_bytes(buf[h + 4..h + 8].try_into().unwrap());
+        let mut reply = vec![0u8; 40];
+        reply[0] = 0x45;
+        reply[2..4].copy_from_slice(&40u16.to_be_bytes());
+        reply[8] = 64;
+        reply[9] = 6;
+        reply[12..16].copy_from_slice(&PEER_HOST.parse::<Ipv4Addr>().unwrap().octets());
+        reply[16..20].copy_from_slice(&EXPECTED_SRC.parse::<Ipv4Addr>().unwrap().octets());
+        reply[20..22].copy_from_slice(&4249u16.to_be_bytes());
+        reply[22..24].copy_from_slice(&sport.to_be_bytes());
+        reply[24..28].copy_from_slice(&100u32.to_be_bytes());
+        reply[28..32].copy_from_slice(&seq.wrapping_add(1).to_be_bytes());
+        reply[32] = 0x50;
+        reply[33] = 0x12;
+        reply[34..36].copy_from_slice(&65535u16.to_be_bytes());
+        fn checksum(bytes: &[u8]) -> u16 {
+            let mut sum: u32 = bytes
+                .chunks(2)
+                .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32)
+                .sum();
+            while sum >> 16 != 0 {
+                sum = (sum & 65535) + (sum >> 16);
+            }
+            !(sum as u16)
+        }
+        let ip_ck = checksum(&reply[..20]);
+        reply[10..12].copy_from_slice(&ip_ck.to_be_bytes());
+        let mut pseudo = reply[12..20].to_vec();
+        pseudo.extend_from_slice(&[0, 6, 0, 20]);
+        pseudo.extend_from_slice(&reply[20..]);
+        let tcp_ck = checksum(&pseudo);
+        reply[36..38].copy_from_slice(&tcp_ck.to_be_bytes());
+        peer.send_to(&reply, ("127.0.0.1", overlay.port())).unwrap();
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "translated SYN-ACK did not reach the original socket"
         );
     });
 }

@@ -331,7 +331,107 @@ const FRAG_TTL: Duration = Duration::from_secs(30);
 /// finishes them cannot grow this without limit.
 const FRAG_MAX: usize = 4096;
 
+/// Reverse translation is essential for TCP: the kernel's local tuple still names the
+/// gateway after the tunnel stamps a sandbox source. Replies must recover that tuple.
+/// Flow and fragment tables are bounded; expiry follows TCP idle, UDP and closing flows.
+#[derive(Default)]
+struct Returns {
+    flows: HashMap<crate::pfstate::Flow, (Ipv4Addr, Instant)>,
+    fragments: HashMap<FragKey, (Ipv4Addr, Instant)>,
+    swept: Option<Instant>,
+}
+
+impl Returns {
+    fn sweep(&mut self, now: Instant) {
+        if self
+            .swept
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10))
+        {
+            self.flows.retain(|_, (_, expires)| *expires > now);
+            self.fragments.retain(|_, (_, expires)| *expires > now);
+            self.swept = Some(now);
+        }
+    }
+
+    fn ttl(pkt: &[u8]) -> Duration {
+        let header = usize::from(pkt[0] & 15) * 4;
+        if pkt[9] == crate::flowattr::IPPROTO_UDP
+            || pkt.get(header + 13).is_some_and(|flags| flags & 5 != 0)
+        {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(86400)
+        }
+    }
+
+    fn stamp(&mut self, pkt: &mut [u8], ip: Ipv4Addr, now: Instant) -> bool {
+        let Some(flow) = crate::ipedit::flow(pkt) else {
+            return false;
+        };
+        self.sweep(now);
+        let reply = crate::pfstate::Flow {
+            proto: flow.proto,
+            src: flow.dst,
+            sport: flow.dport,
+            dst: ip,
+            dport: flow.sport,
+        };
+        if !self.flows.contains_key(&reply) && self.flows.len() >= 65536 {
+            return false;
+        }
+        let ttl = Self::ttl(pkt);
+        if !crate::ipedit::set_source(pkt, ip) {
+            return false;
+        }
+        self.flows.insert(reply, (flow.src, now + ttl));
+        true
+    }
+
+    fn restore(&mut self, pkt: &mut [u8], now: Instant) -> bool {
+        self.sweep(now);
+        let Some(frag) = crate::ipedit::fragment(pkt) else {
+            return false;
+        };
+        let key = (
+            frag.id,
+            u32::from(crate::ipedit::source(pkt).unwrap()),
+            u32::from(crate::ipedit::dest(pkt).unwrap()),
+            pkt[9],
+        );
+        if frag.is_continuation() {
+            return match self
+                .fragments
+                .get(&key)
+                .filter(|(_, expires)| *expires > now)
+            {
+                Some((ip, _)) => crate::ipedit::set_dest(pkt, *ip),
+                None => true,
+            };
+        }
+        let Some(flow) = crate::ipedit::flow(pkt) else {
+            return true;
+        };
+        let Some((ip, expires)) = self
+            .flows
+            .get_mut(&flow)
+            .filter(|(_, expires)| *expires > now)
+        else {
+            return true;
+        };
+        *expires = now + Self::ttl(pkt);
+        let ip = *ip;
+        if frag.more {
+            if self.fragments.len() >= FRAG_MAX && !self.fragments.contains_key(&key) {
+                return false;
+            }
+            self.fragments.insert(key, (ip, now + FRAG_TTL));
+        }
+        crate::ipedit::set_dest(pkt, ip)
+    }
+}
+
 pub struct Overlay {
+    returns: RwLock<Returns>,
     utun: Arc<Utun>,
     udp: Arc<UdpSocket>,
     peers: Arc<PeerSet>,
@@ -380,6 +480,7 @@ impl Overlay {
                 .split('/')
                 .next()
                 .and_then(|s| s.parse::<Ipv4Addr>().ok()),
+            returns: RwLock::new(Returns::default()),
             attributor: Arc::new(crate::flowattr::Attributor::new()),
             attribution: Attribution::from_env(),
             unattributed: AtomicU64::new(0),
@@ -470,10 +571,7 @@ impl Overlay {
         }
         match action {
             Egress::AsIs => true,
-            Egress::Stamp(ip) => {
-                crate::ipedit::set_source(pkt, ip);
-                true
-            }
+            Egress::Stamp(ip) => self.returns.write().unwrap().stamp(pkt, ip, Instant::now()),
             Egress::Drop => self.no_identity(),
         }
     }
@@ -516,14 +614,6 @@ impl Overlay {
 
     /// Spawn the two forwarding loops (egress utun->UDP, ingress UDP->utun).
     pub fn run(self: Arc<Self>) {
-        // Watch which sandbox holds which port, so a datagram whose socket has already closed
-        // by the time its packet is read can still be attributed. Only worth running when
-        // attribution is actually in use.
-        if self.attribution != Attribution::Off {
-            self.attributor
-                .clone()
-                .run_sweeper(crate::flowattr::SWEEP_INTERVAL);
-        }
         let egress = self.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -551,7 +641,13 @@ impl Overlay {
                 // `accept_ingress`. The sender's own subnet is what bounds which source
                 // addresses it may speak for.
                 let sender_net = ingress.peers.net_of_sender(from);
-                if accept_ingress(ingress.my_net, sender_net, &buf[..n]) {
+                if accept_ingress(ingress.my_net, sender_net, &buf[..n])
+                    && ingress
+                        .returns
+                        .write()
+                        .unwrap()
+                        .restore(&mut buf[..n], Instant::now())
+                {
                     let _ = ingress.utun.send(&buf[..n]);
                 }
             }
@@ -644,6 +740,62 @@ pub async fn run_overlay(store: Arc<dyn fleet_api::Store>, node: String, adverti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transport(src: &str, dst: &str, sport: u16, dport: u16, proto: u8) -> Vec<u8> {
+        let mut pkt = ipv4(src, dst);
+        pkt.resize(40, 0);
+        pkt[9] = proto;
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[33] = 0x10;
+        pkt
+    }
+
+    #[test]
+    fn replies_recover_the_original_socket_tuple_for_tcp_and_udp() {
+        let now = Instant::now();
+        for proto in [6, 17] {
+            let mut table = Returns::default();
+            let mut request = transport("100.64.5.1", "100.64.9.4", 42000, 8080, proto);
+            assert!(table.stamp(&mut request, "100.64.5.7".parse().unwrap(), now));
+            assert_eq!(
+                crate::ipedit::source(&request),
+                Some("100.64.5.7".parse().unwrap())
+            );
+            let mut reply = transport("100.64.9.4", "100.64.5.7", 8080, 42000, proto);
+            assert!(table.restore(&mut reply, now));
+            assert_eq!(
+                crate::ipedit::dest(&reply),
+                Some("100.64.5.1".parse().unwrap())
+            );
+            let mut unrelated = transport("100.64.9.8", "100.64.5.7", 8080, 42000, proto);
+            assert!(table.restore(&mut unrelated, now));
+            assert_eq!(
+                crate::ipedit::dest(&unrelated),
+                Some("100.64.5.7".parse().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn reply_fragments_share_translation_and_expired_udp_flows_are_retired() {
+        let now = Instant::now();
+        let mut table = Returns::default();
+        let mut request = transport("100.64.5.1", "100.64.9.4", 42000, 8080, 17);
+        table.stamp(&mut request, "100.64.5.7".parse().unwrap(), now);
+        let mut reply = transport("100.64.9.4", "100.64.5.7", 8080, 42000, 17);
+        reply[6] = 0x20;
+        assert!(table.restore(&mut reply, now));
+        let mut tail = transport("100.64.9.4", "100.64.5.7", 0, 0, 17);
+        tail[7] = 1;
+        assert!(table.restore(&mut tail, now));
+        assert_eq!(
+            crate::ipedit::dest(&tail),
+            Some("100.64.5.1".parse().unwrap())
+        );
+        table.sweep(now + Duration::from_secs(61));
+        assert!(table.flows.is_empty() && table.fragments.is_empty());
+    }
 
     const GW: Option<Ipv4Addr> = Some(Ipv4Addr::new(100, 64, 5, 1));
 

@@ -618,6 +618,43 @@ fn handoverprobe(port: u16, case: &str) -> Result<String> {
     use std::net::{Ipv4Addr, SocketAddr, TcpListener};
     let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     match case {
+        "flags" => unsafe {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if raw < 0 {
+                bail!("socket: {}", std::io::Error::last_os_error());
+            }
+            let fd = OwnedFd::from_raw_fd(raw);
+            libc::fcntl(raw, libc::F_SETFL, libc::O_NONBLOCK);
+            libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
+            let sa = sockaddr_v4(Ipv4Addr::UNSPECIFIED, port);
+            if libc::bind(
+                raw,
+                &sa as *const _ as *const libc::sockaddr,
+                std::mem::size_of_val(&sa) as libc::socklen_t,
+            ) != 0
+            {
+                bail!("bind: {}", std::io::Error::last_os_error());
+            }
+            if libc::fcntl(raw, libc::F_GETFL) & libc::O_NONBLOCK == 0
+                || libc::fcntl(raw, libc::F_GETFD) & libc::FD_CLOEXEC == 0
+            {
+                bail!("socket handover lost nonblocking or close-on-exec flags");
+            }
+            if libc::listen(fd.as_raw_fd(), 1) != 0 {
+                bail!("listen: {}", std::io::Error::last_os_error());
+            }
+            let accepted = libc::accept(raw, std::ptr::null_mut(), std::ptr::null_mut());
+            if accepted >= 0 {
+                libc::close(accepted);
+                bail!("unexpected connection to flags probe");
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                bail!("nonblocking accept: {e}");
+            }
+            Ok("nonblocking=true close_on_exec=true accept=WouldBlock".into())
+        },
         "options" => unsafe {
             let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
             let big: libc::c_int = 4 * 1024 * 1024;
@@ -871,20 +908,14 @@ fn bind_listener(port: u16, family: &str) -> Result<std::net::TcpListener> {
 /// Connect a datagram socket to `dest` and report the source address the kernel settled on.
 fn connectprobe(dest: &str, family: &str, mode: &str, port: u16) -> Result<std::net::SocketAddr> {
     use std::net::UdpSocket;
-    let sock = match family {
-        // An unbound socket of the right family; the shim decides whether to pin its source.
-        "v4" => UdpSocket::bind("0.0.0.0:0")?,
-        "v6" => UdpSocket::bind("[::]:0")?,
-        other => anyhow::bail!("unknown family {other:?} (v4|v6)"),
-    };
-    // Bound to a wildcard with an ephemeral port, so `unbound()` in the shim would see a
-    // port — rebuild it raw so the socket is genuinely untouched, exactly like an app's.
-    drop(sock);
+    // Start raw: a managed process cannot bind, even to port zero.
     unsafe {
         let (af, addr) = if family == "v4" {
             (libc::AF_INET, format!("{dest}:{port}"))
-        } else {
+        } else if family == "v6" {
             (libc::AF_INET6, format!("[{dest}]:{port}"))
+        } else {
+            anyhow::bail!("unknown address family: {family}");
         };
         let fd = libc::socket(af, libc::SOCK_DGRAM, 0);
         if fd < 0 {
@@ -910,6 +941,31 @@ fn connectprobe(dest: &str, family: &str, mode: &str, port: u16) -> Result<std::
                 // EADDRNOTAVAIL while the thing under test already happened. Treating
                 // that as an error would make the probe untestable anywhere the overlay
                 // isn't actually up.
+                0
+            }
+            "sendto-twice" | "sendmsg-twice" => {
+                let b = [0u8; 1];
+                for _ in 0..2 {
+                    let n = if mode == "sendto-twice" {
+                        libc::sendto(fd, b.as_ptr().cast(), 1, 0, sa.as_ptr().cast(), len)
+                    } else {
+                        let mut iov = libc::iovec {
+                            iov_base: b.as_ptr() as *mut libc::c_void,
+                            iov_len: b.len(),
+                        };
+                        let mut msg: libc::msghdr = std::mem::zeroed();
+                        msg.msg_name = sa.as_ptr() as *mut libc::c_void;
+                        msg.msg_namelen = len;
+                        msg.msg_iov = &mut iov;
+                        msg.msg_iovlen = 1;
+                        libc::sendmsg(fd, &msg, 0)
+                    };
+                    if n < 0 {
+                        let e = std::io::Error::last_os_error();
+                        libc::close(fd);
+                        bail!("{mode}: {e}");
+                    }
+                }
                 0
             }
             other => {

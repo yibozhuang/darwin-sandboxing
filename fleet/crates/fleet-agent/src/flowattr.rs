@@ -31,45 +31,16 @@
 //! pays a verification. A full scan costs a few milliseconds and happens once, on the first
 //! packet of a conversation the cache has not seen.
 //!
-//! # Why a cache here needs care
+//! # Identity across packets and closed sockets
 //!
-//! A stale answer is not a slow answer, it is a **wrong identity** — and the source address
-//! this produces is what the receiving node's policy will match on. Local ports are reused,
-//! so `(protocol, port) -> uid` remembered from a closed socket would hand one sandbox
-//! another's address.
+//! The forwarding path matches the complete local and peer tuple. A cached hit verifies
+//! the kernel socket handle, both endpoints and the process UID before reuse. A wildcard
+//! UDP socket can match an unconnected datagram; an ambiguous owner is never chosen.
+//! Closed sockets fall back to pf state for the exact flow, accepting only records newer
+//! than the current ruleset. Port-only sightings cannot prove who sent a queued packet.
 //!
-//! So an entry records the socket it was derived from (the kernel's own opaque handle) and
-//! is confirmed against that exact descriptor before use. A port that has been recycled onto
-//! a different socket fails the check and is looked up again rather than trusted.
-//!
-//! # Sockets that are already gone
-//!
-//! Looking a flow up when its packet arrives only works while the socket is still open, and
-//! for a datagram that is not a given: a workload that sends one packet and closes — or
-//! simply exits — leaves nothing to find. Measured, this is not a rare race but the normal
-//! outcome: **none** of 30 fire-and-forget datagrams were still attributable by the time the
-//! packet came off the tunnel.
-//!
-//! There are two answers for that, tried in order of cost.
-//!
-//! First, sockets are also observed *ahead* of the packet. A background sweep records which
-//! sandbox holds which local port, and a lookup that finds no live socket falls back to what
-//! was last seen there.
-//!
-//! Second — for a socket too short-lived for any sweep to have caught, which no polling
-//! interval can fix — [`crate::pfstate`] asks pf, which records the rule that created each
-//! flow's state and keeps that record after the socket is gone.
-//!
-//! That fallback is only safe because of an asymmetry: sending from a port requires holding
-//! it, and a sandbox cannot forge one (raw sockets need privileges it does not have, having
-//! dropped to an unprivileged uid). So a port with **no** current owner cannot be in use by
-//! anyone else, and the last sandbox seen on it is the only candidate. A port that *is*
-//! currently owned never reaches the fallback — the live answer wins. Remembering therefore
-//! cannot transfer one sandbox's identity to another; it can only recover the one that was
-//! already there.
-//!
-//! The sweep is scoped to sandbox uids, so the cost is set by how many sandboxes are on the
-//! node rather than by everything running on it.
+//! The port-only lookup/sweep APIs remain available for diagnostics, but are not used to
+//! assign packet identity.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,6 +173,14 @@ struct SocketInfoHead {
     insi_fport: i32,
     /// Local port, in network byte order in the low half — as the kernel stores it.
     insi_lport: i32,
+    insi_gencnt: u64,
+    insi_flags: u32,
+    insi_flow: u32,
+    insi_vflag: u8,
+    insi_ip_ttl: u8,
+    insi_reserved: u32,
+    insi_faddr: [u8; 16],
+    insi_laddr: [u8; 16],
 }
 
 #[repr(C)]
@@ -234,6 +213,15 @@ const PROC_BSDINFO_SIZE: i32 = 136;
 /// `socket_fdinfo` and reports how much it wrote, so over-provisioning keeps this correct if
 /// the struct grows, where an exact-size buffer would start failing.
 fn socket_at(pid: i32, fd: i32) -> Option<(i32, u16, u64)> {
+    let info = socket_info(pid, fd)?;
+    Some((
+        info.soi_protocol,
+        u16::from_be(info.insi_lport as u16),
+        info.soi_so,
+    ))
+}
+
+fn socket_info(pid: i32, fd: i32) -> Option<SocketInfoHead> {
     let mut buf = [0u8; 1024];
     let n = unsafe {
         proc_pidfdinfo(
@@ -248,13 +236,29 @@ fn socket_at(pid: i32, fd: i32) -> Option<(i32, u16, u64)> {
         return None;
     }
     // SAFETY: the kernel reported it wrote at least as many bytes as the mapped prefix.
-    let info = unsafe { &*(buf.as_ptr() as *const SocketFdInfoHead) };
+    let info = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const SocketFdInfoHead) };
     let kind = info.psi.soi_kind;
     if kind != SOCKINFO_IN && kind != SOCKINFO_TCP {
         return None;
     }
-    let lport = u16::from_be((info.psi.insi_lport & 0xffff) as u16);
-    Some((info.psi.soi_protocol, lport, info.psi.soi_so))
+    Some(info.psi)
+}
+
+/// Wildcard datagram sockets can serve a peer without being connected. A connected socket
+/// must match BOTH endpoints; a same-port listener on another sandbox is never a candidate.
+fn matches_flow(info: &SocketInfoHead, flow: crate::pfstate::Flow) -> bool {
+    if info.insi_vflag & 1 == 0
+        || info.soi_protocol != i32::from(flow.proto)
+        || u16::from_be(info.insi_lport as u16) != flow.sport
+    {
+        return false;
+    }
+    let local = &info.insi_laddr[12..16];
+    let remote = &info.insi_faddr[12..16];
+    (local == flow.src.octets() || local == [0; 4])
+        && (remote == flow.dst.octets() || (flow.proto == IPPROTO_UDP && remote == [0; 4]))
+        && (u16::from_be(info.insi_fport as u16) == flow.dport
+            || (flow.proto == IPPROTO_UDP && info.insi_fport == 0))
 }
 
 fn uid_of_pid(pid: i32) -> Option<u32> {
@@ -344,6 +348,8 @@ const MISS_TTL: Duration = SWEEP_INTERVAL;
 /// Maps a flow to the uid that owns it, remembering answers across packets.
 #[derive(Default)]
 pub struct Attributor {
+    flows: RwLock<HashMap<crate::pfstate::Flow, Owner>>,
+    flow_misses: RwLock<HashMap<crate::pfstate::Flow, Instant>>,
     cache: RwLock<HashMap<(u8, u16), Owner>>,
     /// Ports seen held by a sandbox, and when. Consulted only when nothing holds the port
     /// now — see the module header for why that makes it safe.
@@ -473,10 +479,47 @@ impl Attributor {
     /// case nothing else can: a workload that sent a datagram and exited, leaving no socket
     /// for any amount of polling to have caught.
     pub fn owner_uid_for(&self, flow: crate::pfstate::Flow) -> Option<u32> {
-        if let Some(uid) = self.owner_uid(flow.proto, flow.sport) {
+        let cached = self.flows.read().unwrap().get(&flow).copied();
+        if let Some(owner) = cached {
+            if socket_info(owner.pid, owner.fd)
+                .is_some_and(|info| info.soi_so == owner.so && matches_flow(&info, flow))
+                && uid_of_pid(owner.pid) == Some(owner.uid)
+            {
+                return Some(owner.uid);
+            }
+            self.flows.write().unwrap().remove(&flow);
+        }
+        if self
+            .flow_misses
+            .read()
+            .unwrap()
+            .get(&flow)
+            .is_some_and(|at| at.elapsed() < MISS_TTL)
+        {
+            return None;
+        }
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        if let Some(owner) = self.scan_flow(flow.proto, flow.sport, Some(flow)) {
+            let mut flows = self.flows.write().unwrap();
+            // Bounded, expendable lookup cache; clearing only costs another kernel lookup.
+            if flows.len() >= 16384 {
+                flows.clear();
+            }
+            flows.insert(flow, owner);
+            return Some(owner.uid);
+        }
+        // Never use the recent PORT-only history here: a closed socket may have been
+        // replaced by a different short-lived sender before either was observed.
+        if let Some(uid) = self.pf.owner_uid(flow) {
             return Some(uid);
         }
-        self.pf.owner_uid(flow)
+        let mut misses = self.flow_misses.write().unwrap();
+        misses.retain(|_, at| at.elapsed() < MISS_TTL);
+        if misses.len() >= 16384 {
+            misses.clear();
+        }
+        misses.insert(flow, Instant::now());
+        None
     }
 
     /// How many full scans have been performed. The number that matters for cost: everything
@@ -503,6 +546,16 @@ impl Attributor {
     }
 
     fn scan(&self, proto: u8, lport: u16) -> Option<Owner> {
+        self.scan_flow(proto, lport, None)
+    }
+
+    fn scan_flow(
+        &self,
+        proto: u8,
+        lport: u16,
+        flow: Option<crate::pfstate::Flow>,
+    ) -> Option<Owner> {
+        let mut found: Option<Owner> = None;
         let want_proto = proto as i32;
         let mut fds = vec![ProcFdInfo::default(); 256];
         for pid in all_pids() {
@@ -536,8 +589,17 @@ impl Attributor {
                         Some((sock_proto, port, so))
                             if port == lport && sock_proto == want_proto =>
                         {
+                            if flow.is_some_and(|f| {
+                                !socket_info(pid, fd.proc_fd)
+                                    .is_some_and(|info| matches_flow(&info, f))
+                            }) {
+                                continue;
+                            }
                             let uid = uid_of_pid(pid)?;
-                            return Some(Owner {
+                            if found.is_some_and(|owner| owner.uid != uid) {
+                                return None;
+                            }
+                            found = Some(Owner {
                                 uid,
                                 pid,
                                 fd: fd.proc_fd,
@@ -550,7 +612,7 @@ impl Attributor {
                 break;
             }
         }
-        None
+        found
     }
 
     /// How many flows are remembered. For metrics and tests.
@@ -568,6 +630,37 @@ mod tests {
     /// asserted against the kernel rather than assumed: bind a socket to a port only this
     /// test knows, and require that the port and this process's uid come back out. Any
     /// offset drift moves `insi_lport` and this fails.
+    #[test]
+    fn live_socket_layout_matches_both_endpoints_of_a_tcp_connection() {
+        use std::os::fd::AsRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let local = socket.local_addr().unwrap();
+        let peer = socket.peer_addr().unwrap();
+        let mut flow = crate::pfstate::Flow {
+            proto: IPPROTO_TCP,
+            src: "127.0.0.1".parse().unwrap(),
+            sport: local.port(),
+            dst: "127.0.0.1".parse().unwrap(),
+            dport: peer.port(),
+        };
+        let info = socket_info(std::process::id() as i32, socket.as_raw_fd()).unwrap();
+        assert!(matches_flow(&info, flow));
+        let at = Attributor::new();
+        assert_eq!(at.owner_uid_for(flow), Some(unsafe { libc::getuid() }));
+        flow.dst = "127.0.0.2".parse().unwrap();
+        assert!(
+            !matches_flow(&info, flow),
+            "same port, different peer is not the same flow"
+        );
+        flow.dst = "127.0.0.1".parse().unwrap();
+        flow.src = "127.0.0.2".parse().unwrap();
+        assert!(
+            !matches_flow(&info, flow),
+            "another local address must not inherit this socket"
+        );
+    }
+
     #[test]
     fn layout_matches_the_kernel() {
         let me = unsafe { libc::getuid() };
@@ -621,9 +714,9 @@ mod tests {
             p
         };
         assert_eq!(
-            a.owner_uid(IPPROTO_UDP, port),
+            a.cached(IPPROTO_UDP, port),
             None,
-            "a closed socket's port must not still resolve to its owner"
+            "a closed descriptor must not supply cached identity, even if another socket reused its port"
         );
     }
 

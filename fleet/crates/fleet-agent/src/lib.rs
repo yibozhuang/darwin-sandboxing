@@ -25,7 +25,7 @@ mod keg_runtime;
 pub mod listenport;
 mod logserver;
 mod net;
-mod netpolicy;
+pub mod netpolicy;
 pub mod overlay;
 pub mod pfstate;
 mod remote;
@@ -201,6 +201,12 @@ pub trait Runtime: Send + Sync {
     async fn start(&self, spec: &SandboxSpec) -> anyhow::Result<()>;
     async fn stop(&self, name: &str) -> anyhow::Result<()>;
 
+    /// Private ports from persistent runtime records, including replicas between starts.
+    /// The allocator adopts these after an agent restart instead of renumbering listeners.
+    async fn listen_assignments(&self) -> BTreeMap<String, listenport::Assignment> {
+        BTreeMap::new()
+    }
+
     /// What each sandbox is currently consuming, keyed by sandbox name.
     ///
     /// Defaults to empty: a runtime that cannot measure (a mock, an embedder's stub)
@@ -224,16 +230,52 @@ pub trait Runtime: Send + Sync {
     }
 }
 
-/// The node's volume root: `$FLEET_VOLUME_ROOT` (default `$HOME/.fleet/volumes`).
-/// Resolved ONCE by the run loop and passed into [`reconcile`] — never read inside
-/// it, so an embedder or test with a partial store can't GC the real root by
-/// accident.
+/// The node's volume root: `$FLEET_VOLUME_ROOT`, otherwise a traversable system
+/// directory for root or `$HOME/.fleet/volumes` for an unprivileged agent.
+/// Resolved once by the run loop; reconcile never reads environment paths.
 pub fn volume_root() -> std::path::PathBuf {
-    let root = std::env::var("FLEET_VOLUME_ROOT").unwrap_or_else(|_| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-        format!("{home}/.fleet/volumes")
-    });
-    std::path::PathBuf::from(root)
+    std::env::var_os("FLEET_VOLUME_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            if keg::network::is_root() {
+                "/var/db/fleet/volumes".into()
+            } else {
+                legacy_volume_root()
+            }
+        })
+}
+
+fn legacy_volume_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into()))
+        .join(".fleet/volumes")
+}
+
+/// Prepare stopped data for the new path without moving files beneath a running process.
+/// The desired mount always names `current`, so a legacy workload follows the normal
+/// controller-authorized rollout before the next pass moves its data.
+fn prepare_volume_dir(
+    current: &std::path::Path,
+    legacy: Option<&std::path::Path>,
+    live: bool,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(old) = legacy.filter(|old| *old != current && old.exists()) {
+        anyhow::ensure!(
+            !current.exists(),
+            "both volume locations exist: {} and {}; refusing to overwrite data",
+            old.display(),
+            current.display()
+        );
+        if live {
+            return Ok(old.to_path_buf());
+        }
+        std::fs::create_dir_all(current.parent().unwrap())?;
+        std::fs::rename(old, current)?;
+        if keg::network::is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(current, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    Ok(current.to_path_buf())
 }
 
 /// Host paths this node is willing to share into a sandbox (`--host-path-allow`,
@@ -358,19 +400,6 @@ pub fn check_volume_root(root: &std::path::Path) -> anyhow::Result<()> {
 /// same-named Apps in different namespaces from sharing one directory.
 fn replica_dirname(ns: &str, app: &str, replica: &str) -> String {
     format!("{ns}~{app}-{replica}")
-}
-
-/// The host directory backing one replica's named volume
-/// (`<root>/<ns>~<app>-<replica>/<name>`); stable across restarts + reschedules to the
-/// same node, so a stateful replica keeps its data.
-fn volume_dir(
-    root: &std::path::Path,
-    ns: &str,
-    app: &str,
-    replica: &str,
-    name: &str,
-) -> std::path::PathBuf {
-    root.join(replica_dirname(ns, app, replica)).join(name)
 }
 
 /// The ownership marker the agent writes into each replica's volume dir
@@ -573,15 +602,17 @@ fn gc_marked_dir(
 /// a DER certificate, a keytab, or a raw key — and a UTF-8 hop here would reject exactly
 /// those while quietly accepting PEM, so the limit would go unnoticed until someone stored
 /// something binary.
-/// Hand a directory to the sandbox's own uid. A no-op when there is no dedicated uid (no
-/// root, so no per-sandbox networking and nothing to hand over) or when the chown fails —
-/// best-effort, because a volume that can't be chowned is still better mounted than not.
-fn chown_to(dir: &std::path::Path, uid: Option<u32>) {
-    if let Some(u) = uid {
-        if let Err(e) = std::os::unix::fs::chown(dir, Some(u), None) {
-            tracing::warn!(path = %dir.display(), uid = u, "could not chown volume: {e}");
+/// Transfer managed data only before starting its owner. Walk without following symlinks:
+/// a link in writable volume data must never let root change ownership outside that volume.
+fn chown_to(dir: &std::path::Path, uid: Option<u32>) -> std::io::Result<()> {
+    let Some(uid) = uid else { return Ok(()) };
+    let metadata = std::fs::symlink_metadata(dir)?;
+    if metadata.is_dir() {
+        for entry in std::fs::read_dir(dir)? {
+            chown_to(&entry?.path(), Some(uid))?;
         }
     }
+    std::os::unix::fs::lchown(dir, Some(uid), None)
 }
 
 fn project_files(
@@ -827,12 +858,32 @@ pub async fn reconcile(
     host_paths: &HostPathPolicy,
     secrets: Option<&SecretDelivery<'_>>,
 ) -> anyhow::Result<Reconciled> {
+    reconcile_with_legacy(
+        store, rt, node, ip, pol, hp, vol_root, host_paths, secrets, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_with_legacy(
+    store: &Arc<dyn Store>,
+    rt: &dyn Runtime,
+    node: &str,
+    ip: &mut SandboxIp,
+    pol: &mut NetPolicy,
+    hp: &mut health::Health,
+    vol_root: &std::path::Path,
+    host_paths: &HostPathPolicy,
+    secrets: Option<&SecretDelivery<'_>>,
+    legacy_root: Option<&std::path::Path>,
+) -> anyhow::Result<Reconciled> {
     let apps = store.list("App", None).await?;
     let running = rt.list().await;
     let mut actions = 0;
 
     // Replicas the scheduler assigned to this node -> how to run them.
     let mut desired: BTreeMap<String, SandboxSpec> = BTreeMap::new();
+    let mut managed_mounts: BTreeMap<String, Vec<std::path::PathBuf>> = BTreeMap::new();
     let mut desired_hash: BTreeMap<String, String> = BTreeMap::new();
     let mut app_probes: BTreeMap<String, fleet_api::kinds::Probe> = BTreeMap::new();
     // Whether any replica placed on THIS node declares a volume — the cheap local gate
@@ -981,15 +1032,19 @@ pub async fn reconcile(
 
     // Private listen ports for the replicas that bind their own sockets. Empty unless an App
     // asked for it — a handover replica publishes and binds the same port, exactly as before.
-    // Computed from the desired set alone, never from what is running, so it cannot flap
-    // while a replica restarts (see `listenport`).
+    // Runtime records restore reservations across agent and workload restarts.
     //
     // Only with root, and for the same reason `listen_ports` is: without per-sandbox
     // addresses every replica shares the host loopback and there is no pf to redirect a
     // published port to a private one. Handing a replica a private port there would move it
     // off the port callers use and leave nothing to bring them back together — it would be
     // unreachable, in the setup people run without sudo to try things out.
-    let listen_assign = if keg::network::is_root() {
+    let held_listen = if keg::network::is_root() {
+        rt.listen_assignments().await
+    } else {
+        BTreeMap::new()
+    };
+    let listen_plan = if keg::network::is_root() {
         let mut replicas: Vec<crate::listenport::Replica> = Vec::new();
         for (app, spec) in &parsed {
             let spec: &AppSpec = spec;
@@ -1003,10 +1058,11 @@ pub async fn reconcile(
                 }
             }
         }
-        crate::listenport::assign(&replicas)
+        pol.listen_ports.assign(&replicas, &held_listen)
     } else {
-        BTreeMap::new()
+        listenport::Plan::default()
     };
+    let listen_assign = &listen_plan.assignments;
 
     for (app, spec) in &parsed {
         let spec: &AppSpec = spec;
@@ -1015,6 +1071,10 @@ pub async fn reconcile(
         }
         for (replica, home) in app.placement() {
             if home != node {
+                continue;
+            }
+            if listen_plan.blocked.contains(&replica) {
+                tracing::error!(%replica, "no exclusive listen port available; refusing to start replica");
                 continue;
             }
             // The uid this replica runs as, resolved now so the volume dirs and projected
@@ -1084,6 +1144,10 @@ pub async fn reconcile(
             let mut blocked = false;
             if !spec.volumes.is_empty() {
                 let replica_dir = vol_root.join(replica_dirname(&sb.namespace, &sb.app, &replica));
+                let old_dir = legacy_root
+                    .map(|root| root.join(replica_dirname(&sb.namespace, &sb.app, &replica)));
+                let live = running.iter().any(|r| r.name == replica);
+                let actual_dir = prepare_volume_dir(&replica_dir, old_dir.as_deref(), live)?;
                 let mut vmarks = BTreeMap::new();
                 for vol in &spec.volumes {
                     // Defense in depth: the server rejects unsafe volume names, but never
@@ -1124,7 +1188,7 @@ pub async fn reconcile(
                     // Shared READ-ONLY — the agent owns this directory's content, and a
                     // workload writing to it would only be editing a copy we overwrite.
                     if let Some(cname) = vol.source.config() {
-                        let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
+                        let dir = actual_dir.join(&vol.name);
                         match configs.get(&(sb.namespace.clone(), cname.to_string())) {
                             Some(data) => {
                                 if let Err(e) = project_config(&dir, data, sb.uid) {
@@ -1154,7 +1218,7 @@ pub async fn reconcile(
                                     "Config not found; keeping the content already projected");
                             }
                         }
-                        let path = dir.to_string_lossy().into_owned();
+                        let path = replica_dir.join(&vol.name).to_string_lossy().into_owned();
                         sb.mounts_ro.push(path.clone());
                         sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
                         if let Some(ev) = &vol.env {
@@ -1178,7 +1242,7 @@ pub async fn reconcile(
                     // start rather than running a workload with no credentials — a silent
                     // empty directory is the worst outcome for a secret.
                     if let Some(sname) = vol.source.secret() {
-                        let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
+                        let dir = actual_dir.join(&vol.name);
                         match secret_keys.get(&(sb.namespace.clone(), sname.to_string())) {
                             Some(keys) => {
                                 let d = secrets.expect("fetched only when delivery is available");
@@ -1201,7 +1265,7 @@ pub async fn reconcile(
                                 break;
                             }
                         }
-                        let path = dir.to_string_lossy().into_owned();
+                        let path = replica_dir.join(&vol.name).to_string_lossy().into_owned();
                         sb.mounts_ro.push(path.clone());
                         sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
                         if let Some(ev) = &vol.env {
@@ -1219,33 +1283,35 @@ pub async fn reconcile(
                     }
                     // Managed volume: a stable per-replica dir fleet owns and reclaims.
                     node_declares_volumes = true;
-                    let dir = volume_dir(vol_root, &sb.namespace, &sb.app, &replica, &vol.name);
-                    if std::fs::create_dir_all(&dir).is_ok() {
-                        // The agent creates this as root, but the sandbox runs as its own
-                        // uid — so hand it over, or a stateful workload finds its own
-                        // volume read-only. (A no-op when there is no dedicated uid.)
-                        chown_to(&dir, sb.uid);
-                        let path = dir.to_string_lossy().into_owned();
-                        sb.mounts.push(path.clone());
-                        sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
-                        if let Some(ev) = &vol.env {
-                            sb.env.push(format!("{ev}={path}"));
-                        }
-                        vmarks.insert(
-                            vol.name.clone(),
-                            VolMark {
-                                reclaim: vol.source.reclaim().unwrap_or("delete").to_string(),
-                                confirmed: false,
-                            },
-                        );
+                    let dir = actual_dir.join(&vol.name);
+                    std::fs::create_dir_all(&dir)?;
+                    // The agent creates this as root, but the sandbox runs as its own
+                    // uid — so hand it over, or a stateful workload finds its own
+                    // volume read-only. (A no-op when there is no dedicated uid.)
+                    managed_mounts
+                        .entry(replica.clone())
+                        .or_default()
+                        .push(replica_dir.join(&vol.name));
+                    let path = replica_dir.join(&vol.name).to_string_lossy().into_owned();
+                    sb.mounts.push(path.clone());
+                    sb.env.push(format!("FLEET_VOLUME_{key}={path}"));
+                    if let Some(ev) = &vol.env {
+                        sb.env.push(format!("{ev}={path}"));
                     }
+                    vmarks.insert(
+                        vol.name.clone(),
+                        VolMark {
+                            reclaim: vol.source.reclaim().unwrap_or("delete").to_string(),
+                            confirmed: false,
+                        },
+                    );
                 }
                 // Mark the replica dir as fleet-provisioned (ownership + reclaim policy
                 // for the GC below; an unmarked dir is never reclaimed). Only when the
                 // App actually has managed data — a hostPath-only App owns nothing here.
                 if !vmarks.is_empty() {
                     write_volume_marker(
-                        &replica_dir,
+                        &actual_dir,
                         &VolumeMarker {
                             app: sb.app.clone(),
                             namespace: sb.namespace.clone(),
@@ -1328,7 +1394,7 @@ pub async fn reconcile(
     // below is only as true as this is.
     // Derived from the same addresses the sandboxes were given, so a rule can never name a
     // uid no sandbox runs as — which would either match nothing or block everything.
-    let identities: Vec<crate::netpolicy::Identity> = desired
+    let mut identities: Vec<crate::netpolicy::Identity> = desired
         .iter()
         .filter(|(_, spec)| spec.uid.is_some())
         .filter_map(|(name, spec)| {
@@ -1338,6 +1404,20 @@ pub async fn reconcile(
             })
         })
         .collect();
+    // A running replica may still hold its old profile while a rollout is pending, or be
+    // blocked from its next configuration. Keep enforcing its identity until it stops.
+    for r in &running {
+        if let Some(addr) = &r.ip {
+            if let Some(uid) = sandbox_ip::uid_for(addr) {
+                if !identities.iter().any(|i| i.uid == uid) {
+                    identities.push(crate::netpolicy::Identity {
+                        uid,
+                        ip: addr.clone(),
+                    });
+                }
+            }
+        }
+    }
 
     // Network policy: compile declared NetworkPolicies into pf rules between overlay
     // IPs and apply them (root; no-op otherwise). App->IPs come from Service endpoints.
@@ -1359,14 +1439,20 @@ pub async fn reconcile(
             })
         })
         .collect();
-    // Where each self-binding replica actually listens, paired with its address. The same
-    // assignment those replicas were started with, so the pf rules and the sockets cannot
-    // disagree. Empty on a node where no App asked for it.
+    // Until a running replica is stopped, route to its ACTUAL assignment. Publishing the
+    // next spec's redirects early would break a paused/canary rollout and could send one
+    // replica's traffic to a neighbour that still holds the port.
     let listen_by_replica = {
         let mut m: BTreeMap<String, (String, crate::listenport::Assignment)> = BTreeMap::new();
-        for (name, a) in &listen_assign {
-            if let Some(addr) = ip.ip(name) {
-                m.insert(name.clone(), (addr.clone(), a.clone()));
+        let live = running.iter().map(|r| r.name.clone()).collect();
+        for (name, a) in listenport::effective_assignments(listen_assign, &held_listen, &live) {
+            let addr = running
+                .iter()
+                .find(|r| r.name == name)
+                .and_then(|r| r.ip.as_ref())
+                .or_else(|| ip.ip(&name));
+            if let Some(addr) = addr {
+                m.insert(name, (addr.clone(), a));
             }
         }
         m
@@ -1375,7 +1461,11 @@ pub async fn reconcile(
     // compile. Gating on policies alone would mean anti-spoofing only existed in clusters
     // that happened to declare a NetworkPolicy, which is backwards: the identity is what
     // a policy would rest on.
-    if !policies.is_empty() || !identities.is_empty() || !listen_by_replica.is_empty() {
+    if !policies.is_empty()
+        || !identities.is_empty()
+        || !listen_by_replica.is_empty()
+        || pol.has_rules()
+    {
         // Where each App actually is on the network. From `status.addresses` — the control
         // plane's view of every replica's overlay IP, injected on read from the heartbeats
         // — plus this node's own assignments.
@@ -1452,7 +1542,7 @@ pub async fn reconcile(
             fleet_server::subnet::OVERLAY_CIDR,
             overlay_port,
             &listen_by_replica,
-        );
+        )?;
         // …and then say whether any of it is quietly discarding a sandbox's traffic. A
         // `block drop` returns nothing, so without this the only symptom is a workload that
         // hangs.
@@ -1470,7 +1560,21 @@ pub async fn reconcile(
     let starts = desired
         .iter()
         .filter(|(name, _)| !have.contains(name.as_str()))
-        .map(|(name, spec)| async move { (name.as_str(), rt.start(spec).await) });
+        .map(|(name, spec)| {
+            let mounts = managed_mounts.get(name);
+            async move {
+                let result = async {
+                    if let Some(mounts) = mounts {
+                        for path in mounts {
+                            chown_to(path, spec.uid)?;
+                        }
+                    }
+                    rt.start(spec).await
+                }
+                .await;
+                (name.as_str(), result)
+            }
+        });
     // A replica we just started is running the current spec by construction — it was
     // started FROM it — so it belongs in `updated` below without waiting a whole
     // heartbeat for the next reconcile to observe it.
@@ -1490,11 +1594,14 @@ pub async fn reconcile(
     }
     // GC: remove anything managed here that isn't assigned here anymore (moved / removed
     // App) plus stale dead records — see Runtime::prune.
-    let keep: BTreeSet<String> = desired.keys().cloned().collect();
-    let removed = running
-        .iter()
-        .filter(|r| !desired.contains_key(&r.name))
-        .count();
+    let mut keep: BTreeSet<String> = desired.keys().cloned().collect();
+    keep.extend(
+        running
+            .iter()
+            .filter(|r| listen_plan.blocked.contains(&r.name))
+            .map(|r| r.name.clone()),
+    );
+    let removed = running.iter().filter(|r| !keep.contains(&r.name)).count();
     let _ = rt.prune(&keep).await;
     actions += removed;
 
@@ -1507,6 +1614,9 @@ pub async fn reconcile(
     // Volume list can't be fetched: deleting data off a degraded read would be
     // catastrophic.
     let mut marked = scan_marked_dirs(vol_root);
+    if let Some(old) = legacy_root {
+        marked.extend(scan_marked_dirs(old));
+    }
     if node_declares_volumes || !marked.is_empty() {
         if let Ok(vols) = store.list("Volume", None).await {
             let alive: BTreeSet<(String, String)> = apps
@@ -1757,6 +1867,36 @@ pub async fn run(
     // Give Health the reconcile cadence so its wall-clock startup grace is `period × threshold`.
     let mut hp = health::Health::new(resync);
     let vol_root = volume_root();
+    let legacy_root = (keg::network::is_root() && std::env::var_os("FLEET_VOLUME_ROOT").is_none())
+        .then(legacy_volume_root)
+        .filter(|old| old != &vol_root);
+    if legacy_root.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let setup = || -> std::io::Result<()> {
+            std::fs::create_dir_all(&vol_root)?;
+            for dir in [vol_root.parent().unwrap(), vol_root.as_path()] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(())
+        };
+        if let Err(e) = setup() {
+            tracing::error!("could not prepare system volume root: {e}");
+            return;
+        }
+    }
+    // Cached envelopes are agent-only state; unlike mounted data, they can move immediately.
+    if let Some(old) = &legacy_root {
+        let cache = old.join(".secret-cache");
+        let target = vol_root.join(".secret-cache");
+        if cache.exists() && !target.exists() {
+            if let Err(e) =
+                std::fs::create_dir_all(&vol_root).and_then(|_| std::fs::rename(cache, target))
+            {
+                tracing::error!("could not migrate cached deliveries: {e}");
+                return;
+            }
+        }
+    }
     // Refuse to reconcile if volume data would land somewhere every sandbox can read
     // — better a loud stop than silently running without the isolation we advertise.
     if let Err(e) = check_volume_root(&vol_root) {
@@ -1789,7 +1929,7 @@ pub async fn run(
             store: st,
             me: format!("node:{node}"),
         });
-        match reconcile(
+        match reconcile_with_legacy(
             &store,
             rt.as_ref(),
             &node,
@@ -1799,6 +1939,7 @@ pub async fn run(
             &vol_root,
             &host_paths,
             delivery.as_ref(),
+            legacy_root.as_deref(),
         )
         .await
         {
@@ -1883,6 +2024,141 @@ mod tests {
     /// provisioning and GC both no-op).
     fn no_volumes() -> std::path::PathBuf {
         std::env::temp_dir().join("fleet-agent-tests-novol")
+    }
+
+    #[test]
+    fn volume_migration_preserves_live_paths_and_stopped_data() {
+        let root =
+            std::env::temp_dir().join(format!("fleet-volume-migration-{}", std::process::id()));
+        let old = root.join("legacy/replica");
+        let new = root.join("system/replica");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("data"), b"persisted").unwrap();
+        assert_eq!(prepare_volume_dir(&new, Some(&old), true).unwrap(), old);
+        assert!(!new.exists());
+        assert_eq!(prepare_volume_dir(&new, Some(&old), false).unwrap(), new);
+        assert_eq!(std::fs::read(new.join("data")).unwrap(), b"persisted");
+        assert!(!old.exists());
+        assert_eq!(prepare_volume_dir(&new, Some(&old), false).unwrap(), new);
+        std::fs::create_dir_all(&old).unwrap();
+        assert!(prepare_volume_dir(&new, Some(&old), false).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_volume_ownership_walk_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("fleet-volume-owner-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/nested")).unwrap();
+        std::fs::write(root.join("data/nested/file"), b"data").unwrap();
+        symlink(root.join("missing-target"), root.join("data/link")).unwrap();
+        chown_to(&root.join("data"), Some(unsafe { libc::getuid() })).unwrap();
+        assert!(root.join("data/link").is_symlink());
+        assert!(!root.join("missing-target").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_volume_paths_roll_before_their_data_moves() {
+        let root = std::env::temp_dir().join(format!("fleet-volume-roll-{}", std::process::id()));
+        let legacy = root.join("legacy");
+        let current = root.join("current");
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        ensure_node(&store, "node-a").await;
+        let mut app = Object::new("App", "web").with_spec(&AppSpec {
+            image: "web:1".into(),
+            replicas: 1,
+            volumes: vec![fleet_api::kinds::VolumeMount {
+                name: "data".into(),
+                env: None,
+                source: fleet_api::kinds::VolumeSource::Managed {
+                    reclaim: Some("retain".into()),
+                },
+            }],
+            ..Default::default()
+        });
+        app.status = serde_json::json!({"placement":{"web-0":"node-a"}});
+        store.create(app).await.unwrap();
+        let rt = MockRuntime::default();
+        let mut ip = SandboxIp::new();
+        let mut pol = NetPolicy::new();
+        let mut hp = health::Health::default();
+        let paths = HostPathPolicy::default();
+        reconcile(
+            &store, &rt, "node-a", &mut ip, &mut pol, &mut hp, &legacy, &paths, None,
+        )
+        .await
+        .unwrap();
+        let relative = "default~web-web-0/data";
+        std::fs::write(legacy.join(relative).join("saved"), b"retained").unwrap();
+        reconcile_with_legacy(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut pol,
+            &mut hp,
+            &current,
+            &paths,
+            None,
+            Some(&legacy),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rt.started().len(),
+            1,
+            "wait for the controller's rollout authorization"
+        );
+        assert!(legacy.join(relative).exists());
+        assert!(!current.join(relative).exists());
+        let mut app = store.get("App", "default", "web").await.unwrap();
+        app.status["rolling"] = serde_json::json!(["web-0"]);
+        store.update(app).await.unwrap();
+        reconcile_with_legacy(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut pol,
+            &mut hp,
+            &current,
+            &paths,
+            None,
+            Some(&legacy),
+        )
+        .await
+        .unwrap();
+        assert!(rt.list().await.is_empty());
+        assert!(
+            legacy.join(relative).exists(),
+            "stopping does not discard volume data"
+        );
+        reconcile_with_legacy(
+            &store,
+            &rt,
+            "node-a",
+            &mut ip,
+            &mut pol,
+            &mut hp,
+            &current,
+            &paths,
+            None,
+            Some(&legacy),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rt.started().len(), 2);
+        assert_eq!(
+            rt.started()[1].mounts,
+            vec![current.join(relative).to_string_lossy().into_owned()]
+        );
+        assert_eq!(
+            std::fs::read(current.join(relative).join("saved")).unwrap(),
+            b"retained"
+        );
+        assert!(!legacy.join(relative).exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

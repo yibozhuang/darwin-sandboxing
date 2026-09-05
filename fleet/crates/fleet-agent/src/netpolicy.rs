@@ -74,8 +74,8 @@ pub struct Identity {
 /// Scoped to the overlay — traffic leaving the cluster is sourced from the node's own
 /// address by the route, and demanding a sandbox address there would break egress outright.
 ///
-/// Emitted FIRST, and `quick`, so a forged packet is dropped before any `pass` further down
-/// could admit it — including the pass rules a policy grants to the address being forged,
+/// Emitted before address-based grants, and `quick`, so a forged packet is dropped before
+/// those grants could admit it — including the pass rules a policy grants to the address being forged,
 /// which is precisely the traffic an attacker would be imitating.
 ///
 /// # The receiving direction is deliberately NOT here
@@ -146,6 +146,75 @@ pub fn identity_rules(identities: &[Identity], overlay_cidr: &str, overlay_port:
             "pass out inet from any to {overlay_cidr} user {} keep state label \"{}\"\n",
             id.uid,
             crate::pfstate::identity_label(id.uid)
+        ));
+    }
+    s
+}
+
+/// Admit route-selected gateway sources to the tunnel only after checking their UID's
+/// egress policy. Local destinations and the overlay transport socket remain forbidden;
+/// the forwarder attributes and translates both directions before a peer sees this flow.
+pub fn gateway_rules(
+    policies: &[Policy],
+    app_ips: &BTreeMap<String, Vec<String>>,
+    identities: &[Identity],
+    overlay_cidr: &str,
+    overlay_port: u16,
+) -> String {
+    if overlay_port == 0 {
+        return String::new();
+    }
+    let mut s = String::new();
+    for id in identities {
+        let Ok(ip) = id.ip.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let [a, b, c, _] = ip.octets();
+        let gateway = format!("{a}.{b}.{c}.1");
+        s.push_str(&format!(
+            "block drop out quick proto udp to any port {overlay_port} user {}\n",
+            id.uid
+        ));
+        s.push_str(&format!(
+            "block drop out quick inet from {gateway} to {a}.{b}.{c}.0/24 user {}\n",
+            id.uid
+        ));
+        let app = app_ips
+            .iter()
+            .find(|(_, ips)| ips.contains(&id.ip))
+            .map(|(app, _)| app);
+        let mut allowed: Option<Vec<String>> = None;
+        for p in policies.iter().filter(|p| Some(&p.target) == app) {
+            if let Some(to) = &p.allow_to {
+                let ips = allowed.get_or_insert_with(Vec::new);
+                for target in to {
+                    ips.extend(
+                        app_ips
+                            .get(target)
+                            .into_iter()
+                            .flatten()
+                            .filter(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        // An unknown App cannot be granted somebody else's policy or an unrestricted path.
+        if app.is_none() {
+            allowed = Some(Vec::new());
+        }
+        let destinations = allowed
+            .clone()
+            .unwrap_or_else(|| vec![overlay_cidr.to_string()]);
+        for dst in destinations {
+            for proto in ["tcp", "udp"] {
+                s.push_str(&format!("pass out quick inet proto {proto} from {gateway} to {dst} user {} keep state label \"{}\"\n", id.uid, crate::pfstate::identity_label(id.uid)));
+            }
+        }
+        // Includes unsupported protocols; do not admit an unidentifiable packet.
+        s.push_str(&format!(
+            "block drop out quick inet from {gateway} to {overlay_cidr} user {}\n",
+            id.uid
         ));
     }
     s
@@ -464,6 +533,7 @@ pub fn compile(
 /// unprivileged (so dev still runs, just without enforcement).
 #[derive(Default)]
 pub struct NetPolicy {
+    pub(crate) listen_ports: crate::listenport::Allocator,
     hooked: bool,
     was_enabled: bool,
     last: String,
@@ -513,6 +583,10 @@ fn compose(base: &str, translation: &str, filter: &str) -> String {
 }
 
 impl NetPolicy {
+    pub(crate) fn has_rules(&self) -> bool {
+        !self.last.is_empty() || !self.last_translation.is_empty()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -530,9 +604,9 @@ impl NetPolicy {
         overlay_cidr: &str,
         overlay_port: u16,
         listen: &BTreeMap<String, (String, crate::listenport::Assignment)>,
-    ) {
+    ) -> std::io::Result<()> {
         if !keg::network::is_root() {
-            return;
+            return Ok(());
         }
         // The redirects and the ports the policy matches on are derived from the SAME
         // assignment here, rather than passed in separately. They have to agree — a redirect
@@ -546,29 +620,28 @@ impl NetPolicy {
         // Identity first: it is what every rule below depends on being true, and it
         // applies whether or not any NetworkPolicy exists.
         let rules = format!(
-            "{}{}{}{}",
+            "{}{}{}{}{}",
+            // Before ANY state-creating pass, including the local-source exceptions.
+            crate::listenport::confine_rules(listen),
             // FIRST, ahead of the anti-spoof rules: co-located traffic carries the
             // destination's address rather than the sender's, and these are what decide it —
             // by uid, at the sender. Anything they do not match falls through to anti-spoof
             // exactly as before, which is what keeps a forged neighbour address blocked.
+            gateway_rules(policies, app_ips, identities, overlay_cidr, overlay_port),
             intra_node_rules(policies, app_ips, identities),
             identity_rules(identities, overlay_cidr, overlay_port),
-            // Before the policy rules, and `quick`: this drops traffic that was addressed to
-            // a private port on somewhere it was never meant to be reachable, which no policy
-            // below would have had a reason to consider.
-            crate::listenport::confine_rules(listen, overlay_cidr),
             compile(policies, app_ips, exposed, &by_ip)
         );
         if rules == self.last && translation == self.last_translation {
-            return;
+            return Ok(());
         }
         if !self.hooked {
             self.was_enabled = pf_enabled();
-            self.hooked = true;
-            if !self.was_enabled {
-                let _ = run(&["pfctl", "-e"]);
+            if !self.was_enabled && !run(&["pfctl", "-e"])?.success() {
+                return Err(std::io::Error::other("could not enable pf"));
             }
         }
+        self.hooked = true;
         let base = std::fs::read_to_string("/etc/pf.conf").unwrap_or_default();
         let combined = compose(&base, &translation, &rules);
         // Feed the ruleset to `pfctl -f -` on stdin rather than staging it in a shared temp
@@ -576,9 +649,15 @@ impl NetPolicy {
         // then loads is a symlink/TOCTOU foothold — a local user could pre-plant the path or
         // swap its contents between the write and pfctl reading it, loading arbitrary rules
         // as root. Nothing touches the filesystem this way.
-        let _ = load_ruleset(&combined);
+        let mut epoch = crate::pfstate::RULE_EPOCH.write().unwrap();
+        *epoch = None;
+        if !load_ruleset(&combined)?.success() {
+            return Err(std::io::Error::other("pf rejected the network ruleset"));
+        }
+        *epoch = Some(std::time::Instant::now());
         self.last = rules;
         self.last_translation = translation;
+        Ok(())
     }
 
     /// Say something when a sandbox's traffic is being silently thrown away.
@@ -661,6 +740,92 @@ pub(crate) fn load_ruleset(ruleset: &str) -> std::io::Result<std::process::ExitS
 mod tests {
     /// Each sandbox's anti-spoof rule carries its own label, which is what lets a drop be
     /// attributed back to the workload it silently cost.
+    #[test]
+    fn production_rule_components_parse_without_loading_pf() {
+        use std::process::Stdio;
+        let identities = vec![Identity {
+            uid: 21007,
+            ip: "100.64.5.7".into(),
+        }];
+        let ips = BTreeMap::from([
+            ("sender".into(), vec!["100.64.5.7".into()]),
+            ("target".into(), vec!["100.64.9.4".into()]),
+        ]);
+        let policies = vec![Policy {
+            target: "sender".into(),
+            allow_from: Some(vec!["target".into()]),
+            allow_to: Some(vec!["target".into()]),
+        }];
+        let assignment = crate::listenport::Assignment {
+            moved: BTreeMap::from([(8080, 20000)]),
+        };
+        let listen =
+            BTreeMap::from([("sender-0".into(), ("100.64.5.7".into(), assignment.clone()))]);
+        let filter = format!(
+            "{}{}{}{}{}",
+            crate::listenport::confine_rules(&listen),
+            gateway_rules(&policies, &ips, &identities, "100.64.0.0/10", 51820),
+            intra_node_rules(&policies, &ips, &identities),
+            identity_rules(&identities, "100.64.0.0/10", 51820),
+            compile(
+                &policies,
+                &ips,
+                &BTreeMap::new(),
+                &BTreeMap::from([("100.64.5.7".into(), assignment)])
+            )
+        );
+        let rules = compose(
+            &std::fs::read_to_string("/etc/pf.conf").unwrap(),
+            &crate::listenport::redirect_rules(&listen),
+            &filter,
+        );
+        let mut child = Command::new("/sbin/pfctl")
+            .args(["-n", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(rules.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn gateway_admission_checks_egress_and_never_admits_local_spoofing() {
+        let ids = vec![Identity {
+            uid: 21007,
+            ip: "100.64.5.7".into(),
+        }];
+        let ips = BTreeMap::from([
+            ("sender".into(), vec!["100.64.5.7".into()]),
+            ("target".into(), vec!["100.64.9.4".into()]),
+        ]);
+        let policies = vec![Policy {
+            target: "sender".into(),
+            allow_from: None,
+            allow_to: Some(vec!["target".into()]),
+        }];
+        let rules = gateway_rules(&policies, &ips, &ids, "100.64.0.0/10", 51820);
+        assert!(rules.contains("from 100.64.5.1 to 100.64.9.4 user 21007 keep state"));
+        let pass = rules.find("pass out").unwrap();
+        assert!(rules.find("to any port 51820 user 21007").unwrap() < pass);
+        assert!(rules.find("from 100.64.5.1 to 100.64.5.0/24").unwrap() < pass);
+        assert!(!rules.contains("pass out quick inet proto tcp from 100.64.5.1 to 100.64.0.0/10"));
+        assert!(rules
+            .ends_with("block drop out quick inet from 100.64.5.1 to 100.64.0.0/10 user 21007\n"));
+        assert!(gateway_rules(&[], &ips, &ids, "100.64.0.0/10", 0).is_empty());
+    }
+
     #[test]
     fn anti_spoof_rules_are_labelled_per_sandbox() {
         let rules = identity_rules(&ids(), "100.64.0.0/10", 51820);

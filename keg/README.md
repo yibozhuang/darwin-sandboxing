@@ -75,7 +75,7 @@ those outbound ports (else `--network` for all) · `--memory`/`--cpus` caps ·
 mount namespace, so `-v` shares the real host path; ports are filtered by Seatbelt,
 but there is no inbound port publishing like `-p host:container`.)*
 
-Containers are records under `~/.keg/containers/` with a persistent bundle;
+Containers are records under `~/.keg/containers/` (root: `/var/db/dsbx/containers/`) with a persistent bundle;
 lifecycle ops delegate to dsbx by id.
 
 ## Multi-sandbox projects (`keg compose`)

@@ -140,8 +140,8 @@ pub enum ListenMode {
     ///
     /// The cost, worth knowing before choosing it: the profile can restrict which *port* the
     /// replica binds but not which *address*, so it binds the wildcard. pf confines that
-    /// private port to the overlay and loopback, so it is not reachable from outside the
-    /// node — but the replica does hold the port number against the whole machine, and the
+    /// private port to the replica's own IPv4 address, including for local callers; IPv6
+    /// access is blocked. The replica holds the port number against the whole machine, and the
     /// confinement is a firewall rule rather than something the kernel refuses outright the
     /// way it refuses a bind under `handover`. It cannot reach a neighbour's traffic: that is
     /// a different port, and not one it is allowed to bind.

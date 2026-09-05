@@ -461,7 +461,7 @@ unsafe fn child_setup(
     //    the supervisor signal the whole tree — throttle, kill, and teardown —
     //    via kill(-pgid, ...), so children aren't orphaned or left unthrottled.
     //    (Skipped for joined `exec`, where the caller already joined the group.)
-    if set_pgroup && libc::setpgid(0, 0) != 0 {
+    if set_pgroup && libc::setpgid(0, 0) != 0 && libc::getpgrp() != libc::getpid() {
         die!("setpgid: {}\n", std::io::Error::last_os_error());
     }
 

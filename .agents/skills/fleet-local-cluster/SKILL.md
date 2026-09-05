@@ -35,7 +35,8 @@ an outdated one (`stale`), which are ready — so `max_unavailable` / `max_surge
 hold *across* nodes. `status.updatedReplicas` is how far the roll has got.
 `fleet rollout promote <app>` opens a canary gate (writes `canary: 100`), `pause` writes 0.
 
-Volume data lives at `~/.fleet/volumes/<ns>~<app>-<replica>/<name>`. Deleting an App
+Volume data lives at `/var/db/fleet/volumes/<ns>~<app>-<replica>/<name>` for root, or
+`~/.fleet/volumes/<ns>~<app>-<replica>/<name>` without root (`FLEET_VOLUME_ROOT` overrides it). Deleting an App
 reclaims it (default); `source: { managed: { reclaim: retain } }` keeps it as a
 `Released` Volume until `fleet delete volume <app>.<vol> -n <ns>`. `fleet get volumes`
 shows NAME / NAMESPACE / PHASE / APP.
@@ -89,3 +90,17 @@ keg ps -a                         # keg container records
 - **Self-heal is automatic:** the agent recreates a sandbox whose process died, starts replicas concurrently (one failing pull won't block others), and `prune`s records for deleted Apps. A stalled reconcile no longer starves heartbeats (heartbeat runs in its own task).
 
 See `fleet/docs/design.md` (architecture) and `fleet/docs/networking.md` (the IP model).
+
+## Networking and storage upgrades
+
+- Self-bind private ports are reachable only at their owner's IPv4 address, including for
+  local callers; reject other local addresses and IPv6 before local pf passes create state.
+  Reserve mappings across reconciles and recover them from runtime records after restart.
+  Redirects must describe actual running listeners until the authorized rollout stops them.
+- Uninjected cross-node traffic needs a UID/egress-checked gateway-source pass before the
+  anti-spoof deny, plus reverse destination translation for replies. Root network tests must
+  load `NetPolicy::apply`, not an isolated pass rule. Only exact socket tuples or pf states
+  newer than the current ruleset can establish identity; a remembered port alone cannot.
+- Root volumes migrate from the legacy home path after the controller authorizes a stop.
+  Never move a running workload's mounts. Startup recursively chowns managed data without
+  following symlinks; parent traversal must remain possible. Host paths are never chowned.

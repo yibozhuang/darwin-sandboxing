@@ -142,3 +142,9 @@ these policies from Dsbxfiles.
   caps, `exec`, and restarts. A `size_of` test now pins it — never "trim" such a struct.
 - **`cargo test` runs DEBUG binaries** (`CARGO_BIN_EXE_*`), so optimization-dependent bugs pass
   every test and still ship. Release behavior needs the `release-smoke` CI job.
+
+- Socket handover must preserve the caller's `O_NONBLOCK` and `FD_CLOEXEC` across `dup2`.
+  Event loops may call `accept` until `EAGAIN`; losing nonblocking mode hangs the loop.
+- UDP source pinning applies while the address is wildcard even after the kernel assigns
+  an ephemeral port. Test two `sendto`/`sendmsg` calls on the same managed socket: checking
+  only port zero pins the first datagram and loses identity on the second.

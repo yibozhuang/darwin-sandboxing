@@ -32,8 +32,8 @@
 //! ```
 //!
 //! The wildcard bind is unavoidable, so the private port is live on every address the node
-//! holds. [`confine_rules`] bounds that with pf — the port is reachable only within the
-//! overlay range and on loopback, not from the LAN (verified on a live node). What remains is
+//! holds. [`confine_rules`] bounds that with pf — the port is reachable only at the owning
+//! replica's IPv4 address, including for local callers. What remains is
 //! narrower but real: the replica holds that port number against the whole machine, and the
 //! confinement is a pf rule rather than something the kernel refuses outright the way it
 //! refuses a bind under handover. Hence opt-in per App.
@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Ports handed out when a published one is already taken.
 ///
-/// Chosen above the ephemeral range macOS allocates from (49152+ is left alone) and well
+/// Chosen below the ephemeral range macOS allocates from (49152+ is left alone) and well
 /// clear of anything a workload is likely to publish.
 const RELOCATE_BASE: u16 = 20000;
 const RELOCATE_TOP: u16 = 20999;
@@ -84,60 +84,129 @@ pub struct Replica {
     pub binds_own: bool,
 }
 
-/// Allocate a private port for every published port of every replica that binds its own
-/// sockets. Replicas that receive a handover are left out entirely.
-///
-/// Allocation is by **name order**, which is what makes it stable. Deciding from what is
-/// currently running would flap: a replica that restarts is briefly absent, a reconcile
-/// landing in that window would hand its port elsewhere, and both replicas would be recreated
-/// — one to take the port, one to give it back. Name order does not move when the cluster
-/// does, so a replica's private port is the same on every reconcile and across an agent
-/// restart, with nothing stored to remember it.
-pub fn assign(replicas: &[Replica]) -> BTreeMap<String, Assignment> {
-    let mut out: BTreeMap<String, Assignment> = BTreeMap::new();
-    // Ports that must not be handed out: everything any replica on this node publishes,
-    // since a private port landing on one would recreate the collision it exists to avoid.
-    let published: BTreeSet<u16> = replicas
-        .iter()
-        .flat_map(|r| r.published.iter().copied())
-        .collect();
-    let mut taken: BTreeSet<u16> = BTreeSet::new();
-    let mut next = RELOCATE_BASE;
+/// Pending assignments survive reconciles; runtime records restore them after an agent
+/// restart and keep them reserved while a workload is temporarily down.
+#[derive(Default)]
+pub struct Allocator {
+    assigned: BTreeMap<String, Assignment>,
+}
 
-    let mut replicas: Vec<&Replica> = replicas.iter().collect();
-    replicas.sort_by(|a, b| a.name.cmp(&b.name));
+#[derive(Default)]
+pub struct Plan {
+    pub assignments: BTreeMap<String, Assignment>,
+    pub blocked: BTreeSet<String>,
+}
 
-    for r in replicas {
-        if !r.binds_own {
-            continue;
+impl Allocator {
+    pub fn assign(&mut self, replicas: &[Replica], held: &BTreeMap<String, Assignment>) -> Plan {
+        let desired: BTreeMap<_, _> = replicas.iter().map(|r| (r.name.as_str(), r)).collect();
+        self.assigned.retain(|name, a| {
+            a.moved.retain(|p, _| {
+                desired
+                    .get(name.as_str())
+                    .is_some_and(|r| r.binds_own && r.published.contains(p))
+                    || held.get(name).is_some_and(|h| h.moved.contains_key(p))
+            });
+            !a.is_empty()
+        });
+        for (name, a) in held {
+            let planned = self.assigned.entry(name.clone()).or_default();
+            for (published, port) in &a.moved {
+                planned.moved.entry(*published).or_insert(*port);
+            }
         }
-        let mut a = Assignment::default();
-        for &p in &r.published {
-            if p == 0 {
+        let mut owners: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
+        // Reserve both pending assignments and the old ports still held during a rollout.
+        for (name, a) in self.assigned.iter().chain(held) {
+            for port in a.moved.values() {
+                owners.entry(*port).or_default().insert(name.clone());
+            }
+        }
+        let published: BTreeSet<u16> = replicas
+            .iter()
+            .flat_map(|r| r.published.iter().copied())
+            .collect();
+        let mut plan = Plan::default();
+        for r in desired.values() {
+            // A newly published port must not displace an existing private listener.
+            if r.published.iter().any(|p| {
+                owners
+                    .get(p)
+                    .is_some_and(|o| o.iter().any(|n| n != &r.name))
+            }) {
+                plan.blocked.insert(r.name.clone());
                 continue;
             }
-            let mut chosen = None;
-            while next <= RELOCATE_TOP {
-                let c = next;
-                next += 1;
-                if !taken.contains(&c) && !published.contains(&c) {
-                    chosen = Some(c);
-                    break;
+            if !r.binds_own {
+                continue;
+            }
+            let mut a = Assignment::default();
+            let mut free = (RELOCATE_BASE..=RELOCATE_TOP)
+                .filter(|p| !owners.contains_key(p) && !published.contains(p));
+            for p in r
+                .published
+                .iter()
+                .copied()
+                .filter(|p| *p != 0)
+                .collect::<BTreeSet<_>>()
+            {
+                let old = self
+                    .assigned
+                    .get(&r.name)
+                    .and_then(|a| a.moved.get(&p))
+                    .copied()
+                    .filter(|port| {
+                        owners
+                            .get(port)
+                            .is_none_or(|o| o.len() == 1 && o.contains(&r.name))
+                    });
+                let port = old.or_else(|| free.next());
+                match port {
+                    Some(port)
+                        if owners
+                            .get(&port)
+                            .is_none_or(|o| o.len() == 1 && o.contains(&r.name)) =>
+                    {
+                        a.moved.insert(p, port);
+                    }
+                    _ => {
+                        plan.blocked.insert(r.name.clone());
+                        break;
+                    }
                 }
             }
-            // Exhausted. Leaving the port unmapped is the honest outcome: the replica is
-            // granted its published port instead, which may collide with a neighbour and say
-            // so, rather than being silently given a port another replica already holds.
-            if let Some(c) = chosen {
-                taken.insert(c);
-                a.moved.insert(p, c);
+            if plan.blocked.contains(&r.name) {
+                continue; // Exhaustion must never grant an unreserved published port.
+            }
+            for port in a.moved.values() {
+                owners.entry(*port).or_default().insert(r.name.clone());
+            }
+            if !a.is_empty() {
+                self.assigned
+                    .entry(r.name.clone())
+                    .or_default()
+                    .moved
+                    .extend(&a.moved);
+                plan.assignments.insert(r.name.clone(), a);
             }
         }
-        if !a.is_empty() {
-            out.insert(r.name.clone(), a);
-        }
+        plan
     }
-    out
+}
+
+/// Running listeners retain their routing through a rollout, including a switch between
+/// self-bind and handover. A running handover replica has no private assignment at all.
+pub fn effective_assignments(
+    planned: &BTreeMap<String, Assignment>,
+    held: &BTreeMap<String, Assignment>,
+    running: &BTreeSet<String>,
+) -> BTreeMap<String, Assignment> {
+    planned
+        .iter()
+        .filter(|(n, _)| !running.contains(*n))
+        .chain(held.iter().filter(|(n, _)| running.contains(*n)))
+        .map(|(n, a)| (n.clone(), a.clone()))
+        .collect()
 }
 
 /// pf redirect rules sending a sandbox's published port to the port it listens on.
@@ -174,27 +243,24 @@ pub fn redirect_rules(assignments: &BTreeMap<String, (String, Assignment)>) -> S
 /// rule runs (translation happens first on the way in), so anything still addressed elsewhere
 /// on that port was never meant for it and is dropped.
 ///
-/// Loopback stays permitted: a workload connecting to its own service on `127.0.0.1` is
-/// ordinary, and nothing outside the machine can reach that address anyway.
-pub fn confine_rules(
-    assignments: &BTreeMap<String, (String, Assignment)>,
-    overlay_cidr: &str,
-) -> String {
-    let ports: BTreeSet<u16> = assignments
-        .values()
-        .flat_map(|(_, a)| a.moved.values().copied())
-        .collect();
-    if ports.is_empty() {
-        return String::new();
-    }
-    // Declared here rather than assumed to exist: this ruleset is appended to whatever the
-    // system config already is, and cannot rely on anything being defined for it.
-    let mut s = format!("table <fleetlisten> const {{ {overlay_cidr}, 127.0.0.0/8 }}\n");
-    for port in ports {
-        for proto in ["tcp", "udp"] {
-            s.push_str(&format!(
-                "block drop in quick inet proto {proto} from any to ! <fleetlisten> port {port}\n"
-            ));
+/// Local traffic must be checked on its way out, before a pass creates state and bypasses
+/// the inbound check. Restrict that outbound check to lo0 so unrelated remote services using
+/// the same port are unaffected. IPv6 has no replica address and is denied in both paths.
+pub fn confine_rules(assignments: &BTreeMap<String, (String, Assignment)>) -> String {
+    let mut s = String::new();
+    for (ip, a) in assignments.values() {
+        let Ok(ip) = ip.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        for port in a.moved.values().copied().collect::<BTreeSet<_>>() {
+            for direction in ["out quick on lo0", "in quick"] {
+                for proto in ["tcp", "udp"] {
+                    s.push_str(&format!(
+                        "block drop {direction} inet proto {proto} from any to ! {ip} port {port}\n\
+                         block drop {direction} inet6 proto {proto} from any to any port {port}\n"
+                    ));
+                }
+            }
         }
     }
     s
@@ -203,6 +269,12 @@ pub fn confine_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assign(replicas: &[Replica]) -> BTreeMap<String, Assignment> {
+        Allocator::default()
+            .assign(replicas, &BTreeMap::new())
+            .assignments
+    }
 
     fn handover(name: &str, ports: &[u16]) -> Replica {
         Replica {
@@ -217,6 +289,29 @@ mod tests {
             published: ports.to_vec(),
             binds_own: true,
         }
+    }
+
+    #[test]
+    fn overlapping_legacy_reservations_get_stable_rollout_assignments() {
+        let old = Assignment {
+            moved: BTreeMap::from([(8080, 20000)]),
+        };
+        let held = BTreeMap::from([("web-0".into(), old.clone()), ("api-0".into(), old)]);
+        let mut allocator = Allocator::default();
+        let first = allocator.assign(&[own("web-0", &[8080]), own("api-0", &[8080])], &held);
+        assert!(first.blocked.is_empty());
+        assert_ne!(first.assignments["web-0"], first.assignments["api-0"]);
+        assert!(first.assignments.values().all(|a| a.moved[&8080] != 20000));
+        let next = allocator.assign(
+            &[
+                own("a-0", &[8080]),
+                own("web-0", &[8080]),
+                own("api-0", &[8080]),
+            ],
+            &held,
+        );
+        assert_eq!(next.assignments["web-0"], first.assignments["web-0"]);
+        assert_eq!(next.assignments["api-0"], first.assignments["api-0"]);
     }
 
     /// The default costs nothing: a node of handover replicas gets no private ports and no
@@ -293,9 +388,83 @@ mod tests {
     /// Adding a replica must not move one whose name sorts before it.
     #[test]
     fn adding_a_later_named_replica_disturbs_nothing() {
-        let before = assign(&[own("web-0", &[8080])]);
-        let after = assign(&[own("web-0", &[8080]), own("web-1", &[8080])]);
+        let mut allocator = Allocator::default();
+        let before = allocator
+            .assign(&[own("web-0", &[8080])], &BTreeMap::new())
+            .assignments;
+        let after = allocator
+            .assign(
+                &[own("web-0", &[8080]), own("web-1", &[8080])],
+                &BTreeMap::new(),
+            )
+            .assignments;
         assert_eq!(before.get("web-0"), after.get("web-0"));
+    }
+
+    #[test]
+    fn adding_and_removing_an_earlier_app_preserves_reservations() {
+        let mut allocator = Allocator::default();
+        let before = allocator
+            .assign(&[own("web-0", &[8080])], &BTreeMap::new())
+            .assignments;
+        let together = [own("api-0", &[8080]), own("web-0", &[8080])];
+        let after = allocator.assign(&together, &BTreeMap::new()).assignments;
+        assert_eq!(before["web-0"], after["web-0"]);
+        assert_ne!(after["web-0"], after["api-0"]);
+        // Runtime records recover the same ports in a fresh agent, even between starts.
+        let mut restarted = Allocator::default();
+        assert_eq!(restarted.assign(&together, &after).assignments, after);
+        let last = restarted
+            .assign(&[own("web-0", &[8080])], &BTreeMap::new())
+            .assignments;
+        assert_eq!(last, before);
+    }
+
+    #[test]
+    fn a_removed_listener_keeps_its_port_until_the_runtime_releases_it() {
+        let mut allocator = Allocator::default();
+        let held = allocator
+            .assign(&[own("old-0", &[8080])], &BTreeMap::new())
+            .assignments;
+        let plan = allocator.assign(&[own("new-0", &[8080])], &held);
+        assert_ne!(held["old-0"], plan.assignments["new-0"]);
+        let conflict = allocator.assign(&[handover("other-0", &[20000])], &held);
+        assert!(conflict.blocked.contains("other-0"));
+    }
+
+    #[test]
+    fn exhaustion_blocks_instead_of_granting_a_shared_published_port() {
+        let replicas: Vec<_> = (0..=(RELOCATE_TOP - RELOCATE_BASE + 1))
+            .map(|i| own(&format!("app-{i:04}"), &[8080]))
+            .collect();
+        let plan = Allocator::default().assign(&replicas, &BTreeMap::new());
+        assert_eq!(plan.assignments.len(), 1000);
+        assert_eq!(plan.blocked.len(), 1);
+    }
+
+    #[test]
+    fn redirects_follow_live_sockets_until_rollout_finishes() {
+        let old = Assignment {
+            moved: [(8080, 20000)].into(),
+        };
+        let new = Assignment {
+            moved: [(9090, 20001)].into(),
+        };
+        let planned = [("web-0".into(), new.clone())].into();
+        let held = [("web-0".into(), old.clone())].into();
+        let running = ["web-0".into()].into();
+        assert_eq!(
+            effective_assignments(&planned, &held, &running)["web-0"],
+            old
+        );
+        assert_eq!(
+            effective_assignments(&planned, &held, &BTreeSet::new())["web-0"],
+            new
+        );
+        assert!(
+            effective_assignments(&planned, &BTreeMap::new(), &running).is_empty(),
+            "a running handover replica must not be redirected into its future self-bind port"
+        );
     }
 
     #[test]
@@ -335,29 +504,37 @@ mod tests {
     /// The private port must be reachable where the replica lives and nowhere else — the
     /// wildcard bind is unavoidable, so pf is what bounds it.
     #[test]
-    fn a_private_port_is_confined_to_the_overlay_and_loopback() {
+    fn a_private_port_is_confined_to_its_replica_in_both_families() {
         let mut m = BTreeMap::new();
         let mut a = Assignment::default();
         a.moved.insert(8080, 20000);
         m.insert("web-1".to_string(), ("100.64.5.7".to_string(), a));
-        let rules = confine_rules(&m, "100.64.0.0/10");
-        assert!(rules.contains("table <fleetlisten> const { 100.64.0.0/10, 127.0.0.0/8 }"));
-        assert!(rules
-            .contains("block drop in quick inet proto tcp from any to ! <fleetlisten> port 20000"));
-        assert!(rules.contains("proto udp"), "UDP services exist too");
+        let rules = confine_rules(&m);
+        for direction in ["out quick on lo0", "in quick"] {
+            for proto in ["tcp", "udp"] {
+                assert!(rules.contains(&format!(
+                    "block drop {direction} inet proto {proto} from any to ! 100.64.5.7 port 20000"
+                )));
+                assert!(rules.contains(&format!(
+                    "block drop {direction} inet6 proto {proto} from any to any port 20000"
+                )));
+            }
+        }
+        assert!(!rules.contains("127.0.0.0/8"));
+        assert!(!rules.contains("100.64.0.0/10"));
     }
 
     /// Nothing in `self` mode means nothing to confine — and, importantly, no table
     /// declaration left in a ruleset that has no use for it.
     #[test]
     fn nothing_private_means_no_confinement_rules() {
-        assert_eq!(confine_rules(&BTreeMap::new(), "100.64.0.0/10"), "");
+        assert_eq!(confine_rules(&BTreeMap::new()), "");
         let mut m = BTreeMap::new();
         m.insert(
             "web".to_string(),
             ("100.64.5.3".to_string(), Assignment::default()),
         );
-        assert_eq!(confine_rules(&m, "100.64.0.0/10"), "");
+        assert_eq!(confine_rules(&m), "");
     }
 
     /// One rule per port, not one per replica: two replicas that were given different private
@@ -373,23 +550,13 @@ mod tests {
             a.moved.insert(8080 + i as u16, *port);
             m.insert(name.to_string(), (ip.to_string(), a));
         }
-        let rules = confine_rules(&m, "100.64.0.0/10");
+        let rules = confine_rules(&m);
         assert_eq!(
             rules.matches("port 20000").count(),
-            2,
-            "tcp + udp, once each"
+            8,
+            "TCP/UDP, inbound/local outbound, IPv4/IPv6"
         );
-        assert_eq!(rules.matches("port 20001").count(), 2);
-        assert_eq!(
-            rules.matches("table <fleetlisten>").count(),
-            1,
-            "the table is declared exactly once, however many ports use it"
-        );
-        assert_eq!(
-            rules.matches("! <fleetlisten>").count(),
-            4,
-            "and referenced by every rule: two ports, two protocols"
-        );
+        assert_eq!(rules.matches("port 20001").count(), 8);
     }
 
     #[test]

@@ -88,6 +88,30 @@ fn is_alive_at(root: &std::path::Path, name: &str) -> bool {
 
 #[async_trait]
 impl Runtime for KegRuntime {
+    async fn listen_assignments(&self) -> BTreeMap<String, crate::listenport::Assignment> {
+        tokio::task::spawn_blocking(|| {
+            keg::instance::list()
+                .into_iter()
+                .filter(|i| app_of(&i.name).is_some() && i.opts.listen_self)
+                .map(|i| {
+                    (
+                        i.name,
+                        crate::listenport::Assignment {
+                            moved: i
+                                .opts
+                                .listen_ports
+                                .unwrap_or_default()
+                                .into_iter()
+                                .collect(),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn usage(&self) -> BTreeMap<String, SandboxUsage> {
         let root = dsbx_state_root();
         let targets: Vec<Target> = keg::instance::list()

@@ -135,6 +135,7 @@ extern "C" {
     ) -> c_int;
     fn getsockname(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int;
     fn dup2(from: c_int, to: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn connectx(
         fd: c_int,
         endpoints: *const sa_endpoints,
@@ -163,6 +164,10 @@ const SOL_SOCKET: c_int = 0xffff;
 const SO_TYPE: c_int = 0x1008;
 const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
+const F_GETFD: c_int = 1;
+const F_SETFD: c_int = 2;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
 
 /// `SO_TYPE` of `fd`, or -1. Decides which pre-bound socket answers for a port: a launcher
 /// takes each port in both types, and handing a datagram socket to a listener (or the
@@ -315,7 +320,18 @@ pub unsafe extern "C" fn dsbx_bind(fd: c_int, addr: *const sockaddr, len: sockle
     let port = requested_port(addr, len);
     if port != 0 {
         let pre = prebound_fd(port, sock_type(fd));
-        if pre >= 0 && dup2(pre, fd) == fd {
+        if pre >= 0 {
+            // Event loops commonly configure nonblocking I/O before bind. dup2 replaces
+            // the open file description and clears close-on-exec, so preserve both sets
+            // of flags instead of silently turning the next accept into a blocking call.
+            let status = fcntl(fd, F_GETFL);
+            let descriptor = fcntl(fd, F_GETFD);
+            if status < 0 || descriptor < 0 || dup2(pre, fd) != fd {
+                return -1;
+            }
+            if fcntl(fd, F_SETFL, status) < 0 || fcntl(fd, F_SETFD, descriptor) < 0 {
+                return -1;
+            }
             return 0;
         }
     }
@@ -475,9 +491,9 @@ unsafe fn v4_dest(addr: *const sockaddr, len: socklen_t) -> Option<u32> {
     }
 }
 
-/// Has the app already chosen a source address? Only a socket left entirely alone —
-/// wildcard address *and* no port — is pinned; anything the app bound itself is its own
-/// decision and is honoured.
+/// Has the app chosen a source address? UDP acquires an ephemeral port on its first send
+/// without choosing an address. Keep pinning each datagram while that address is wildcard.
+/// For a stream, an explicit port still means the caller has selected its source endpoint.
 unsafe fn unbound(fd: c_int) -> bool {
     let mut ss = [0u8; 128]; // sockaddr_storage
     let mut len = ss.len() as socklen_t;
@@ -485,14 +501,15 @@ unsafe fn unbound(fd: c_int) -> bool {
         return false;
     }
     let sa = ss.as_ptr() as *const sockaddr;
+    let datagram = sock_type(fd) == SOCK_DGRAM;
     match (*sa).sa_family {
         AF_INET if len as usize >= core::mem::size_of::<sockaddr_in>() => {
             let s = &*(ss.as_ptr() as *const sockaddr_in);
-            s.sin_port == 0 && s.sin_addr.s_addr == 0
+            (datagram || s.sin_port == 0) && s.sin_addr.s_addr == 0
         }
         AF_INET6 if len as usize >= core::mem::size_of::<sockaddr_in6>() => {
             let s = &*(ss.as_ptr() as *const sockaddr_in6);
-            s.sin6_port == 0 && is_v6_wildcard(&s.sin6_addr)
+            (datagram || s.sin6_port == 0) && is_v6_wildcard(&s.sin6_addr)
         }
         _ => false,
     }
