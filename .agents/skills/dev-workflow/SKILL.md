@@ -25,6 +25,12 @@ For a fast inner loop, build/test a single crate: `cargo build -p fleet-agent`, 
 `-D warnings` + `cargo test --workspace` + a small scale smoke. The tree is kept rustfmt-clean
 (standard style) — run `make fmt` before committing.
 
+CI installs the current stable Rust toolchain. When a lint fails only in CI, read the
+`rustc` version from the job log and reproduce with `cargo +<version> clippy` (install it
+with `rustup toolchain install <version> --profile minimal --component clippy --component rustfmt`).
+If a dependency's trait fixes the error type, keep any `result_large_err` allowance local
+to the adapter that returns it and explain the trait constraint.
+
 ## Before you finish a change
 
 1. `cargo test --workspace` green, `cargo clippy --workspace --all-targets -- -D warnings` clean, and `make fmt` applied.

@@ -39,6 +39,8 @@ pub struct PeerClient {
 impl PeerClient {
     /// POST a request to `/raft/<path>`; the peer replies with a JSON-encoded
     /// `Result<Resp, RaftError>` which we map back into openraft's RPCError shape.
+    // RaftNetwork requires this unboxed error type; callers return it directly.
+    #[allow(clippy::result_large_err)]
     async fn call<Req, Resp, E>(&self, path: &str, req: Req) -> Result<Resp, RpcErr<E>>
     where
         Req: Serialize + Send + 'static,
