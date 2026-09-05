@@ -115,6 +115,46 @@ pub struct Resources {
 
 /// An App: the unit of work. Its own Service by default (name in cluster DNS).
 ///
+/// How a replica comes by the sockets it listens on.
+///
+/// Every replica is reachable at `<its address>:<the port it published>` either way; this is
+/// about what happens underneath.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ListenMode {
+    /// The agent binds the published ports on the replica's own address and hands the
+    /// sockets to it; the replica may not bind anything at all.
+    ///
+    /// The default, and the stronger of the two — a workload that never binds cannot bind a
+    /// neighbour's address. It does require the bind interposer to reach the process.
+    #[default]
+    Handover,
+    /// The replica binds for itself, on a private port the agent allocates for it and tells
+    /// it about (`PORT`, `FLEET_PORT_<published>`); its published port is redirected there.
+    /// It may bind that port and nothing else.
+    ///
+    /// For a workload the interposer cannot reach and which therefore cannot listen at all
+    /// under `handover` — macOS strips `DYLD_INSERT_LIBRARIES` from the binaries it protects,
+    /// and from everything they go on to run, so an App whose entrypoint is a system shell is
+    /// in this position however it was built.
+    ///
+    /// The cost, worth knowing before choosing it: the profile can restrict which *port* the
+    /// replica binds but not which *address*, so it binds the wildcard. pf confines that
+    /// private port to the replica's own IPv4 address, including for local callers; IPv6
+    /// access is blocked. The replica holds the port number against the whole machine, and the
+    /// confinement is a firewall rule rather than something the kernel refuses outright the
+    /// way it refuses a bind under `handover`. It cannot reach a neighbour's traffic: that is
+    /// a different port, and not one it is allowed to bind.
+    #[serde(rename = "self")]
+    SelfBind,
+}
+
+impl ListenMode {
+    pub fn is_default(&self) -> bool {
+        *self == ListenMode::Handover
+    }
+}
+
 /// Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence,
 /// and the App would run without the setting its author believed they had asked for
 /// (a missed `max_unavailable` costs a rollout budget; a missed volume setting can
@@ -131,6 +171,10 @@ pub struct AppSpec {
     pub networks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
+    /// How this App's replicas come by their listening sockets. See [`ListenMode`]. Set it
+    /// only for a workload that cannot receive the handover — the default is stronger.
+    #[serde(default, skip_serializing_if = "ListenMode::is_default")]
+    pub listen_mode: ListenMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
     /// Node label selector; empty = schedule anywhere. Placement *strategy* is not an App
@@ -565,16 +609,56 @@ pub struct IngressSpec {
     pub service: String,
 }
 
-/// A NetworkPolicy: which Apps may reach `target`. A target named by any policy is
-/// default-deny inbound — only the `allow_from` Apps' sandboxes may connect. Apps
-/// with no policy stay open (default allow).
+/// A NetworkPolicy: who may reach `target`, and who `target` may reach. Both directions
+/// cover **TCP and UDP**. Apps with no policy stay open (default allow).
+///
+/// The two lists are independent, and each one's *presence* is what switches its direction
+/// to default-deny:
+///
+///   * `allow_from` — only these Apps' sandboxes may open a connection to the target.
+///   * `allow_to` — the target may only open connections to these Apps, **within the
+///     cluster**. Egress to anything outside the overlay range (the internet, a database
+///     on the corporate network) is untouched; what a sandbox may reach off-cluster is a
+///     `dsbx` question (`allow_network` / `network_ports`), not an orchestration one.
+///     Scoping it this way is also what stops an egress policy from quietly breaking image
+///     pulls and DNS.
+///
+/// A policy naming **neither** list denies all inbound — the lock-down idiom that a bare
+/// `target:` has always meant. Spelling that rule out because it is the one place the
+/// "presence switches the direction on" reading needs a tie-breaker.
+///
+/// A port published by an `Ingress` stays reachable regardless: exposing a port to the
+/// outside world is itself a grant, and a policy that silently took an App off its own
+/// Ingress would be a trap. Every other port of the App stays behind the deny.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct NetworkPolicySpec {
     /// The App this policy protects.
     pub target: String,
-    /// Apps allowed to reach the target (empty = deny all inbound to the target).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allow_from: Vec<String>,
+    /// Apps allowed to reach the target. Present (even empty) = default-deny inbound;
+    /// empty specifically = deny all inbound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_from: Option<Vec<String>>,
+    /// Apps the target may reach inside the cluster. Present (even empty) = default-deny
+    /// cluster egress; empty specifically = the target may not open a connection to any
+    /// sandbox at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_to: Option<Vec<String>>,
+}
+
+impl NetworkPolicySpec {
+    /// Does this policy restrict who may reach the target?
+    ///
+    /// True when `allow_from` is given, **and** for a policy that names neither list — a
+    /// bare `target:` has always meant "deny all inbound", and reading it as "restrict
+    /// nothing" would silently open an App that an operator locked down.
+    pub fn restricts_inbound(&self) -> bool {
+        self.allow_from.is_some() || self.allow_to.is_none()
+    }
+
+    /// The inbound allow-list (empty when the policy denies everything inbound).
+    pub fn inbound(&self) -> &[String] {
+        self.allow_from.as_deref().unwrap_or(&[])
+    }
 }
 
 impl Resources {
@@ -723,6 +807,18 @@ pub struct AppStatus {
     /// App is how placement stays off the object count — there is no per-sandbox object.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placement: BTreeMap<String, String>,
+    /// replica name -> the sandbox's overlay IP, as its node reported it.
+    ///
+    /// Injected on read from in-memory liveness and **never stored**, like `usage`. This is
+    /// the App's *identity on the network*, and it is published because policy needs it:
+    /// `NetworkPolicy` compiles to firewall rules between addresses, and deriving those
+    /// addresses from Service endpoints instead — the obvious shortcut, since Services
+    /// already carry them — quietly makes policy mean something else. Endpoints exist only
+    /// for Apps that publish `ports`, and they are gated on readiness, so an App with no
+    /// ports could be named in a policy and silently match nothing, and a source App whose
+    /// replicas went briefly unready would lose its grants mid-flight.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub addresses: BTreeMap<String, String>,
     /// replica name -> what that sandbox is measured to be consuming right now.
     ///
     /// Injected on read from in-memory liveness and **never stored**, exactly like a

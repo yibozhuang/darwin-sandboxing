@@ -5,9 +5,6 @@ Open follow-ups. Architecture is in [design.md](design.md); the networking model
 
 ## Open
 
-- **Overlay hardening.** Opt-in WireGuard encryption + tunnel demand-peering; a cross-node
-  throughput benchmark (needs two hosts); `NetworkPolicy` for UDP/egress; IPv6 in the bind
-  interposer.
 - **Volumes v2 — standalone consumption + more types.** v1 (shipped) covers App-derived
   `Volume` objects (namespaced on-disk layout, `<app>.<volume>` object names),
   `reclaim: delete|retain` with node-authoritative retain, `Released` + rebind, and the
@@ -17,7 +14,6 @@ Open follow-ups. Architecture is in [design.md](design.md); the networking model
   operator-managed path, e.g. a shared read-only model cache; fleet never deletes its
   data), and scheduler **volume affinity** (replicas follow a pinned local volume's node).
 - **Autoscaling.** Scale an App's replicas on a metric (e.g. CPU) — not started.
-
 ## Decided against
 
 - **Single-binary node runtime ("don't shell out to dsbx").** The agent spawns dsbx via

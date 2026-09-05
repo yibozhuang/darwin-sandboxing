@@ -486,11 +486,7 @@ export interface components {
             /** Format: uint */
             total: number;
         };
-        /**
-         * @description An App: the unit of work. Its own Service by default (name in cluster DNS).
-         *
-         *     Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence, and the App would run without the setting its author believed they had asked for (a missed `max_unavailable` costs a rollout budget; a missed volume setting can cost data). Admission parses this type, so the author sees the bad key by name.
-         */
+        /** @description Unknown keys are an ERROR: a mistyped field would otherwise be dropped in silence, and the App would run without the setting its author believed they had asked for (a missed `max_unavailable` costs a rollout budget; a missed volume setting can cost data). Admission parses this type, so the author sees the bad key by name. */
         AppSpec: {
             /** @description Where this App's replicas sit relative to **other Apps** — co-locate with them, or stay off the nodes they run on. Like `placement`, this constrains *eligibility*, not strategy. */
             affinity?: components["schemas"]["AppAffinity"];
@@ -505,6 +501,8 @@ export interface components {
             /** @description Readiness/liveness probe: the agent checks each replica, gates its Service endpoint on readiness, and restarts a replica that fails repeatedly. */
             health?: components["schemas"]["Probe"];
             image: string;
+            /** @description How this App's replicas come by their listening sockets. See [`ListenMode`]. Set it only for a workload that cannot receive the handover — the default is stronger. */
+            listen_mode?: components["schemas"]["ListenMode"];
             /**
              * Format: uint32
              * @description Rolling-update headroom: how many **extra** replicas may run while a roll is in progress (default 0). With `max_surge: 1, max_unavailable: 0` the replacement is placed and ready *before* an outdated replica is taken down, so serving capacity never dips below `replicas` — at the cost of one replica's resources for the roll.
@@ -544,6 +542,14 @@ export interface components {
          *     `replicas` is desired, `scheduledReplicas` is what the scheduler placed, and `readyReplicas` is what the agents actually report running and passing their health check. The last two differ whenever a replica is placed but cannot start (bad image, crash loop) — which is exactly the case an operator needs to see.
          */
         AppStatus: {
+            /**
+             * @description replica name -> the sandbox's overlay IP, as its node reported it.
+             *
+             *     Injected on read from in-memory liveness and **never stored**, like `usage`. This is the App's *identity on the network*, and it is published because policy needs it: `NetworkPolicy` compiles to firewall rules between addresses, and deriving those addresses from Service endpoints instead — the obvious shortcut, since Services already carry them — quietly makes policy mean something else. Endpoints exist only for Apps that publish `ports`, and they are gated on readiness, so an App with no ports could be named in a policy and silently match nothing, and a source App whose replicas went briefly unready would lose its grants mid-flight.
+             */
+            addresses?: {
+                [key: string]: string;
+            };
             /** @description replica name (`<app>-<index>`) -> node it is placed on. One compact map per App is how placement stays off the object count — there is no per-sandbox object. */
             placement?: {
                 [key: string]: string;
@@ -633,6 +639,14 @@ export interface components {
              */
             resource_version: number;
         };
+        /**
+         * @description An App: the unit of work. Its own Service by default (name in cluster DNS).
+         *
+         *     How a replica comes by the sockets it listens on.
+         *
+         *     Every replica is reachable at `<its address>:<the port it published>` either way; this is about what happens underneath.
+         */
+        ListenMode: "handover" | "self";
         /** @description Common header on every resource. `resource_version` is the cluster-global monotonic revision (the Raft log index in production) used for watches and optimistic concurrency; the system sets `uid`/`resource_version`/timestamps. */
         Metadata: {
             annotations?: {
@@ -655,10 +669,22 @@ export interface components {
             resource_version: number;
             uid?: string | null;
         };
-        /** @description A NetworkPolicy: which Apps may reach `target`. A target named by any policy is default-deny inbound — only the `allow_from` Apps' sandboxes may connect. Apps with no policy stay open (default allow). */
+        /**
+         * @description A NetworkPolicy: who may reach `target`, and who `target` may reach. Both directions cover **TCP and UDP**. Apps with no policy stay open (default allow).
+         *
+         *     The two lists are independent, and each one's *presence* is what switches its direction to default-deny:
+         *
+         *     * `allow_from` — only these Apps' sandboxes may open a connection to the target. * `allow_to` — the target may only open connections to these Apps, **within the cluster**. Egress to anything outside the overlay range (the internet, a database on the corporate network) is untouched; what a sandbox may reach off-cluster is a `dsbx` question (`allow_network` / `network_ports`), not an orchestration one. Scoping it this way is also what stops an egress policy from quietly breaking image pulls and DNS.
+         *
+         *     A policy naming **neither** list denies all inbound — the lock-down idiom that a bare `target:` has always meant. Spelling that rule out because it is the one place the "presence switches the direction on" reading needs a tie-breaker.
+         *
+         *     A port published by an `Ingress` stays reachable regardless: exposing a port to the outside world is itself a grant, and a policy that silently took an App off its own Ingress would be a trap. Every other port of the App stays behind the deny.
+         */
         NetworkPolicySpec: {
-            /** @description Apps allowed to reach the target (empty = deny all inbound to the target). */
-            allow_from?: string[];
+            /** @description Apps allowed to reach the target. Present (even empty) = default-deny inbound; empty specifically = deny all inbound. */
+            allow_from?: string[] | null;
+            /** @description Apps the target may reach inside the cluster. Present (even empty) = default-deny cluster egress; empty specifically = the target may not open a connection to any sandbox at all. */
+            allow_to?: string[] | null;
             /** @description The App this policy protects. */
             target: string;
         };

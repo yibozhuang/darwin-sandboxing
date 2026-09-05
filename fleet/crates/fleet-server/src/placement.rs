@@ -190,7 +190,8 @@ pub trait Scorer: Send + Sync {
 struct FitsResources;
 impl Filter for FitsResources {
     fn feasible(&self, replica: &Replica, node: &NodeInfo) -> bool {
-        node.used.cpu + replica.req.cpu <= node.cap.cpu
+        node.replicas < crate::subnet::SANDBOX_CAPACITY
+            && node.used.cpu + replica.req.cpu <= node.cap.cpu
             && node.used.mem.saturating_add(replica.req.mem) <= node.cap.mem
     }
 }
@@ -470,6 +471,20 @@ mod tests {
             .profile(1.0)
             .pick(&replica("x", 1.0, &empty), &ns)
             .is_none());
+    }
+
+    #[test]
+    fn address_capacity_limits_even_zero_resource_replicas() {
+        let empty = BTreeMap::new();
+        let profile = SchedulerConfig::default().profile(0.0);
+        let mut ns = cpu_nodes(&[("node-a", 10.0)]);
+        for _ in 0..crate::subnet::SANDBOX_CAPACITY {
+            assert_eq!(profile.pick(&replica("web", 0.0, &empty), &ns), Some(0));
+            ns[0].place("web", Load::default());
+        }
+        assert_eq!(profile.pick(&replica("web", 0.0, &empty), &ns), None);
+        ns[0].unplace("web", Load::default());
+        assert_eq!(profile.pick(&replica("web", 0.0, &empty), &ns), Some(0));
     }
 
     #[test]

@@ -631,7 +631,15 @@ fn main() -> Result<()> {
                 strict,
                 show_procs,
                 restart,
+                // `keg run` keeps the invoking user; per-sandbox uids are an orchestrator
+                // concern, and nothing here hands out the addresses one would be derived from.
                 uid: None,
+                gid: None,
+                // Unmanaged: reserving ports only means something once each sandbox has its
+                // own address. Here they share the host's, so declaring this managed would
+                // deny every bind and stop the service from listening at all.
+                listen_ports: None,
+                listen_self: false,
             };
             if detach {
                 let nm = name.unwrap_or_else(short_id);

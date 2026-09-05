@@ -413,4 +413,7 @@ spec: { port: 9090, service: api }
 kind: NetworkPolicy
 metadata: { name: api-lock }
 spec: { target: api, allow_from: [web] }        # only 'web' may reach 'api'
+# spec: { target: api, allow_to: [db] }         # ...and 'api' may only call 'db' in-cluster
+#   allow_from / allow_to each cover TCP + UDP; each is default-deny when present.
+#   allow_to is scoped to the cluster — egress to the internet is untouched.
 ```

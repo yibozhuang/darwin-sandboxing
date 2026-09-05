@@ -53,6 +53,87 @@ pub fn should_restart(policy: Option<&str>, exit_code: i32, restarts: u32) -> bo
     }
 }
 
+/// A port the sandbox may listen on.
+///
+/// Two numbers that are usually the same: the port the process asks for, and the port its
+/// socket is bound to. They come apart when the launcher had to place the socket somewhere
+/// other than where callers reach it — a port already held by a co-located neighbour, say.
+/// The process is unaffected either way: it asks for the port it expects and is handed a
+/// socket.
+///
+/// Written as a bare number in a policy file (`listen_ports = [8080]`) or, when the two
+/// differ, as `{ port = 8080, bind = 20000 }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ListenPort {
+    /// Reached and bound on the same port.
+    Same(u16),
+    /// Reached on `port`, bound on `bind`.
+    Mapped { port: u16, bind: u16 },
+}
+
+impl ListenPort {
+    /// The port the process asks for, and that callers use to reach it.
+    pub fn port(&self) -> u16 {
+        match self {
+            ListenPort::Same(p) => *p,
+            ListenPort::Mapped { port, .. } => *port,
+        }
+    }
+
+    /// The port the socket is actually bound to.
+    pub fn bind(&self) -> u16 {
+        match self {
+            ListenPort::Same(p) => *p,
+            ListenPort::Mapped { bind, .. } => *bind,
+        }
+    }
+}
+
+impl From<u16> for ListenPort {
+    fn from(p: u16) -> Self {
+        ListenPort::Same(p)
+    }
+}
+
+/// How a sandbox comes by its listening sockets.
+///
+/// Both forms deny the process every bind it was not granted; they differ in whether it
+/// performs one at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ListenMode {
+    /// dsbx binds each port on the sandbox's own address before applying the profile and
+    /// hands the descriptor over; the profile then denies **every** IP bind. The process
+    /// never binds, so it cannot choose an address — not its own, and not a neighbour's.
+    ///
+    /// The default, and the stronger of the two. Its one requirement is that something in
+    /// the process actually takes the descriptor, which is what the injected interposer does.
+    #[default]
+    Handover,
+    /// The process binds for itself, and the profile allows **only** the ports listed —
+    /// nothing else, on any address.
+    ///
+    /// For a workload the interposer cannot reach, which under [`Handover`](Self::Handover)
+    /// cannot listen at all: macOS strips `DYLD_INSERT_LIBRARIES` from a binary carrying the
+    /// `restricted` flag and the stripped environment is inherited by everything it execs, so
+    /// nothing in that process tree can receive a handover and its own bind is refused.
+    ///
+    /// What it costs, stated plainly: the process may bind its port on **any** address,
+    /// including the wildcard, because Seatbelt can filter a bind by port but not by address
+    /// (its `local ip` host filter takes only `*` or `localhost`, and `localhost` means any
+    /// address the machine holds). It therefore cannot take a *neighbour's* port — that is a
+    /// different number, and not on its list — but it is reachable on its own port at every
+    /// address the machine has. That is only safe where the launcher hands each sandbox a
+    /// port no one else on the machine uses, and it is the launcher's job to ensure it.
+    ///
+    /// dsbx does not pre-bind in this mode: a reservation on the sandbox's own address would
+    /// win delivery over the process's own wildcard bind (most-specific match), and the
+    /// traffic would arrive at a socket nobody is reading.
+    #[serde(rename = "self")]
+    SelfBind,
+}
+
 /// Isolation = the restricted view the process gets. Enforced by Seatbelt
 /// (sandbox_init) plus optional UID drop and chroot. All require root to set up.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -77,8 +158,19 @@ pub struct Isolation {
     #[serde(default)]
     pub deny_read: Vec<PathBuf>,
     /// Give the process a private TMPDIR (a fresh dir, writes auto-allowed there).
-    /// Since host writes are deny-by-default, the sandbox can't write to the host
-    /// /tmp or another sandbox's temp — they can't see/collide on temp files.
+    ///
+    /// Writes are the guarantee: host writes are deny-by-default, so a sandbox cannot write
+    /// to the host `/tmp` or to another sandbox's temp, and two of them can never collide on
+    /// a temp file.
+    ///
+    /// **Reading another sandbox's temp is a different question, and the answer depends on
+    /// the launcher.** With an allowed set declared (`--allow-ro`/`--allow-rw`) everything
+    /// outside it is denied, so it is unreadable — measured. Without one, reads are open by
+    /// design and a co-located sandbox running as the same uid can read it, private dir or
+    /// not. A per-sandbox `uid` closes it independently, since the directory is `0700` and
+    /// owned by that uid. So: private_tmp prevents collision always, and prevents *snooping*
+    /// only where the launcher confines reads or drops privileges — do not read it as a
+    /// confidentiality boundary on its own.
     #[serde(default)]
     pub private_tmp: bool,
     /// Allow outbound network. Default: denied.
@@ -88,6 +180,41 @@ pub struct Isolation {
     /// `allow_network` is false, network is denied except these ports (+ DNS).
     #[serde(default)]
     pub network_ports: Vec<u16>,
+    /// Ports this sandbox may listen on — and, by being present at all, the statement that
+    /// the launcher is managing this sandbox's listening.
+    ///
+    /// * `None` — unmanaged. The process binds for itself, as it always has.
+    /// * `Some(ports)` — dsbx binds each port on the sandbox's own address (`DSBX_BIND_IP`)
+    ///   *before* the profile is applied and hands the socket to the process, and the
+    ///   profile then denies **every** IP bind. `Some([])` is meaningful: listens on
+    ///   nothing, binds nothing.
+    ///
+    /// This is what makes the listening address **enforced** rather than cooperative. The
+    /// process never performs a bind, so it cannot choose an address — not its own, and not
+    /// a co-located neighbour's. Seatbelt cannot filter a bind by address (its `local ip`
+    /// filter takes only `*` or `localhost`, and `localhost` means *any* address the machine
+    /// holds — measured), so taking the operation away entirely is the only enforcement
+    /// there is.
+    ///
+    /// Requires `DSBX_BIND_IP` in `env`: with no address of its own there is nothing to
+    /// pre-bind to, and the sandbox would be left unable to listen at all.
+    ///
+    /// Unix sockets are exempt — a bound one is a filesystem object, already confined by
+    /// the write rules. Outbound connections remain available, but UDP socket sharing is
+    /// denied so a connected claim cannot steal an existing wildcard listener's traffic.
+    /// The interposer pins a source with `connectx`/`IP_PKTINFO`, neither of which binds.
+    ///
+    /// An entry is normally just a port number. It may instead name two: the port callers
+    /// reach the sandbox on, and the port its socket is actually bound to. They differ when
+    /// the launcher had to move a sandbox off a port a co-located neighbour already held —
+    /// the process is still handed a socket when it asks for the port it expects, so nothing
+    /// about the workload has to know, while the socket underneath sits somewhere free.
+    #[serde(default)]
+    pub listen_ports: Option<Vec<ListenPort>>,
+    /// How the process comes by those sockets. Ignored when `listen_ports` is `None` — there
+    /// is nothing being managed to have a mode.
+    #[serde(default)]
+    pub listen_mode: ListenMode,
     /// Allow exec of other binaries. Default: denied.
     #[serde(default)]
     pub allow_exec: bool,

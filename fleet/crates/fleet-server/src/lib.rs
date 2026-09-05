@@ -782,6 +782,9 @@ const COMPUTED_STATUS: &[(&str, &str)] = &[
     ("Node", "sandbox_count"),
     // The same measurement resolved per replica.
     ("App", "usage"),
+    // Where each replica actually is on the network. Policy is compiled from it, so a
+    // client-supplied value would be a client choosing its own firewall rules.
+    ("App", "addresses"),
 ];
 
 /// Drop client-supplied values for [`COMPUTED_STATUS`] before a write reaches the store.
@@ -889,17 +892,40 @@ fn with_liveness(mut o: Object, live: &liveness::View<'_>) -> Object {
     // Without it a busy node is a dead end: you can see the machine is at 90% and not
     // which of the replicas on it is responsible.
     if o.kind == "App" {
-        let placement = o.status.get("placement").and_then(|p| p.as_object());
-        let usage: serde_json::Map<String, serde_json::Value> = placement
-            .into_iter()
-            .flatten()
-            .filter_map(|(replica, node)| {
-                let u = live.sandbox_usage(node.as_str()?, replica)?;
-                Some((replica.clone(), serde_json::json!(u)))
-            })
-            .collect();
+        // Both maps are resolved from the SAME placement before anything is written back,
+        // so the borrow ends before the injection begins.
+        let (usage, addresses) = {
+            let placement = o.status.get("placement").and_then(|p| p.as_object());
+            let pairs: Vec<(&String, &str)> = placement
+                .into_iter()
+                .flatten()
+                .filter_map(|(replica, node)| Some((replica, node.as_str()?)))
+                .collect();
+            let usage: serde_json::Map<String, serde_json::Value> = pairs
+                .iter()
+                .filter_map(|(replica, node)| {
+                    let u = live.sandbox_usage(node, replica)?;
+                    Some(((*replica).clone(), serde_json::json!(u)))
+                })
+                .collect();
+            // Each replica's overlay IP, from the same heartbeats. An agent compiles
+            // network policy from this rather than from Service endpoints, so a policy
+            // covers Apps that publish no ports and doesn't lapse while a replica is
+            // briefly unready.
+            let addresses: serde_json::Map<String, serde_json::Value> = pairs
+                .iter()
+                .filter_map(|(replica, node)| {
+                    let ip = live.sandbox_ip(node, replica)?;
+                    Some(((*replica).clone(), serde_json::json!(ip)))
+                })
+                .collect();
+            (usage, addresses)
+        };
         if !usage.is_empty() {
             o.status["usage"] = serde_json::Value::Object(usage);
+        }
+        if !addresses.is_empty() {
+            o.status["addresses"] = serde_json::Value::Object(addresses);
         }
     }
     o
@@ -2322,6 +2348,63 @@ mod tests {
             serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["items"].as_array().unwrap().len(), 1);
         assert!(body.get("continue").is_none());
+    }
+
+    /// An App's replicas' addresses are published from liveness, and that is what network
+    /// policy is compiled from.
+    ///
+    /// The tempting source is Service endpoints, which already carry addresses — but they
+    /// exist only for Apps that publish `ports` and are gated on readiness. A policy built
+    /// on them silently covers nothing for a portless App, and lapses for a source App
+    /// whose replicas blink. Pinning the behaviour here because the shortcut is the kind
+    /// that looks equivalent right up until a firewall rule quietly stops applying.
+    #[tokio::test]
+    async fn app_addresses_come_from_liveness_not_service_endpoints() {
+        let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let live = crate::liveness::Liveness::default();
+        store.create(Object::new("Node", "node-a")).await.unwrap();
+        // A worker with NO ports — so it has no Service and no endpoints, ever.
+        let mut app = Object::new("App", "worker");
+        app.spec = serde_json::json!({ "image": "w:1", "replicas": 2 });
+        app.status = serde_json::json!({
+            "placement": { "worker-0": "node-a", "worker-1": "node-a" },
+        });
+        store.create(app).await.unwrap();
+
+        // The node reports where its sandboxes are — and reports NEITHER as ready.
+        live.record_report(
+            "node-a",
+            crate::liveness::Report {
+                sandbox_count: 2,
+                sandbox_ips: [
+                    ("worker-0".to_string(), "100.64.0.2".to_string()),
+                    ("worker-1".to_string(), "100.64.0.3".to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+
+        let res = router_with(store.clone(), live)
+            .oneshot(
+                Request::get("/api/v1/apps/default/worker")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let addrs = &body["status"]["addresses"];
+        assert_eq!(addrs["worker-0"], "100.64.0.2");
+        assert_eq!(
+            addrs["worker-1"], "100.64.0.3",
+            "an App with no ports, and no ready replica, still has addresses to police"
+        );
+
+        // …and it is never stored, like every other live-injected field.
+        let stored = store.get("App", "default", "worker").await.unwrap();
+        assert!(stored.status.get("addresses").is_none());
     }
 
     /// The rollout signal over the WIRE: an agent POSTs which of its replicas are on the

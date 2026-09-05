@@ -22,10 +22,37 @@ pub fn locate_dsbx() -> PathBuf {
     PathBuf::from("dsbx")
 }
 
+/// The group every sandbox shares, so a *shared* resource stays shared even when each
+/// sandbox has its own uid. Unique uid = a distinct identity to police; common gid = the
+/// asset cache below is still writable by all of them.
+pub const SANDBOX_GID: u32 = 21000;
+
 /// Persistent on-host weights cache, shared across runs (kept out of the image).
+///
+/// As root this is a **system** path, not one under `$HOME`. Root's home is `/var/root`,
+/// mode `0750`, which a sandbox running as its own uid cannot even traverse — so a cache
+/// there would be unreachable, and a large-asset workload would re-download its weights on
+/// every start (or simply fail). See [`ensure_model_cache`] for the ownership.
 pub fn model_cache() -> PathBuf {
+    if crate::network::is_root() {
+        return PathBuf::from("/var/db/dsbx/models");
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".cache").join("dsbx-models")
+}
+
+/// Create the asset cache so every sandbox can write it despite each having its own uid:
+/// group [`SANDBOX_GID`], mode `2775`. The setgid bit is the load-bearing part — without it
+/// a file one sandbox creates belongs to *its* group, and the next sandbox cannot replace it.
+pub fn ensure_model_cache() -> Result<PathBuf> {
+    let dir = model_cache();
+    std::fs::create_dir_all(&dir)?;
+    if crate::network::is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::os::unix::fs::chown(&dir, Some(0), Some(SANDBOX_GID));
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2775));
+    }
+    Ok(dir)
 }
 
 /// Expand ${BUNDLE} / ${MODEL_CACHE} in the bundle's policy.toml; return the
@@ -57,7 +84,31 @@ pub struct RunOpts {
     #[serde(default)]
     pub restart: Option<String>, // auto-restart policy (detached): on-failure/always/...
     #[serde(default)]
-    pub uid: Option<u32>, // drop to this uid (isolated networks; needs root)
+    pub uid: Option<u32>, // drop to this uid (per-sandbox identity; needs root)
+    #[serde(default)]
+    pub gid: Option<u32>, // …and this gid, shared so a shared cache stays writable
+    /// `Some` = the caller manages listening: these ports are bound on the sandbox's own
+    /// address and handed to it, and every other IP bind is denied. `None` = unmanaged.
+    ///
+    /// Each entry is `(port, bind)` — the port the process asks for, and the port its socket
+    /// is actually bound to. They are the same unless the caller had to place the socket
+    /// somewhere else because a co-located sandbox already held the port; the process is
+    /// handed a socket when it asks for the port it expects either way.
+    #[serde(default)]
+    pub listen_ports: Option<Vec<(u16, u16)>>,
+    /// Let the process bind those ports itself, instead of being handed already-bound
+    /// sockets.
+    ///
+    /// The handover is the stronger arrangement and stays the default, but it only reaches a
+    /// process the bind interposer can be injected into — and macOS strips the injection from
+    /// binaries it protects, for their whole process tree. A workload entered through one
+    /// cannot listen at all otherwise.
+    ///
+    /// The profile still permits nothing but the listed ports. It cannot restrict which
+    /// *address* they are bound on, though, so only set this where the ports handed to this
+    /// sandbox are used by nothing else on the machine.
+    #[serde(default)]
+    pub listen_self: bool,
 }
 
 fn append_arr(t: &mut toml::Table, key: &str, items: &[String]) {
@@ -109,6 +160,9 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
         if let Some(uid) = o.uid {
             t.insert("uid".into(), (uid as i64).into());
         }
+        if let Some(gid) = o.gid {
+            t.insert("gid".into(), (gid as i64).into());
+        }
         if o.network {
             t.insert("allow_network".into(), true.into());
         }
@@ -130,6 +184,35 @@ pub fn apply_opts(policy: &Path, o: &RunOpts) -> Result<()> {
                 .unwrap_or_default();
             p.extend(o.ports.iter().map(|n| toml::Value::from(*n as i64)));
             t.insert("network_ports".into(), p.into());
+        }
+        // Which ports this sandbox may listen on. Set by a caller that co-locates sandboxes
+        // on their own addresses: dsbx pre-binds these and denies every other bind, so a
+        // sandbox reaches its own ports only through the sockets handed to it and cannot
+        // take a neighbour's. Emitted even when empty — the key's *presence* is what says
+        // "managed", and an empty list legitimately means "listens on nothing".
+        if let Some(ports) = &o.listen_ports {
+            // A bare number in the ordinary case, where the socket sits on the port callers
+            // use; the two-field form only when they differ, so a policy file stays readable
+            // and an existing one keeps its meaning.
+            let p: Vec<toml::Value> = ports
+                .iter()
+                .map(|(port, bind)| {
+                    if port == bind {
+                        toml::Value::from(*port as i64)
+                    } else {
+                        let mut m = toml::map::Map::new();
+                        m.insert("port".into(), toml::Value::from(*port as i64));
+                        m.insert("bind".into(), toml::Value::from(*bind as i64));
+                        toml::Value::Table(m)
+                    }
+                })
+                .collect();
+            t.insert("listen_ports".into(), p.into());
+            // Only meaningful alongside the ports, and only worth writing when it differs
+            // from the default — a policy file that says nothing still means handover.
+            if o.listen_self {
+                t.insert("listen_mode".into(), toml::Value::from("self"));
+            }
         }
         // Writes the workload needs. These only take effect where they fall inside
         // what the run grants (see run_args) — the policy can narrow, never widen.
@@ -160,8 +243,7 @@ pub fn prepare_policy(bundle: &Path, opts: &RunOpts) -> Result<Option<PathBuf>> 
     if !bundle.join("policy.toml").exists() {
         return Ok(None);
     }
-    let cache = model_cache();
-    std::fs::create_dir_all(&cache)?;
+    let cache = ensure_model_cache()?;
     let policy = expand_policy(bundle, &cache)?;
     apply_opts(&policy, opts)?;
     Ok(Some(policy))
@@ -571,6 +653,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&layout);
+    }
+
+    /// A per-sandbox identity is only enforceable if it actually reaches the runtime: the
+    /// orchestrator's uid/gid have to land in the policy dsbx applies, or the sandbox runs
+    /// as root and every firewall rule keyed on that uid silently matches nothing.
+    #[test]
+    fn a_per_sandbox_uid_and_shared_gid_reach_the_policy() {
+        let bundle = std::env::temp_dir().join(format!("keg-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bundle);
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("policy.toml"), "command = \"/bin/true\"\n").unwrap();
+        let policy = expand_policy(&bundle, std::path::Path::new("/tmp/cache")).unwrap();
+        apply_opts(
+            &policy,
+            &RunOpts {
+                uid: Some(21007),
+                gid: Some(SANDBOX_GID),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&policy).unwrap();
+        assert!(text.contains("uid = 21007"), "uid must reach dsbx: {text}");
+        assert!(
+            text.contains(&format!("gid = {SANDBOX_GID}")),
+            "the shared gid must too, or a shared asset cache is unwritable: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&bundle);
     }
 
     #[test]

@@ -289,6 +289,11 @@ pub async fn schedule(
             // (index needed for both `infos` and `placed_on`, and we mutate infos[j])
             #[allow(clippy::needless_range_loop)]
             for j in 0..infos.len() {
+                // Replacing one victim releases exactly one address. A node already
+                // above the limit cannot accommodate this replica through preemption.
+                if infos[j].replicas > crate::subnet::SANDBOX_CAPACITY {
+                    continue;
+                }
                 // Preemption is still bound by the App's HARD constraints — a
                 // high-priority replica may only take a node it is actually eligible for,
                 // by label and by a `required` cross-App affinity alike.
@@ -366,9 +371,11 @@ pub async fn schedule(
             updated_replicas: updated,
             placement: placement.clone(),
             rolling,
-            // Per-replica usage is injected on read from liveness and never stored (the
-            // scale model); serializing the empty map keeps it out of the object.
+            // Per-replica usage and addresses are injected on read from liveness and
+            // never stored (the scale model); serializing the empty maps keeps them out
+            // of the object.
             usage: BTreeMap::new(),
+            addresses: BTreeMap::new(),
         })
         .unwrap_or_default();
         // A stateful replica that changed nodes lost its node-local volume data (the

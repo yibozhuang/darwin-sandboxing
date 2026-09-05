@@ -13,6 +13,8 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod common;
+
 fn is_root() -> bool {
     std::process::Command::new("id")
         .arg("-u")
@@ -29,24 +31,44 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
         eprintln!("skipping overlay test: not root");
         return;
     }
+    // The overlay block is one machine-wide route, shared with the sibling overlay test
+    // binaries that cargo runs concurrently.
+    let _serial = common::lock_overlay();
+    if common::overlay_route_taken() {
+        eprintln!("skipping: something already owns the overlay route (a running agent?)");
+        return;
+    }
     // Stand-in "peer node": a local UDP listener that receives the encapsulated packet.
     let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let peer_ep: SocketAddr = peer.local_addr().unwrap();
 
-    // Our overlay: utun gateway 100.64.250.1, peering 100.64.251.0/24 -> the peer.
+    // Our overlay: utun gateway 100.64.250.1, with 100.64.251.0/24 -> the peer in the
+    // directory. Peering itself is on demand, so nothing is peered until traffic flows.
     let overlay = Arc::new(fleet_agent::overlay::Overlay::new("100.64.250.1", 0).expect("overlay"));
-    let mut peers = BTreeMap::new();
-    peers.insert("100.64.251.0/24".to_string(), peer_ep);
-    overlay.set_peers(peers);
+    let _route = common::OverlayRoute(overlay.utun_name().to_string());
+    let mut nodes = BTreeMap::new();
+    nodes.insert("100.64.251.0/24".to_string(), peer_ep);
+    overlay.set_directory(nodes);
+    assert_eq!(
+        overlay.active_peers(),
+        0,
+        "a directory entry is not a peer until something sends to it"
+    );
     overlay.clone().run();
 
     // A "sandbox" sends to an IP in the remote /24 -> routed out the utun -> forwarded.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(400));
-        let s = UdpSocket::bind("0.0.0.0:0").unwrap();
-        let _ = s.send_to(b"hello-across-nodes", "100.64.251.42:7777");
-    });
+    //
+    // The socket is held open until the packet has been received, and that is load-bearing
+    // rather than tidiness: egress attributes a packet to its sender by looking up the socket
+    // that owns the source port, and a socket closed the instant after `send_to` is gone
+    // before the forwarder reads the packet. See `overlay::Attribution` — an unattributable
+    // packet is dropped by default.
+    let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    sender
+        .send_to(b"hello-across-nodes", "100.64.251.42:7777")
+        .unwrap();
 
     let mut buf = [0u8; 2048];
     let (n, _) = peer
@@ -61,9 +83,10 @@ fn egress_packet_is_forwarded_to_the_owning_peer() {
         &[100, 64, 251, 42],
         "dest 100.64.251.42 forwarded to its peer"
     );
-
-    // routes auto-remove when the utun (inside `overlay`) drops; best-effort cleanup.
-    let _ = std::process::Command::new("route")
-        .args(["-q", "delete", "-net", "100.64.0.0/10"])
-        .status();
+    // …and forwarding is exactly what created the peering.
+    assert_eq!(
+        overlay.active_peers(),
+        1,
+        "the packet promoted its destination from directory to peer"
+    );
 }

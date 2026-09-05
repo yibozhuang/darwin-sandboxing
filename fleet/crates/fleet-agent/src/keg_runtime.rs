@@ -88,6 +88,30 @@ fn is_alive_at(root: &std::path::Path, name: &str) -> bool {
 
 #[async_trait]
 impl Runtime for KegRuntime {
+    async fn listen_assignments(&self) -> BTreeMap<String, crate::listenport::Assignment> {
+        tokio::task::spawn_blocking(|| {
+            keg::instance::list()
+                .into_iter()
+                .filter(|i| app_of(&i.name).is_some() && i.opts.listen_self)
+                .map(|i| {
+                    (
+                        i.name,
+                        crate::listenport::Assignment {
+                            moved: i
+                                .opts
+                                .listen_ports
+                                .unwrap_or_default()
+                                .into_iter()
+                                .collect(),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn usage(&self) -> BTreeMap<String, SandboxUsage> {
         let root = dsbx_state_root();
         let targets: Vec<Target> = keg::instance::list()
@@ -153,9 +177,12 @@ impl Runtime for KegRuntime {
                 mounts: s.mounts.clone(),
                 mounts_ro: s.mounts_ro.clone(),
                 uid: s.uid,
+                gid: s.gid,
                 gpu: s.gpu,
                 memory: s.memory,
                 cpus: s.cpus,
+                listen_ports: s.listen_ports.clone(),
+                listen_self: s.listen_self,
                 ..Default::default()
             };
             // start() only runs for a replica that isn't already alive. Restart in place from
@@ -165,7 +192,7 @@ impl Runtime for KegRuntime {
             // still-unpacking tree), while staying correct: `resolve_digest` re-checks the
             // registry (falling back to the last-pulled digest when offline), so a re-pushed tag
             // is re-pulled and an unchanged one reused. Anything else — no record, changed
-            // image/digest, or an incomplete/pre-digest bundle — falls through to remove + create.
+            // image/digest, or an incomplete bundle — falls through to remove + create.
             match keg::instance::get(&s.name) {
                 Some(inst)
                     if inst.image == s.image
@@ -176,8 +203,8 @@ impl Runtime for KegRuntime {
                 {
                     keg::instance::restart_with(&s.name, &opts)
                 }
-                // Missing/incomplete bundle, changed digest, changed image, or a pre-digest
-                // record -> clean (re-)create, which pulls the current digest.
+                // Missing/incomplete bundle, changed digest, or changed image -> clean
+                // (re-)create, which pulls the current digest.
                 Some(_) => {
                     let _ = keg::instance::remove(&s.name, true);
                     keg::instance::create(&s.name, &s.image, &opts).map(|_| ())
@@ -201,12 +228,12 @@ impl Runtime for KegRuntime {
         tokio::task::spawn_blocking(move || {
             for i in keg::instance::list() {
                 if app_of(&i.name).is_some() && !keep.contains(&i.name) {
-                    let _ = keg::instance::remove(&i.name, true);
+                    keg::instance::remove(&i.name, true)?;
                 }
             }
+            Ok(())
         })
-        .await?;
-        Ok(())
+        .await?
     }
 
     async fn stop(&self, name: &str) -> anyhow::Result<()> {

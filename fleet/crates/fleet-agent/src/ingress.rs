@@ -1,8 +1,15 @@
 //! Ingress gateways (networking Layer 4, north-south). Each node runs a small TCP
 //! proxy per `Ingress`: it listens on the ingress port and round-robins connections
-//! across the target Service's replica endpoints (overlay IPs). An external DNS/L4-LB
-//! spreads clients across the nodes' gateways. Local endpoints need no overlay;
-//! cross-node endpoints ride it. Deliberately simple (L4 TCP passthrough).
+//! across the target Service's replica endpoints (overlay IPs), **preferring its own
+//! node's replicas** — the client already reached this machine, so handing off to a peer
+//! and waiting for the reply to come back would be a wasted encapsulated round trip. A
+//! node hosting none of them still serves, over the overlay, so an external DNS/L4-LB can
+//! treat every node's ingress port as equivalent. Deliberately simple (L4 TCP passthrough).
+//!
+//! A gateway proxies from the *agent's* process, so its connections carry the node's
+//! address rather than any App's, and a `NetworkPolicy` on the target App would deny them
+//! like any other unlisted source. So policy treats an `Ingress` as the grant it is and
+//! keeps the published port open — see `crate::netpolicy`.
 
 use fleet_api::kinds::IngressSpec;
 use fleet_api::Store;
@@ -35,12 +42,46 @@ fn service_endpoints(items: &[fleet_api::Object]) -> HashMap<String, Vec<String>
         .collect()
 }
 
-/// Round-robin pick from a backend list (pure; testable). `None` if there are none.
-fn pick_endpoint(eps: &[String], counter: usize) -> Option<&String> {
-    if eps.is_empty() {
-        None
+/// Round-robin pick from a backend list, **preferring this node's own replicas** (pure;
+/// testable). `None` if there are none at all.
+///
+/// North-south traffic has no business on the overlay: a client already reached *this*
+/// machine, and if the App runs here too, forwarding to a peer only to have the reply
+/// come back is a wasted encapsulated round trip. An external load balancer is what
+/// spreads clients across nodes; the gateway's job is to hand off locally when it can.
+///
+/// Falling back to remote endpoints rather than refusing matters — a node hosting no
+/// replica of the App still has a working gateway, which is what lets the load balancer
+/// treat every node's ingress port as equivalent.
+fn pick_endpoint<'a>(
+    eps: &'a [String],
+    counter: usize,
+    local_net: Option<&str>,
+) -> Option<&'a str> {
+    let local: Vec<&str> = match local_net {
+        Some(net) => eps
+            .iter()
+            .filter(|e| e.split(':').next().is_some_and(|ip| in_subnet(ip, net)))
+            .map(String::as_str)
+            .collect(),
+        None => Vec::new(),
+    };
+    let pool: &[&str] = if local.is_empty() {
+        return eps.get(counter % eps.len().max(1)).map(String::as_str);
     } else {
-        Some(&eps[counter % eps.len()])
+        &local
+    };
+    Some(pool[counter % pool.len()])
+}
+
+/// Is `ip` inside `net` (a `a.b.c.0/24`)? A string prefix test on the first three octets,
+/// which is all this needs and keeps the function pure.
+fn in_subnet(ip: &str, net: &str) -> bool {
+    match net.strip_suffix(".0/24") {
+        Some(base) => ip
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('.') && !rest[1..].contains('.')),
+        None => false,
     }
 }
 
@@ -70,13 +111,26 @@ fn plan_gateways(
 /// Run the ingress controller: keep the service->endpoints map fresh and reconcile a
 /// gateway per Ingress — starting new ones and **stopping** ones whose Ingress was removed
 /// or whose port/service changed (so a changed port doesn't leak the old listener).
-pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
+pub async fn run(store: Arc<dyn Store>, node: String, resync: std::time::Duration) {
     let endpoints: Endpoints = Arc::new(RwLock::new(HashMap::new()));
+    // This node's `/24`, so a gateway can tell its own replicas from a peer's. Re-read each
+    // tick rather than once: a node's subnet is assigned by the control plane and may not
+    // exist yet when the agent starts, and reading it once would leave every gateway on
+    // that node forwarding over the overlay for the rest of its life.
+    let local_net: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     // port -> (service, running gateway task)
     let mut gateways: HashMap<u16, (String, JoinHandle<()>)> = HashMap::new();
     let mut tick = tokio::time::interval(resync);
     loop {
         tick.tick().await;
+        if let Ok(n) = store.get("Node", "default", &node).await {
+            let subnet = n
+                .status
+                .get("subnet")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            *local_net.write().unwrap() = subnet;
+        }
         // Refresh service -> endpoints.
         if let Ok(list) = store.list("Service", None).await {
             *endpoints.write().unwrap() = service_endpoints(&list.items);
@@ -110,7 +164,12 @@ pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
                     h.abort(); // clear a stale/exited handle before rebinding
                 }
                 if let Some(service) = desired.get(&port) {
-                    let h = tokio::spawn(gateway(port, service.clone(), endpoints.clone()));
+                    let h = tokio::spawn(gateway(
+                        port,
+                        service.clone(),
+                        endpoints.clone(),
+                        local_net.clone(),
+                    ));
                     gateways.insert(port, (service.clone(), h));
                 }
             }
@@ -119,7 +178,12 @@ pub async fn run(store: Arc<dyn Store>, resync: std::time::Duration) {
 }
 
 /// One gateway: listen on `port`, round-robin each connection to a `service` endpoint.
-async fn gateway(port: u16, service: String, endpoints: Endpoints) {
+async fn gateway(
+    port: u16,
+    service: String,
+    endpoints: Endpoints,
+    local_net: Arc<RwLock<Option<String>>>,
+) {
     let listener = match TcpListener::bind(("0.0.0.0", port)).await {
         Ok(l) => l,
         Err(e) => {
@@ -139,7 +203,10 @@ async fn gateway(port: u16, service: String, endpoints: Endpoints) {
             .get(&service)
             .cloned()
             .unwrap_or_default();
-        let Some(target) = pick_endpoint(&eps, rr.fetch_add(1, Ordering::Relaxed)).cloned() else {
+        let net = local_net.read().unwrap().clone();
+        let Some(target) = pick_endpoint(&eps, rr.fetch_add(1, Ordering::Relaxed), net.as_deref())
+            .map(String::from)
+        else {
             continue; // no backends
         };
         tokio::spawn(proxy(client, target));
@@ -175,10 +242,51 @@ mod tests {
     #[test]
     fn round_robin_picks_and_wraps() {
         let eps = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(pick_endpoint(&eps, 0), Some(&"a".to_string()));
-        assert_eq!(pick_endpoint(&eps, 1), Some(&"b".to_string()));
-        assert_eq!(pick_endpoint(&eps, 3), Some(&"a".to_string())); // wraps
-        assert_eq!(pick_endpoint(&[], 0), None); // no backends
+        assert_eq!(pick_endpoint(&eps, 0, None), Some("a"));
+        assert_eq!(pick_endpoint(&eps, 1, None), Some("b"));
+        assert_eq!(pick_endpoint(&eps, 3, None), Some("a")); // wraps
+        assert_eq!(pick_endpoint(&[], 0, None), None); // no backends
+    }
+
+    /// A client already reached THIS machine. If the App runs here too, forwarding to a
+    /// peer only to have the reply come back is a wasted encapsulated round trip — so a
+    /// gateway hands off locally whenever it can. (The docs described this behaviour
+    /// before the code did it.)
+    #[test]
+    fn a_gateway_prefers_its_own_nodes_replicas() {
+        let eps = vec![
+            "100.64.7.9:8080".to_string(), // a peer's
+            "100.64.5.2:8080".to_string(), // ours
+            "100.64.5.3:8080".to_string(), // ours
+        ];
+        let mine = Some("100.64.5.0/24");
+        // Every pick stays local, and still round-robins between the local ones.
+        assert_eq!(pick_endpoint(&eps, 0, mine), Some("100.64.5.2:8080"));
+        assert_eq!(pick_endpoint(&eps, 1, mine), Some("100.64.5.3:8080"));
+        assert_eq!(pick_endpoint(&eps, 2, mine), Some("100.64.5.2:8080"));
+    }
+
+    /// …but a node hosting none of the App's replicas still serves, over the overlay.
+    /// That is what lets an external load balancer treat every node's ingress port as
+    /// equivalent instead of having to know where the replicas are.
+    #[test]
+    fn a_gateway_with_no_local_replica_falls_back_to_a_peer() {
+        let eps = vec!["100.64.7.9:8080".to_string(), "100.64.8.1:8080".to_string()];
+        assert_eq!(
+            pick_endpoint(&eps, 0, Some("100.64.5.0/24")),
+            Some("100.64.7.9:8080")
+        );
+        // No subnet known yet (the control plane hasn't assigned one): serve anyway.
+        assert_eq!(pick_endpoint(&eps, 1, None), Some("100.64.8.1:8080"));
+    }
+
+    #[test]
+    fn subnet_membership_is_exact() {
+        assert!(in_subnet("100.64.5.2", "100.64.5.0/24"));
+        assert!(!in_subnet("100.64.50.2", "100.64.5.0/24")); // not a prefix match
+        assert!(!in_subnet("100.64.5.2.9", "100.64.5.0/24")); // not a host in it
+        assert!(!in_subnet("100.64.6.2", "100.64.5.0/24"));
+        assert!(!in_subnet("100.64.5.2", "garbage"));
     }
 
     #[test]

@@ -26,12 +26,13 @@ impl SandboxIp {
         self.base = cidr.strip_suffix(".0/24").map(String::from);
     }
 
-    /// Free IPs of gone sandboxes, assign stable IPs to new ones. Pure/testable.
-    pub fn reconcile(&mut self, desired: &BTreeSet<String>) {
+    /// Keep running identities reserved until the runtime confirms they have stopped,
+    /// including replicas that are no longer desired. Assign the remaining slots to new ones.
+    pub fn reconcile(&mut self, desired: &BTreeSet<String>, running: &BTreeSet<String>) {
         let gone: Vec<String> = self
             .assigned
             .keys()
-            .filter(|s| !desired.contains(*s))
+            .filter(|s| !desired.contains(*s) && !running.contains(*s))
             .cloned()
             .collect();
         for s in gone {
@@ -81,6 +82,14 @@ impl SandboxIp {
         self.assigned.get(sandbox)
     }
 
+    /// A root launch must have an allocated identity; missing capacity is not a reason
+    /// to run a workload as the launcher or omit its listener restrictions.
+    pub fn uid(&self, sandbox: &str) -> anyhow::Result<u32> {
+        self.ip(sandbox)
+            .and_then(|ip| uid_for(ip))
+            .ok_or_else(|| anyhow::anyhow!("no sandbox address available for {sandbox}"))
+    }
+
     /// The current sandbox -> IP map (reported in the heartbeat so the control plane
     /// can build service endpoints from routable per-sandbox IPs).
     pub fn assignments(&self) -> BTreeMap<String, String> {
@@ -118,6 +127,44 @@ fn host_octet(ip: &str) -> Option<u8> {
     ip.rsplit('.').next()?.parse().ok()
 }
 
+/// Where per-sandbox uids start. Above any real account and below the 500-range macOS
+/// assigns to humans, so a sandbox uid can never collide with a person's.
+const UID_BASE: u32 = 21000;
+
+/// The uid a sandbox with this IP runs as — **derived from the address, not allocated**.
+///
+/// The pairing has to be one-to-one for the anti-spoof rule to mean anything: pf enforces
+/// "uid U may only send from address X", so if two sandboxes ever shared a uid they could
+/// forge each other freely, and if a uid drifted from its address the sandbox would be cut
+/// off from the network. Deriving one from the other makes both impossible by construction
+/// — no allocator to keep in step, no state to rebuild after an agent restart, and the
+/// uniqueness follows from the host octet's, which is already unique per node.
+///
+/// Node-local by nature: two sandboxes on different nodes may share a uid, which costs
+/// nothing because pf rules are per-node too.
+pub fn uid_for(ip: &str) -> Option<u32> {
+    host_octet(ip).map(|h| UID_BASE + h as u32)
+}
+
+/// The inverse of [`uid_for`]: which address in `net`'s `/24` a uid belongs to.
+///
+/// Exists because the pairing is a derivation rather than an allocation, so it runs both
+/// ways with nothing stored. The overlay uses it to recover a sandbox's address after
+/// identifying the uid that owns a flow, for traffic that left the workload without its
+/// address on it (see [`crate::flowattr`]).
+///
+/// `None` for anything outside the sandbox range — the host octet has to land in 1..=254,
+/// which also means an arbitrary uid seen on the node (a system daemon, the agent itself)
+/// cannot be mistaken for a sandbox.
+pub fn ip_for_uid(uid: u32, net: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    let host = uid.checked_sub(UID_BASE)?;
+    if !(1..=254).contains(&host) {
+        return None;
+    }
+    let [a, b, c, _] = net.octets();
+    Some(std::net::Ipv4Addr::new(a, b, c, host as u8))
+}
+
 fn alias(ip: &str, add: bool) -> std::io::Result<std::process::ExitStatus> {
     let mut c = Command::new("ifconfig");
     c.arg("lo0")
@@ -143,27 +190,107 @@ mod tests {
     fn allocates_stable_ips_in_subnet_and_frees() {
         let mut a = SandboxIp::new();
         a.set_subnet("100.64.5.0/24");
-        a.reconcile(&set(&["web-0", "web-1"]));
+        a.reconcile(&set(&["web-0", "web-1"]), &BTreeSet::new());
         let ip0 = a.ip("web-0").unwrap().clone();
         assert!(ip0.starts_with("100.64.5."));
         assert_ne!(a.ip("web-0"), a.ip("web-1"), "distinct IPs");
 
         // stable across reconciles
-        a.reconcile(&set(&["web-0", "web-1"]));
+        a.reconcile(&set(&["web-0", "web-1"]), &BTreeSet::new());
         assert_eq!(a.ip("web-0"), Some(&ip0));
 
         // free web-0 -> its octet is reusable
-        a.reconcile(&set(&["web-1"]));
+        a.reconcile(&set(&["web-1"]), &BTreeSet::new());
         assert!(a.ip("web-0").is_none());
-        a.reconcile(&set(&["web-1", "web-2"]));
+        a.reconcile(&set(&["web-1", "web-2"]), &BTreeSet::new());
         assert!(a.ip("web-2").unwrap().starts_with("100.64.5."));
+    }
+
+    /// The uid must be a function of the address and nothing else. pf enforces "uid U may
+    /// only send from address X", so two sandboxes sharing a uid could forge each other,
+    /// and a uid that drifted from its address would cut its sandbox off the network.
+    /// Deriving one from the other makes both impossible rather than merely unlikely.
+    #[test]
+    fn a_uid_is_derived_from_the_address_and_is_unique_per_node() {
+        let mut a = SandboxIp::new();
+        a.set_subnet("100.64.5.0/24");
+        a.reconcile(&set(&["web-0", "web-1", "web-2"]), &BTreeSet::new());
+
+        let uids: Vec<u32> = ["web-0", "web-1", "web-2"]
+            .iter()
+            .map(|r| uid_for(a.ip(r).unwrap()).unwrap())
+            .collect();
+        let mut sorted = uids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 3, "distinct sandboxes get distinct uids");
+        assert!(uids.iter().all(|u| *u >= 21000), "above real accounts");
+
+        // Stable: the same address always yields the same uid, on any pass and after any
+        // restart, because there is no allocator state to rebuild.
+        assert_eq!(uid_for("100.64.5.7"), Some(21007));
+        assert_eq!(uid_for("100.64.9.7"), Some(21007), "node-local by nature");
+        assert_eq!(uid_for("garbage"), None);
+    }
+
+    #[test]
+    fn uid_and_ip_derive_from_each_other() {
+        let net: std::net::Ipv4Addr = "100.64.5.1".parse().unwrap();
+        for host in 1u8..=254 {
+            let ip = format!("100.64.5.{host}");
+            let uid = uid_for(&ip).unwrap();
+            assert_eq!(
+                ip_for_uid(uid, net).map(|a| a.to_string()),
+                Some(ip.clone()),
+                "round trip failed for {ip}"
+            );
+        }
+        // Anything not in the sandbox range must not resolve to an address, or a uid that
+        // merely exists on the node could be read as a sandbox identity.
+        assert_eq!(ip_for_uid(0, net), None);
+        assert_eq!(ip_for_uid(501, net), None, "a human's uid is not a sandbox");
+        assert_eq!(
+            ip_for_uid(UID_BASE, net),
+            None,
+            "host octet 0 is the network"
+        );
+        assert_eq!(ip_for_uid(UID_BASE + 255, net), None, "255 is broadcast");
     }
 
     #[test]
     fn no_subnet_no_assignment() {
         let mut a = SandboxIp::new();
-        a.reconcile(&set(&["web-0"]));
+        a.reconcile(&set(&["web-0"]), &BTreeSet::new());
         assert!(a.ip("web-0").is_none());
+        assert!(a.uid("web-0").is_err());
+    }
+
+    #[test]
+    fn exhausted_addresses_cannot_supply_a_launch_identity() {
+        let mut a = SandboxIp::new();
+        a.set_subnet("100.64.5.0/24");
+        let desired = (0..254).map(|n| format!("app-{n:03}")).collect();
+        a.reconcile(&desired, &BTreeSet::new());
+        assert_eq!(
+            a.assignments().len(),
+            fleet_server::subnet::SANDBOX_CAPACITY
+        );
+        assert!(a.uid("app-252").is_ok());
+        assert!(a.uid("app-253").is_err());
+    }
+
+    #[test]
+    fn retiring_process_keeps_its_address_until_it_stops() {
+        let mut a = SandboxIp::new();
+        a.set_subnet("100.64.5.0/24");
+        a.seed("old-0", "100.64.5.2");
+        a.reconcile(&set(&["new-0"]), &set(&["old-0"]));
+        assert_eq!(a.ip("old-0").map(String::as_str), Some("100.64.5.2"));
+        assert_eq!(a.ip("new-0").map(String::as_str), Some("100.64.5.3"));
+        assert_ne!(a.uid("old-0").unwrap(), a.uid("new-0").unwrap());
+        a.reconcile(&set(&["new-0", "next-0"]), &set(&["new-0"]));
+        assert!(a.ip("old-0").is_none());
+        assert_eq!(a.ip("next-0").map(String::as_str), Some("100.64.5.2"));
     }
 
     #[test]
@@ -177,10 +304,13 @@ mod tests {
         a.seed("app-a-0", "100.64.0.2");
         a.seed("app-b-0", "100.64.0.3");
         a.seed("app-c-0", "100.64.0.5");
-        a.reconcile(&set(&["app-a-0", "app-b-0", "app-c-0"]));
+        a.reconcile(&set(&["app-a-0", "app-b-0", "app-c-0"]), &BTreeSet::new());
         assert_eq!(a.ip("app-c-0"), Some(&"100.64.0.5".to_string()));
         // A genuinely new sandbox still gets the lowest free octet (`.4`).
-        a.reconcile(&set(&["app-a-0", "app-b-0", "app-c-0", "new-0"]));
+        a.reconcile(
+            &set(&["app-a-0", "app-b-0", "app-c-0", "new-0"]),
+            &BTreeSet::new(),
+        );
         assert_eq!(a.ip("new-0"), Some(&"100.64.0.4".to_string()));
     }
 

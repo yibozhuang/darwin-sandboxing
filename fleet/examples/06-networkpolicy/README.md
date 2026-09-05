@@ -9,7 +9,12 @@ cd 06-networkpolicy && ./run.sh
 ```
 
 Three apps (`db`, `api`, `web`) and a policy: **only `api` may reach `db`**. `run.sh`
-deploys them and shows the policy; `allow_from: []` would deny *all* inbound to `db`.
+deploys them and shows the policies; `allow_from: []` would deny *all* inbound to `db`.
+
+The second policy is the egress direction: `allow_to: [db]` means `api` may call `db` and
+nothing else **in the cluster**, so a compromised `api` cannot pivot to `web`. Egress off the
+cluster is deliberately untouched (that is `dsbx`'s `allow_network`/`network_ports`), which
+is why adding this policy doesn't stop `api` pulling its image.
 
 ## Verifying isolation (needs sudo)
 

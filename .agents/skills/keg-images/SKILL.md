@@ -62,3 +62,11 @@ Host data is denied by default: a container sees only its bundle, the asset cach
 - Port **5000 is macOS AirPlay** — pick another.
 - A **mutable tag** is cached: if you rebuild the same `name:tag`, consumers that already pulled
   it keep the old copy until you `keg rmi <ref>` (or use a new tag).
+
+## Container storage
+
+Root records and bundles live at `/var/db/dsbx/containers`; unprivileged containers live beside
+the image store in `containers`. Use only the current location and record format. Do not add
+automatic migrations or fallback reads of older records.
+Restart and removal still require the runtime to confirm the sandbox has stopped before
+changing its bundle. The image store remains separate from unpacked bundles.

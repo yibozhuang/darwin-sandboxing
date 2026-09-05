@@ -89,6 +89,7 @@ or the `web-ui` job fails on stale generated types.
       **persistent** — spawn-per-operation doubles ECDH from 4.5ms to 9ms.
       See `fleet/docs/secrets.md`.
 - **No credentials in code, ever.** Never log or commit them.
+- **Do not add automatic migrations.**
 - **This repo knows nothing about who deploys it.** Comments, docs, tests and examples
   describe the *system*, never a particular installation. Concretely, don't write:
     * a **specific deployment** — "the deployment", a 3-node cluster, real node names
@@ -165,7 +166,75 @@ pf enforcement (the networking examples note where).
   root launchd daemon needs no keychain access at all (verified as root). The SEP is a single
   coprocessor: P-256 ECDH is **4.4ms and does not parallelize** (8 threads = same throughput,
   ~228 ops/s), so treat it as a serialized per-machine resource. See `fleet/docs/secrets.md`.
+- **macOS sockets are dual-stack by default** (`net.inet6.ip6.v6only = 0`), so a socket bound
+  to `[::]` also receives IPv4 on *every* address on the machine. Go's
+  `net.Listen("tcp", ":p")` and Node's `server.listen(p)` both do exactly that, so anything
+  reasoning about "which address is this bound to" must handle the IPv6 wildcard or it has
+  handled nothing. Pin a dual-stack wildcard with the v4-mapped form (`::ffff:a.b.c.d`).
+  Darwin's `AF_INET6` is **30**, not Linux's 10.
+- **Seatbelt cannot restrict *which address* a socket binds** — its `network-bind` filter takes
+  only `*` or `localhost` as a host, and `localhost` means *any* address the machine holds
+  (measured: it permits binding the LAN address), so it is useless as a restriction. **Ports
+  it can restrict** — but per-port denies don't enforce anything, since any port left off is
+  still claimable on a neighbour's address. So the bind is removed instead: pre-bind the
+  declared ports before applying the profile, hand the sockets over, and emit a blanket
+  `(deny network-bind)`. Re-allow `(local unix-socket)` — the blanket form takes `AF_UNIX`
+  with it, and write rules already bound where a unix socket may exist. The dylib rewrite is
+  still cooperative and is compatibility only; don't describe it as isolation. Measured
+  limits behind these choices: `*:0` is rejected outright and port ranges don't parse, and a
+  profile stops compiling between 4096 and 8192 port filters (~230 ms at 4096).
+- **A source address can be set without `bind()`** — `connectx` (`sae_srcaddr`) for connect,
+  an `IP_PKTINFO` cmsg for datagrams. Both work under a blanket `network-bind` deny, where
+  `bind` returns EPERM; that is what makes the deny above affordable. A datagram pinned by
+  cmsg leaves the socket unbound, so `getsockname` reports `0.0.0.0` — measure a pinned
+  source at a *receiver*, never with `getsockname`.
 - A **unix socket is reached by a *network* rule, not a file rule**: a sandbox that can
   neither stat nor list a socket path can still `connect()` to it, so blanket network
   access would reach every daemon socket on the host. dsbx brings sockets under the same
   allowed set as files; DNS (mDNSResponder) is the one always-permitted exception.
+- **pf cannot key source translation on identity, three ways.** `nat ... user`,
+  `pass out ... nat-to` and `binat ... user` are all **rejected by macOS's parser**;
+  `nat ... tagged` parses but never matches, because NAT runs *before* the outbound filter
+  that would set the tag. `nat`/`rdr` on a destination or port do work, including on a `utun`.
+  Attribution therefore comes from `libproc` — see `fleet-agent::flowattr`.
+- **pf state carries no uid — but it carries the RULE INDEX, and that is enough.** A state
+  entry records which rule created it, pf *can* match `user` on the way out, and state
+  outlives the socket. So one `pass out … user <uid> keep state label "fleetid-<uid>"` per
+  sandbox turns a rule index into an identity that survives a socket closing — the only way to
+  attribute a datagram from a workload that sent it and exited (0/30 attributable before,
+  10/10 after). Read the state with `pfctl -vvss`: the `rule N` field is **not** always on the
+  line after the header, because a TCP state prints a sequence-number line in between. See
+  `fleet-agent::pfstate`.
+- **Do not cache a pf-state snapshot for a lookup that MISSED.** A snapshot cannot contain a
+  flow created after it was taken, so trusting it for a miss makes every new flow invisible
+  until it expires — measured as exactly half of a run of datagrams going unattributed,
+  alternating either side of the snapshot. Cache hits, re-read on misses.
+- **pf sections are ordered, and getting it wrong disables everything.** Translation
+  (`nat`/`rdr`) must precede every filter rule; pf rejects the **whole ruleset** otherwise.
+  Appending a redirect to the end of `/etc/pf.conf` — after the filter anchors already there
+  — therefore reads as "policy applied" while enforcing nothing at all. Splice into the
+  section instead (`netpolicy::compose`), and note that `nat-anchor`/`rdr-anchor`/
+  `scrub-anchor` belong *before* your rules while plain `anchor` starts the filter section.
+- **`/etc/hosts` is read in-process, not by mDNSResponder** (measured). A chrooted process
+  resolving a name gets the answer from the chroot's own `/etc/hosts`, and it beats live DNS.
+  So a chroot would be enough to give a process a private name→address map — except that a
+  chroot cannot run a dynamically linked binary at all; see below.
+- **A chroot cannot host a dynamically linked binary, and the reason is not the 6 GB.**
+  `/usr/lib/libSystem.B.dylib` **does not exist on disk** — the dyld shared cache is the only
+  copy, so the chroot must contain it. Copying it is cheap and easy (5.4 GB of arm64e caches
+  in 4 s; per-sandbox roots can then be hardlinks, since they all sit on the Data volume). The
+  copy is not the problem: the kernel refuses to map it.
+  ```
+  dyld cache '(null)' not loaded: syscall to map cache into shared region failed
+  ```
+  The shared region is a machine-global singleton already holding the system's own cache, and
+  a *copy* is a different file. `DYLD_SHARED_CACHE_DIR` gets dyld to find it and changes
+  nothing; `DYLD_SHARED_REGION=private` and `=avoid` do not help either (and avoiding the
+  cache is useless anyway — there is no on-disk libSystem to fall back to). Mapping the
+  *same* file would work, but that needs a hardlink or bind mount, and the cache is on the
+  Preboot volume while any sandbox root is on Data — hardlinks are within-volume, and macOS
+  has no bind mounts. So per-sandbox `/etc/hosts` is unreachable in practice, and with it any
+  design that depends on a sandbox resolving names privately.
+- **Scoring a `pfctl` parse by its output text is a trap** — the warning banner it always
+  prints leaves a blank line, so `head -1` after filtering reads a syntax error as success.
+  Use the **exit code**.
