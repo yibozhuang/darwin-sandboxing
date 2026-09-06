@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Fork the target and configure it before exec: rlimits, QoS tier, chroot,
 //! sandbox profile, then privilege drop. Order matters and is documented inline.
 //!

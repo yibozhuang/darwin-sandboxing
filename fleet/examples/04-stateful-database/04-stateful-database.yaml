@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # A stateful workload with a persistent volume.
 # `volumes` gives each replica a stable per-replica host dir that survives restart / a
 # reschedule back to the same node. Its path is exposed as $FLEET_VOLUME_<NAME> and (since

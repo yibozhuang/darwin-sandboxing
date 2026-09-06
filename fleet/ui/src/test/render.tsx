@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Rendering helper: a component under a fresh query client and router, so no test can
  * see another's cached responses.

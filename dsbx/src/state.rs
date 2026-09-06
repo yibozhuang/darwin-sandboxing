@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Persisted sandbox state — the named-sandbox registry.
 //!
 //! Each named sandbox owns a directory `$DSBX_ROOT/<id>/` (default `~/.dsbx/`)

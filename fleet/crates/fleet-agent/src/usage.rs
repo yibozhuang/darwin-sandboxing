@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! What a sandbox is actually consuming, as opposed to what its App asked for.
 //!
 //! Everything else in fleet reasons about *requests*: an App's `resources` are what the

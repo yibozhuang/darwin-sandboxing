@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Black-box fuzz regression for the hand-rolled DNS parser (`dns::read_name` + `dns::handle`).
 //! Guards the remote-DoS class fixed earlier (a truncated question used to panic the UDP
 //! listener): spawns the real `dns::serve`, blasts it with random + structured-malformed

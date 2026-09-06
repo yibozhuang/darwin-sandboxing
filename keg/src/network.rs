@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Isolated sandbox networks (root-only fabric).
 //!
 //! Each compose `network` becomes a loopback /24; each service on it gets an IP

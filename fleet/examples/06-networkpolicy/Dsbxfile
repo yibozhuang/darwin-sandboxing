@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # net-app: the shared httpbase image, reused for db/api/web. Each App sets its own
 # PORT via the App's env at deploy time, so nothing is overridden here.
 FROM httpbase:1

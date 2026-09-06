@@ -4,6 +4,8 @@ description: Run or extend the fleet scale test and reason about scale. Use when
 compatibility: macOS. Large runs need sudo to widen ephemeral ports + raise fd limits.
 ---
 
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet scale test
 
 `fleet/scaletest` stands up a real HA control plane (real `fleet server --raft` processes),

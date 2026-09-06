@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The landing page, drawn entirely from `GET /api/v1/summary`.
  *

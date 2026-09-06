@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Node-side network isolation — the enforcement half of fleet networking.
 //!
 //! For each local sandbox on a Network, this allocates a stable dedicated uid + a

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The fleet mark and wordmark.
  *

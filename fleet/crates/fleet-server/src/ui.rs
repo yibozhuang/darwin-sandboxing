@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The built-in web dashboard, served by the apiserver at `/`.
 //!
 //! The page is a TypeScript single-page app (source in `fleet/ui`, built by `make ui`)

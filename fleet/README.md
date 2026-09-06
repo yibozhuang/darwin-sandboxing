@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet
 
 An orchestrator for **macOS sandbox fleets** — deploy and run any app across many Macs

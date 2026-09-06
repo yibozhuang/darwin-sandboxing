@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Package the hello script as a keg image.
 COPY ./hello.sh app/hello.sh
 CMD ["/bin/sh","${BUNDLE}/app/hello.sh"]

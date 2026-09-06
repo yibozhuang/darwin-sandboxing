@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * A number that counts to its new value instead of jumping.
  *

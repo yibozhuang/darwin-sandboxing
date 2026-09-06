@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Policy schema: what the user declares for a sandboxed process.
 //!
 //! Loaded from a TOML file. Two concerns, mirroring the two halves of

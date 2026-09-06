@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! High-level operations over the runtime + registry + store: locating dsbx,
 //! resolving/pulling/pushing images, and running an unpacked bundle. Kept as a
 //! library module so other front-ends (a compose tool, a server) can reuse it.

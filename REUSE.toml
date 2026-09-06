@@ -1,0 +1,23 @@
+version = 1
+
+# Copyright is recorded centrally; authored files need only a license identifier.
+# A file's own upstream notice takes precedence over this project default.
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 darwin-sandboxing contributors"
+
+# These files cannot carry comments or are overwritten by their generators.
+# Each exception needs both fields because only the last matching table applies.
+[[annotations]]
+path = [
+    "Cargo.lock",
+    "dsbx/examples/oci-bundle/config.json",
+    "fleet/ui/package.json",
+    "fleet/ui/package-lock.json",
+    "fleet/ui/tsconfig.json",
+    "fleet/docs/openapi.yaml",
+    "fleet/ui/src/api/schema.d.ts",
+]
+SPDX-FileCopyrightText = "2026 darwin-sandboxing contributors"
+SPDX-License-Identifier = "MIT"

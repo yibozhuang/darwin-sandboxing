@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # Shared helpers for the fleet examples. Sourced by each example's run.sh and by
 # up.sh / down.sh. Locates the built binaries and defines the local registry address.
 set -e

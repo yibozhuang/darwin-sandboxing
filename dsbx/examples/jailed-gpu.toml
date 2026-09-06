@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Maximally-jailed GPU workload (e.g. an MLX model server). Two of these run
 # side by side without seeing each other: no shared process view, no cross-fs
 # read/write, isolated temp, no network. Replace command/args + the workdir.

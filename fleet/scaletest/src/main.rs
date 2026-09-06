@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! fleet-scaletest — a control-plane scale + soak test.
 //!
 //! It stands up an HA (3-node Raft) control plane, ramps thousands of mock fleet-agents

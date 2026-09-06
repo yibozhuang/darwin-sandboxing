@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! fleet-agent — the node component. Its job: make the set of sandboxes actually
 //! running on this node match the desired `App`s (the reconcile loop), and report
 //! status back. The runtime is abstracted behind [`Runtime`] so the reconcile

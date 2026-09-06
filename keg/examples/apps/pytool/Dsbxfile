@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # A generic Python CLI built from scratch (standalone python + a pip package).
 # Swap the URL/package/CMD for any tool.
 #   keg build -f Dsbxfile -t cowsay-keg:1 ; keg run cowsay-keg:1

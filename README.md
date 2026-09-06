@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # darwin-sandboxing
 
 Run and orchestrate workloads on macOS **bare-metal** with isolation and
@@ -27,7 +29,7 @@ Download the latest release — a **universal** macOS binary (Apple Silicon + In
 
 ```sh
 VERSION=v0.1.0
-curl -fsSL "https://github.com/yibozhuang/darwin-sandboxing/releases/download/$VERSION/darwin-sandboxing-$VERSION-macos-universal.tar.gz" | tar -xz
+curl -fsSL "https://github.com/yibozhuang/dsbx/releases/download/$VERSION/darwin-sandboxing-$VERSION-macos-universal.tar.gz" | tar -xz
 sudo install "darwin-sandboxing-$VERSION-macos-universal/"{dsbx,keg,fleet} /usr/local/bin/
 dsbx --version && keg version && fleet version
 ```
@@ -91,3 +93,9 @@ make help       # all targets
 
 Some tests need root (network overlay, pf, loopback aliases) and are `#[ignore]` by
 default; run them with `sudo -E cargo test -- --ignored`.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). Dependencies retain their
+own licenses; release archives include their notices. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the source annotation policy and release checks.

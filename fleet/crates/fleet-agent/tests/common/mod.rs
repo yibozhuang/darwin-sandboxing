@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared guard for the tests that stand up a real overlay.
 //!
 //! Each of them creates a utun and routes the whole overlay block to it. That block is a

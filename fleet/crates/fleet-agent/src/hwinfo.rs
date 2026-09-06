@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! What this machine *is* — the hardware/OS facts a node reports about itself.
 //!
 //! All of it comes from public APIs, no shell-out (no `sw_vers`, no `system_profiler`):

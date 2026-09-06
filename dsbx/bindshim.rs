@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The bind() interposer, as a `no_std` Rust cdylib (compiled by `build.rs`, not
 //! part of the dsbx crate itself). Injected into a sandbox via
 //! `DYLD_INSERT_LIBRARIES`; inert unless the sandbox env sets `DSBX_BIND_IP`. When an

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `fleet login` — sign the CLI in with OIDC, the human-auth path for the command line.
 //!
 //! This is the CLI counterpart of the browser login: instead of a static `flt_admin_…`

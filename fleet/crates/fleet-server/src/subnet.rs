@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Node-subnet IPAM (docs/networking.md, "IPAM"). Every node gets one `/24` out of
 //! `100.64.0.0/10` (RFC 6598 CGNAT space, chosen so it never collides with the
 //! underlay's RFC-1918 network). The agent then allocates per-sandbox IPs *within*

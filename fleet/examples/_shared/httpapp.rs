@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A tiny, dependency-free HTTP app shared by the web / health examples. std-only, so
 //! it builds with a single `rustc` and runs self-contained in a keg image.
 //!

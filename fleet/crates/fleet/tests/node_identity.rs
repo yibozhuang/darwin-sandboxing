@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-node identity, the whole way through: a node asks the real control plane for a
 //! certificate, gets one, and is then held to acting as itself.
 //!

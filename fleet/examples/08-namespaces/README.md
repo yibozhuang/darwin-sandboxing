@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 08 · Namespaces — grouping per team / environment
 
 Most kinds are namespaced. A resource lives in `metadata.namespace` (default `default`);

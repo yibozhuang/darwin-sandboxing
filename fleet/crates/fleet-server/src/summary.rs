@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `GET /api/v1/summary` — one bounded cluster rollup.
 //!
 //! Exists because of the scale model. A dashboard's landing page wants "how many

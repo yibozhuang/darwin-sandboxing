@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 01 · Hello App — the minimal e2e loop
 
 The smallest possible deployment, and a template for every other example: **build an

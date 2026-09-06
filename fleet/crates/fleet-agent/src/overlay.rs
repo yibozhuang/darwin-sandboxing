@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The overlay data plane (docs/networking.md, "L1 · Reach"). Carries cross-node sandbox
 //! traffic over plain UDP. There is **no transport encryption** — the overlay must run on a
 //! trusted network (see docs/networking.md "Encryption"); a future design would wrap this

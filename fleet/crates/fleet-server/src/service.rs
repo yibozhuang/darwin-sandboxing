@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The service controller. Every App with `ports` is its own Service: this keeps a
 //! `Service` object's `status.endpoints` in sync with where the App's replicas run.
 //! Endpoints are each replica's **overlay IP** (`100.64.N.h`) + port — the routable

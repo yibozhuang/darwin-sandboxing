@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rolling updates end to end: the control plane's budget and the agents' execution,
 //! driven against each other.
 //!

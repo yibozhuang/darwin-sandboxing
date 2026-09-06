@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet-scaletest
 
 A scale + soak test for the **control plane**. It stands up an HA (Raft) control plane,

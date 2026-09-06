@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+# Prefer MIT where a dependency offers a choice; retain combined obligations.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "Zlib",
+    "0BSD",
+]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+ignore-dev-dependencies = true
+# Build dependencies can contribute generated code, so keep their notices.
+ignore-build-dependencies = false
+workarounds = ["ring"]

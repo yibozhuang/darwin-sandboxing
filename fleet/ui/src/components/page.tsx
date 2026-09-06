@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Page furniture shared by every list and detail view.
  */

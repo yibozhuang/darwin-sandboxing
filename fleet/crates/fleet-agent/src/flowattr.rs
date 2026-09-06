@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Which sandbox does an outbound flow belong to?
 //!
 //! # Why this exists

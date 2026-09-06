@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The namespace controller. Namespaces are the multi-tenancy boundary — the store
 //! already scopes every resource by `(kind, namespace, name)` and clients select one
 //! with `-n`. This keeps a first-class `Namespace` object for `default` and for every

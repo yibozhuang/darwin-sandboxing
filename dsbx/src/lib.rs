@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! dsbx as a library.
 //!
 //! The binary is the product; this exists so the low-level **measurement** primitives can

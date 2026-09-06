@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end integration tests (replaces the old tests/verify.sh).
 //!
 //! Runs the built `dsbx` binary via std::process::Command. Each test gets a

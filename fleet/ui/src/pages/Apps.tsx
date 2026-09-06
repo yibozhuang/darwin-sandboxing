@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The App list: what is deployed, and whether it is actually running.
  */

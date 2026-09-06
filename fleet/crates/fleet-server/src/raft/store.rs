@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `RaftStore` — the [`fleet_api::Store`] implemented over a Raft consensus group.
 //! Mutations become log entries proposed to the leader (`client_write`); once
 //! committed they apply on every node. Reads are served locally from the applied

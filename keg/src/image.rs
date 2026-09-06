@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust OCI image build + load (local `oci-layout`), no shell-out.
 //!
 //! An "image" packages a dsbx bundle (a dir containing the OCI runtime

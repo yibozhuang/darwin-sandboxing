@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cluster DNS — a tiny UDP DNS server that answers A queries for `<service>.fleet`
 //! (or `<service>.<namespace>.fleet`) with the service's live endpoint IPs. This is
 //! the *live* half of service discovery: unlike the agent's start-time env injection,

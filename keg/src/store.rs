@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Local image store — a single `oci-layout` under `$KEG_ROOT`
 //! (default `~/.keg/store`) that holds many tagged images: shared
 //! content-addressed blobs plus a multi-manifest `index.json` where each

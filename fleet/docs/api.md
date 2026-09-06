@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet REST API
 
 The control plane serves one uniform REST surface over every resource kind. The machine-

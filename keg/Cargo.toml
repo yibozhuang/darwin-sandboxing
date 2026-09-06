@@ -1,4 +1,8 @@
+# SPDX-License-Identifier: MIT
+
 [package]
+license.workspace = true
+repository.workspace = true
 name = "keg"
 version.workspace = true
 edition = "2021"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Pure-Rust OCI Distribution v2 client (ureq + rustls). No shell-out.
 //!
 //! Implements the bits we need: parse an image reference, the `Www-Authenticate`

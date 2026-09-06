@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Generic list and detail for **any** registered kind.
  *

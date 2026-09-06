@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet web dashboard
 
 A browser dashboard over the [REST API](api.md), served by the control plane itself at

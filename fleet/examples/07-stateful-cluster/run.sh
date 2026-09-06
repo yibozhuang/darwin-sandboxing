@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$EX_DIR/lib.sh"
 D="$EX_DIR/07-stateful-cluster"

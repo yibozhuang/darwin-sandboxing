@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # A long-running, resource-capped service you manage as a detached sandbox.
 #   id=$(dsbx run -d -p examples/resource-capped.toml)
 #   dsbx stats $id          # watch live tree-wide CPU + memory

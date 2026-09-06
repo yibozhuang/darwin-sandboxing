@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Compiled example binaries (run.sh builds these with rustc) + local data.
 registry
 httpapp

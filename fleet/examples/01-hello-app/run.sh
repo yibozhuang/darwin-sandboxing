@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # Build -> push -> deploy -> verify. Requires ../up.sh first.
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)
 . "$EX_DIR/lib.sh"

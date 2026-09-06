@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Maximum isolation for a self-contained binary.
 #   dsbx run -p examples/strict-tool.toml
 #

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Replica health (readiness + liveness). The agent probes each replica that declares
 //! a `health` check against its own overlay IP: a TCP connect is the readiness signal,
 //! an HTTP GET (if a path is given) wanting 2xx is stricter. Readiness gates the

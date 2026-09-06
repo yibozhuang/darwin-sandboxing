@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Library surface of the `fleet` CLI, so its client logic is reachable from
 //! integration tests (and any embedder). The binary (`main.rs`) parses args and wires
 //! the server/agent; the reusable HTTP client lives here.

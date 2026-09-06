@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 02 · Web app — Service + Ingress
 
 An App with `ports` gets a **Service** automatically (its name in cluster DNS), and an

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // grp: print the process's real kernel credential — euid/egid and the
 // supplementary group list (getgroups, not directory lookup). Used to verify
 // privilege drop, including that root's supplementary groups don't leak.

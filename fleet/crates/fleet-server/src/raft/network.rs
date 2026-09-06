@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Raft RPC transport over HTTP. Each node serves `/raft/*` (see `api` in
 //! `store.rs`); this is the client side that ships AppendEntries/Vote/
 //! InstallSnapshot to peers. Blocking `ureq` calls run on the blocking pool.

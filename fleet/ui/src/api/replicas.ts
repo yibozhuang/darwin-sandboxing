@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Replicas, derived from App placement maps.
  *

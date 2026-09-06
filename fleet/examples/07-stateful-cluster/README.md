@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 07 · Peer-to-peer stateful cluster
 
 This is the case that *drives* fleet's networking. A clustered database (Redis Cluster,

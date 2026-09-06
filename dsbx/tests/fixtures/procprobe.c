@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // procprobe: print whether this process can inspect/enumerate OTHER processes.
 // Used to verify hide_processes (process-visibility isolation).
 #include <libproc.h>

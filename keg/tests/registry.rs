@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Round-trips the `keg` binary against an in-process mock OCI registry (plain
 //! HTTP on localhost), exercising the Distribution v2 client + push/pull paths
 //! that can't run against a real registry.

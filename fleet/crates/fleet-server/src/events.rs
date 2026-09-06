@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Events — a lightweight, TTL'd audit trail of what the control plane did
 //! (scheduled a replica, marked a node down, …). Emitted on real transitions only,
 //! served through the generic API (`fleet get events`), and swept so they don't

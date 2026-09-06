@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # The web App: the shared httpbase image + this App's port & message.
 # (Binary, CMD, and NETWORK are inherited from httpbase:1 — see _shared/Dsbxfile.)
 FROM httpbase:1

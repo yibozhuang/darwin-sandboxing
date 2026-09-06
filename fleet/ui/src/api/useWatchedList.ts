@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * List-then-watch, as one hook.
  *

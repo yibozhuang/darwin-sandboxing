@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Config & Secret
 
 Two ways to hand a workload data it shouldn't have baked into its image. `Config` is

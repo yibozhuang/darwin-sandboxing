@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 node_modules/
 # Build output — embedded into the fleet binary at compile time, never committed.
 # fleet-server's build.rs creates a placeholder here so a plain `cargo build` works

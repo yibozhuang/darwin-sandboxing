@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Named container instances — a running sandbox created from a keg image.
 //!
 //! Records and persistent bundles live under `/var/db/dsbx/containers` as root or

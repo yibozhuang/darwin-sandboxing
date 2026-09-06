@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # RBAC = role-based + namespace-scoped access control. Cluster tokens have a role
 # (admin writes / viewer reads); namespace tokens are tenants — full access within ONE
 # namespace, denied everywhere else. This runs its OWN tokened server (the shared dev

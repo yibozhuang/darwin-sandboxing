@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Generate a Seatbelt (SBPL) profile from the policy and apply it via
 //! `sandbox_init`. SBPL is a Scheme-like, deny-by-default language.
 //!

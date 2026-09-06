@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-node identity, end to end over a real TLS connection.
 //!
 //! The claim under test is the whole point of the feature: a request that arrives with a

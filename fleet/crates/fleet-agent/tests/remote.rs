@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for RemoteStore + register_node: run a real apiserver in-process
 //! and drive the agent's HTTP store client against it (CRUD, watch/SSE, error mapping,
 //! node registration). Covers fleet-agent/src/remote.rs end to end.

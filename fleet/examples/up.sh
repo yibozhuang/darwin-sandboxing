@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # Bring up a single-machine fleet cluster + the in-cluster registry (example 00).
 # Run this once, then run any example's ./run.sh. Tear down with ./down.sh.
 #

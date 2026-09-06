@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Objects as YAML, for reading.
  *

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! keg — a CLI for sandboxed images on macOS, built on the dsbx
 //! runtime. Manages images (build/pull/push/images/rmi), containers
 //! (run/ps/logs/stop/exec/stats/restart/rm), and multi-sandbox projects

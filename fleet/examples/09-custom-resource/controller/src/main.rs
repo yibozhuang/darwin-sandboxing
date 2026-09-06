@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A minimal fleet **operator**, in Rust: watch the custom `CronJob` resource and
 //! reconcile each one into a managed `App`. It talks to the API with fleet's own client
 //! (`fleet_api::client` — a ureq agent), so it's just an API client; and it runs AS a

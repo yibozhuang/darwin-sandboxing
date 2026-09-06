@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Recovering a sandbox's identity from pf's state table, after its socket is gone.
 //!
 //! # Why this exists

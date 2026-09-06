@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! fleet-api — the shared resource model + storage abstraction for the fleet
 //! orchestrator. A single generic [`Object`] envelope carries every kind (built-in
 //! or custom); the [`Store`] trait is the seam behind which the in-memory (P0) or

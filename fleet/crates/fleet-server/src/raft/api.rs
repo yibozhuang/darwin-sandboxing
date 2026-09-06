@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Receive side of the Raft transport: the `/raft/*` HTTP endpoints each node
 //! serves. `append-entries`/`vote`/`install-snapshot` feed openraft's own protocol;
 //! `write` lets a follower forward a client command to the leader; `join` admits a

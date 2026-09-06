@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # An image registry, running as a fleet App. Other examples push their images here and
 # the agent pulls them back — fleet hosting its own registry (dogfooding the whole stack).
 #

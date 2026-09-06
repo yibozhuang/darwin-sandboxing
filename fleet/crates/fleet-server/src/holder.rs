@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The **holder controller**: keeps every `Secret` wrapped for enough live nodes that a
 //! reader can always be served, and does it without the control plane ever being able to
 //! read a secret. See `fleet/docs/secrets.md`.

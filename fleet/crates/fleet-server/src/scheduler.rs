@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The scheduler — a control-plane loop that assigns each App replica to a ready
 //! Node and records the placement in the App's status. It is the *single writer*
 //! of App status; agents read placement and run their share (and own their Node's

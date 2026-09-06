@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! HTTP helpers against the control plane: deploy/scale apps, run CLI ops, and poll
 //! `/metrics` for the scaling signals we assert on.
 

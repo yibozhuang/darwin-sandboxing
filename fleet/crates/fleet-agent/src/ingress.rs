@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Ingress gateways (networking Layer 4, north-south). Each node runs a small TCP
 //! proxy per `Ingress`: it listens on the ingress port and round-robins connections
 //! across the target Service's replica endpoints (overlay IPs), **preferring its own

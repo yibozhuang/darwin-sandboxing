@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 COPY ./db.sh app/db.sh
 CMD ["/bin/sh","${BUNDLE}/app/db.sh"]
 ENV PATH=/usr/bin:/bin

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 04 · Stateful workload — persistent volume
 
 `volumes` gives each replica a **stable per-replica host directory** that survives a

@@ -1,0 +1,18 @@
+{{! SPDX-License-Identifier: MIT }}
+
+Third-party Rust licenses
+
+Generated from Cargo.lock for the macOS release targets. Build dependencies are
+included because they can contribute generated code. Each license below applies
+to the packages listed with it, not to the project as a whole.
+
+{{#each licenses}}
+================================================================================
+{{name}} ({{id}})
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Run a build/script that spawns child processes, confined to a work dir.
 #   mkdir -p /tmp/dsbx-build
 #   dsbx run -p examples/build-sandbox.toml

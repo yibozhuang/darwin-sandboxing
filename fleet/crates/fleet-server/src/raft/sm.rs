@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The Raft state machine: the entire cluster state (every resource) plus the watch
 //! bus. `apply` runs committed [`Command`]s deterministically — the same create/
 //! update/delete semantics as `MemoryStore` — and emits a `WatchEvent` per change.

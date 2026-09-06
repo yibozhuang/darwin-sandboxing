@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Ensures the committed docs/openapi.yaml is up to date with the generator. The spec
 //! is generated from the code (`fleet openapi` / `make openapi`) — schemas come from
 //! the Rust types via schemars — so this compares the freshly-generated document with

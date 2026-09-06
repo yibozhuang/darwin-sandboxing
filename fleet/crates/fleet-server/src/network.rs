@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The network control plane. Every `Network` referenced by an App is given a
 //! stable private /24 out of `127.30.0.0/16` (the same loopback range the proven
 //! `keg::network` pf-isolation uses). This is the *addressing* half — allocation is

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `logs` / `exec` as apiserver subresources, proxied to the node running the replica.
 //!
 //! Clients talk to the apiserver and nothing else. It authenticates the caller with the

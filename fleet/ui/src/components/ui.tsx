@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The shared primitives. Small on purpose: a handful of components used everywhere
  * beats a component library, and keeps the bundle in the range where the whole

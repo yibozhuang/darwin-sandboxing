@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # AGENTS.md
 
 Context for coding agents working in this repo. Keep it accurate as things change.
@@ -92,8 +94,8 @@ or the `web-ui` job fails on stale generated types.
 - **Do not add automatic migrations.**
 - **This repo knows nothing about who deploys it.** Comments, docs, tests and examples
   describe the *system*, never a particular installation. Concretely, don't write:
-    * a **specific deployment** — "the deployment", a 3-node cluster, real node names
-      (`node-a`, `node-b`), a person's name, a tailnet, an IP or hostname you saw in use;
+    * a **specific deployment** — its topology, device names, operator identity,
+      private network domain, or an IP or hostname observed in use;
     * a **specific workload** — Python, HuggingFace, MLX, Open WebUI, Postgres — where the
       point is generic. Say "a workload that resolves its cwd at startup", not "MLX".
   Use neutral placeholders: `node-a`, `laptop-a`, `web:1`, `app-000`.
@@ -103,6 +105,11 @@ or the `web-ui` job fails on stale generated types.
 - **Layering**: `dsbx` comments never mention `keg`/`fleet`; `keg` comments never mention
   `fleet`. Each layer is usable without the ones above it, and its comments should show that.
 - Match the surrounding code's style, comment density, and idioms. DO NOT commit / push code without asking.
+- **Licensing:** `make headers` adds missing license-only MIT SPDX headers to authored
+  files; generic copyright metadata lives centrally in `REUSE.toml`. Generated and
+  uncommentable files use explicit annotations or `.license` sidecars; preserve upstream
+  notices for third-party material. Run `make oss-check` and see `CONTRIBUTING.md` before
+  publishing a release.
 
 ## fleet architecture (the essentials)
 

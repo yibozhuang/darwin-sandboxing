@@ -3,6 +3,8 @@ name: fleet-extend
 description: Extend fleet with a new resource kind or a controller. Use when adding a built-in kind, defining a custom resource (ResourceDefinition / CRD), or writing a controller/operator that watches a resource and reconciles it into other resources. Covers the reconcile loop pattern (idempotent writes, owner-label GC, leader-gating) and the RemoteStore/API client.
 ---
 
+<!-- SPDX-License-Identifier: MIT -->
+
 # Extend fleet: kinds & controllers
 
 ## The object model

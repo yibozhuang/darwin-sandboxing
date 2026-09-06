@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end tests for the trust bootstrap: a real HTTPS control plane, a real
 //! `GET /bootstrap` fetch over an unverified connection, CA pinning, and the RBAC
 //! boundary a joined node actually gets.

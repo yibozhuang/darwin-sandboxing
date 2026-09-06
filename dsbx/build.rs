@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // Compile the bind() interposer (bindshim.rs, a no_std cdylib) at build time and
 // dsbx embeds the bytes (include_bytes!) to inject at runtime — so dsbx stays a
 // self-contained binary with no external dylib to ship.

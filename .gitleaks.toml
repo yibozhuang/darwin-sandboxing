@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+
+title = "Repository secrets and deployment identifiers"
+
+[extend]
+useDefault = true
+
+# Keep deployment conventions generic: these patterns describe categories, not
+# a list of private machines or accounts that would itself disclose identifiers.
+[[rules]]
+id = "deployment-device-name"
+description = "Device-specific deployment name; use a neutral node placeholder"
+regex = '''(?i)\b(?:mini|studio|macmini|macbook|mbp)[0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9-]+)*\b'''
+
+[[rules]]
+id = "personal-home-path"
+description = "Personal absolute home path; use a placeholder or resolve it at runtime"
+regex = '''/(?:Users|home)/[a-zA-Z][a-zA-Z0-9_.-]*/'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''^/(?:Users|home)/(?:me|CHANGE-ME)/$''']
+
+[[rules]]
+id = "personal-email"
+description = "Personal mailbox in repository text; use a public project contact or example"
+regex = '''(?i)\b[a-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook|icloud)\.com\b'''
+
+[[rules]]
+id = "private-tail-domain"
+description = "Deployment-specific network domain; use a reserved example domain"
+regex = '''(?i)\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net\b'''

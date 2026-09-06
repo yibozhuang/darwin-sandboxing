@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Build a Dsbxfile into a stored image. Factored out of the CLI so both
 //! `keg build` and `keg compose` (and future front-ends) share one path:
 //! parse → resolve FROM → build-cache → assemble (COPY/RUN) → layered image.

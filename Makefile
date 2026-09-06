@@ -1,8 +1,14 @@
+# SPDX-License-Identifier: MIT
+
 # darwin-sandboxing (dsbx runtime + keg CLI) — build / test / lint / coverage
 # Requires: rust toolchain. `make coverage` also needs cargo-llvm-cov
 # (brew install cargo-llvm-cov) + `rustup component add llvm-tools-preview`.
 
 CARGO ?= cargo
+GITLEAKS ?= gitleaks
+REUSE ?= reuse
+JQ ?= jq
+CARGO_ABOUT ?= cargo-about
 
 .DEFAULT_GOAL := build
 
@@ -94,6 +100,35 @@ coverage-html: ## Unit-test coverage as an HTML report (target/llvm-cov/html)
 
 .PHONY: check
 check: lint test ## Lint + unit tests (CI gate)
+
+.PHONY: secrets-check
+secrets-check: ## Scan tracked and new source files, excluding local state and build output
+	@set -eu; scan=$$(mktemp -d); trap 'rm -rf "$$scan"' EXIT; \
+		git ls-files --cached --others --exclude-standard -z > "$$scan/files"; \
+		tar --null -T "$$scan/files" -cf "$$scan/source.tar"; \
+		mkdir "$$scan/source"; tar -xf "$$scan/source.tar" -C "$$scan/source"; \
+		$(GITLEAKS) dir "$$scan/source" --config .gitleaks.toml --redact --no-banner --ignore-gitleaks-allow
+
+.PHONY: headers
+headers: ## Add missing MIT license identifiers to new authored files (requires reuse + jq)
+	@set -eu; report=$$(mktemp -d); trap 'rm -rf "$$report"' EXIT; \
+		$(REUSE) lint --json > "$$report/reuse.json" || test $$? -eq 1; \
+		$(JQ) -j '.non_compliant.missing_licensing_info[] | ., "\u0000"' \
+			"$$report/reuse.json" > "$$report/paths"; \
+		if test -s "$$report/paths"; then \
+			xargs -0 $(REUSE) annotate --license MIT --skip-existing --fallback-dot-license \
+				-- < "$$report/paths"; \
+		fi
+	$(REUSE) lint
+
+.PHONY: oss-check
+oss-check: secrets-check ## Check current-source privacy and REUSE licensing coverage
+	$(REUSE) lint
+
+.PHONY: notices
+notices: ## Generate Rust dependency notices for both macOS targets (requires cargo-about)
+	mkdir -p target/notices
+	$(CARGO_ABOUT) generate --locked --workspace --fail about.hbs -o target/notices/RUST_THIRD_PARTY_NOTICES.txt
 
 .PHONY: install
 install: ## Install both binaries (dsbx, keg) to ~/.cargo/bin

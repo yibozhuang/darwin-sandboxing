@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `POST /api/v1/csr` — the control plane signing a node's certificate request.
 //!
 //! This is how a node gets an identity of its own instead of sharing one cluster-wide

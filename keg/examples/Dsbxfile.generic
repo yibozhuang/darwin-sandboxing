@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # A trivial non-MLX workload — the builder isn't LLM-specific.
 #   keg build -f Dsbxfile.generic -t hello-keg:1 ; keg run hello-keg:1
 CMD ["/bin/echo", "hello from a sandboxed keg image"]

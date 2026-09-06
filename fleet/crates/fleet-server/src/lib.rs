@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! fleet-server — the control-plane apiserver.
 //!
 //! P0 is the generic REST surface over the [`Store`]: CRUD + watch (SSE) for every

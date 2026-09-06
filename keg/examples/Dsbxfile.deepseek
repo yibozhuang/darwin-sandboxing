@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Self-contained MLX DeepSeek image — standalone python + mlx-lm built from scratch.
 #   keg build -f Dsbxfile.deepseek -t mlx-deepseek:14b
 #   keg run --network mlx-deepseek:14b     # first run downloads weights to ${MODEL_CACHE}

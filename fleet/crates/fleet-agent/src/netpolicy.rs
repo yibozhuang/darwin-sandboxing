@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! NetworkPolicy enforcement (networking Layer 3). Because every sandbox has a real
 //! overlay IP, "who may reach whom" is real pf policy between IPs (not the old uid hack).
 //! Both directions and both protocols:

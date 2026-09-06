@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Bind-interposer injection. When a sandbox's env sets `DSBX_BIND_IP`, we make its
 //! processes bind that IP instead of the wildcard, so many sandboxes co-locate on a
 //! node without colliding on a shared port (the macOS stand-in for a per-sandbox IP).

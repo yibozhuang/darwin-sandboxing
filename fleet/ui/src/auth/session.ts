@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The browser's half of fleet's bearer-token auth.
  *

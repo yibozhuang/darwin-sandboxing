@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! OIDC bearer-token authentication — the **human** auth path, alongside static tokens and
 //! per-node certificates. This is the equivalent of a Kubernetes apiserver's
 //! `--oidc-issuer-url`: a caller presents a JWT issued by a trusted identity provider, the

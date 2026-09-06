@@ -4,6 +4,8 @@ description: Sandbox a process with dsbx and understand its runtime on macOS. Us
 compatibility: macOS only (Seatbelt/SBPL, mach APIs). Creating utun/pf/aliases needs sudo; running a plain sandbox does not.
 ---
 
+<!-- SPDX-License-Identifier: MIT -->
+
 # dsbx runtime (sandbox on stock macOS)
 
 dsbx runs a bare process under a Seatbelt sandbox + UID drop + chroot, with resource control,
@@ -128,7 +130,7 @@ these policies from Dsbxfiles.
   a profile stops compiling between 4096 and 8192 port filters (~230 ms at 4096), which is
   the other reason "deny every port individually" was never viable.
 - **GPU/Metal works** under the sandbox with `allow_gpu` (mach-lookup to the Metal services) —
-  validated with real MLX inference, including memory caps + mutual isolation of co-located jobs.
+  validated with GPU compute workloads, including memory caps + mutual isolation of co-located jobs.
 - **Test-fixture trap:** a memhog that writes-but-never-reads pages gets its stores dead-eliminated
   at `-O2` → nothing becomes resident → the memory cap never trips. Fixtures must read touched
   memory back into a printed checksum.

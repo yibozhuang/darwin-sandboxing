@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The Node list — the page that has to survive 5000 rows.
  *

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Cluster tokens that carry their own trust anchor.
 //!
 //! A token looks like `flt_<role>_<ca-fingerprint>_<secret>`, e.g.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Validates every manifest in fleet/examples/ parses into well-formed objects, so the
 //! documented examples can't rot. Also applies them against an in-process server to
 //! confirm they're accepted end to end.

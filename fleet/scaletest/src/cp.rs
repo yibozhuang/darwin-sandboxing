@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The control-plane cluster under test: real `fleet server` processes (Raft), spawned
 //! and joined via the actual `--join` flow, torn down on Drop. Supports voters (write
 //! quorum) plus non-voting learners (read replicas), so agents can spread their read

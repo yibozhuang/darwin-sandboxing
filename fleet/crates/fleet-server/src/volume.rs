@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The volume controller. Every volume an App declares gets a `Volume` object — the
 //! lifecycle record of its persistent data. **One object per (App, volume name)**, not
 //! per replica (the scale model: object count scales with apps, never sandboxes); the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Routing plus the one piece of global state that isn't server state: whether we have a
  * token the control plane accepts.

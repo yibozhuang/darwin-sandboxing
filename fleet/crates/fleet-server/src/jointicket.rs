@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Per-node, single-use join tickets — what proves a first-time joiner should be issued
 //! *this specific node's* identity, not just any name it asks for.
 //!

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! dsbx — a per-process sandbox + resource supervisor for stock macOS.
 //!
 //! Composes documented public interfaces: Seatbelt (sandbox_init) for isolation,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Browser session auth — the **backend-for-frontend (BFF)**. The control plane, which
 //! already serves the dashboard, runs the OIDC Authorization Code flow *itself*: the browser
 //! is redirected to the identity provider, comes back to `/auth/callback`, and leaves holding

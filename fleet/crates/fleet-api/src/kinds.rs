@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Built-in resource kinds + the kind registry.
 //!
 //! Typed specs are conveniences that (de)serialize into an [`Object`](crate::Object)'s

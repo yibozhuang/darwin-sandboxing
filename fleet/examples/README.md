@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet examples
 
 End-to-end, **runnable** examples. Each is its own folder with a real app (a `Dsbxfile`

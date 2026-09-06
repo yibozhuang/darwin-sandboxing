@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Priority, node-label placement, and cross-App affinity. (Placement STRATEGY is a
 # cluster-wide scheduler setting, not per-App — see ../docs/api.md.) All three apps run
 # the same worker image.

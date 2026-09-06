@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Rewrite an address of an IPv4 packet in place.
 //!
 //! Used on the overlay's egress path to stamp a sandbox's own address onto traffic that left

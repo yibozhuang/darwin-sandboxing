@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! fleet — the single orchestrator binary. One binary, several modes: `server`
 //! (control plane), and later `agent` (node) and client subcommands. Local dev and
 //! a datacenter run the same binary; only flags differ.

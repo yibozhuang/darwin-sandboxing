@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration test for the per-node log server: start it, then fetch a sandbox's log
 //! and the node metrics over HTTP. Covers fleet-agent/src/logserver.rs.
 

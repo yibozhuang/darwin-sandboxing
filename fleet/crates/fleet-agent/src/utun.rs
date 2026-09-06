@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! macOS `utun` device — the overlay's tunnel interface (docs/networking.md, "L1 · Reach").
 //! Created from code via the kernel-control socket; carries IP packets, each framed
 //! with a 4-byte protocol-family prefix (`htonl(AF_INET)`). Blocking `recv`/`send`;

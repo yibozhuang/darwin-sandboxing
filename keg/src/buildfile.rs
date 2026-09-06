@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A generic, declarative build file (`Dsbxfile`) for any workload.
 //!
 //! It declares the workload's *identity* and the *capabilities* it needs:

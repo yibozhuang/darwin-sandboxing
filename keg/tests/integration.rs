@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end tests driving the built `keg` binary. Each test gets an isolated
 //! `$KEG_ROOT` (store + containers + cache) and `$DSBX_ROOT`, so they're
 //! parallel-safe. Tests that actually run a sandbox need the sibling `dsbx`

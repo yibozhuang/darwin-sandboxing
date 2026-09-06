@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Root-gated test for the overlay egress path (networking step 3b): a packet a
 //! sandbox sends to a remote node's /24 is routed out the utun, picked up by the
 //! forwarder, and UDP-delivered to the peer that owns that /24. The peer here is a

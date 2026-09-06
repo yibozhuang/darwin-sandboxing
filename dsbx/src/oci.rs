@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Best-effort OCI runtime-spec import (the portable subset macOS can honor).
 //!
 //! We map the *portable* subset of an OCI `config.json` onto our native policy —

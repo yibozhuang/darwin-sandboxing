@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! OpenAPI 3.1 spec, **generated from the code** — the schemas come straight from the
 //! Rust spec types via `schemars` (so they can't drift from `AppSpec` etc.), the kind
 //! list comes from the registry, and the paths mirror the uniform CRUD router. Emit it

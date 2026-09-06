@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * One Node: its capacity, what the scheduler has committed to it, and what is running
  * on it. Cordon and drain are `fleet cordon`/`fleet drain` — the dashboard reads.

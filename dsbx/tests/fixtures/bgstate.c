@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // bgstate: print this process's Darwin background-QoS state. dsbx's `background`
 // flag calls setpriority(PRIO_DARWIN_PROCESS, .., PRIO_DARWIN_BG); a process in
 // that tier reports getpriority(PRIO_DARWIN_PROCESS)==1 (else 0). This is the

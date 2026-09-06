@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Raft log storage: replicated entries in memory, persisted **append-only** to disk.
 //! Appends write only the new entries (O(new)) so a write burst — thousands of nodes
 //! registering — doesn't rewrite the whole log each time (that was O(n²)). The rare

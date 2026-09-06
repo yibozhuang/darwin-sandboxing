@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The node's **secrets key**: a P-256 keypair used to unwrap the data keys of `Secret`s
 //! this node is entitled to (see `fleet/docs/secrets.md`).
 //!

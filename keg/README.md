@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # keg
 
 The **CLI** for building, shipping, and running sandboxed images on macOS, built

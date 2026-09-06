@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 COPY ./node.sh app/node.sh
 CMD ["/bin/sh","${BUNDLE}/app/node.sh"]
 ENV PATH=/usr/bin:/bin

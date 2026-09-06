@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `RemoteStore` — the [`Store`] trait backed by the control plane's REST API, so a
 //! standalone `fleet agent` process reconciles against a *remote* control plane
 //! using the exact same [`reconcile`](crate::reconcile) loop as the in-process

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet roadmap
 
 Open follow-ups. Architecture is in [design.md](design.md); the networking model in

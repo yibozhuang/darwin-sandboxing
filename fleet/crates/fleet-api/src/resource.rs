@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The generic resource envelope. Every object in the cluster — built-in or a
 //! user-defined custom kind — is stored and served as an [`Object`]: a typed
 //! `metadata` header plus free-form `spec` (desired, user-owned) and `status`

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The real node runtime: implements [`Runtime`] over `keg::instance` (which runs
 //! sandboxes via dsbx). Each App replica `<app>-<i>` maps to one keg instance.
 //! keg's calls are synchronous (they spawn dsbx), so they run on the blocking pool

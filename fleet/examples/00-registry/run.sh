@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # Build + deploy the in-cluster registry, and verify it serves the OCI v2 API.
 # (up.sh already does this; this script lets you run example 00 on its own.)
 EX_DIR=$(cd "$(dirname "$0")/.." && pwd)

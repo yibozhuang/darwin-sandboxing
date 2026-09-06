@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // spin <seconds>: busy-loop burning CPU for <seconds> of wall time.
 // Used to verify the cpu_percent throttle: unthrottled it pegs ~100% of a core.
 #include <stdlib.h>

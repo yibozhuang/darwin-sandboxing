@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A tiny, dependency-free OCI **Distribution v2** registry — enough to `keg push`
 //! to and `keg pull`/fleet-pull from. std-only, so it builds with a single `rustc`
 //! and runs as a self-contained binary inside a keg image / fleet App.

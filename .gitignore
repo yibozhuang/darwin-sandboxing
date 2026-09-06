@@ -1,4 +1,18 @@
+# SPDX-License-Identifier: MIT
+
 target/
 *.swp
 .DS_Store
 
+# Local agent permissions, environment files, credentials and runtime state.
+.claude/settings.local.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.fleet/
+.dsbx/
+.keg/

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The table every list page uses. Virtualized, so a 5000-node cluster renders a few
  * dozen rows rather than five thousand.

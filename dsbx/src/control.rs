@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Control socket for joined `exec`.
 //!
 //! `dsbx exec` can't put a process into the sandbox's process group from the CLI

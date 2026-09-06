@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Raft-replicated control-plane store (P2b). The whole cluster state (every
 //! resource) is a Raft state machine; mutations are proposed to the leader, and
 //! once committed they apply on every node. This lives entirely behind the

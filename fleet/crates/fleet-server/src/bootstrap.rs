@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The bootstrap endpoint: how a brand-new node or CLI learns to trust this cluster.
 //!
 //! `GET /bootstrap` returns the cluster's CA certificate and its advertised address.

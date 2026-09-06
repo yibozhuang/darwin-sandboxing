@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The icon set. Hand-drawn geometry rather than an icon package: eight glyphs is not
  * worth a dependency, and inline SVG inherits `currentColor` so it themes for free and

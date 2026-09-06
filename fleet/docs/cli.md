@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet CLI reference
 
 One binary (`fleet`) is the control plane, the node agent, and the client.

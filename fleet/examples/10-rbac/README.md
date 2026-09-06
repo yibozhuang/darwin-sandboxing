@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 10 · RBAC — roles + namespace multi-tenancy
 
 Access control is by **bearer token → principal**. A principal has a role and, optionally,

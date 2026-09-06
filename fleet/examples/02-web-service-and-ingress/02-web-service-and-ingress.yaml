@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Expose a web app to peers (Service) and to the outside (Ingress).
 #
 # An App with `ports` automatically gets a Service of the same name; its endpoints track

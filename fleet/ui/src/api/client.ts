@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The REST client. Same-origin: the control plane serves this page and the API, so
  * there is no base URL to configure and no CORS to negotiate.

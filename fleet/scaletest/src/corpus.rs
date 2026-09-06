@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A **fidelity corpus**: one object of every kind the API can create, seeded into a
 //! dedicated namespace so a migration is verified against the whole data model.
 //!

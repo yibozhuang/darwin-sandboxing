@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! End-to-end test of the control-plane controllers running together against a store:
 //! scheduler, service, network, and subnet loops reconcile an App the whole way from
 //! "created" to "placed + subnet + network cidr + Service endpoints". Covers the

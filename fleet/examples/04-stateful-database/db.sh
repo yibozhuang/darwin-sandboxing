@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # A stand-in "database" that proves its volume survives restarts + reschedules.
 DATA=${DATA_DIR:-/tmp/db}
 mkdir -p "$DATA"

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # keg examples
 
 Build any of these with `keg build -f <Dsbxfile> -t <name:tag>` (the tag names the

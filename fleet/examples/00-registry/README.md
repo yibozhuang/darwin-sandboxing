@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 00 · An image registry, running on fleet
 
 Every other example follows the same loop: **build an image → push it to a registry →

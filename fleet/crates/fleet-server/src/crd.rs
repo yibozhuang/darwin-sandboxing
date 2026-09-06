@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The ResourceDefinition controller. Applying a `ResourceDefinition` registers a
 //! new kind at runtime — the generic apiserver then serves it (CRUD + watch) with
 //! no new code or restart, fulfilling the "extend the API with custom resources"

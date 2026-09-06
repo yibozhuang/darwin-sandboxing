@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Locating the `fleet` binary the control plane runs from.
 
 use anyhow::{Context, Result};

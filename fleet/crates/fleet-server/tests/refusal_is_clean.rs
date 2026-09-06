@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A refused request must come back as a refusal — not as a broken connection.
 //!
 //! The auth middleware rejects before any handler runs, so the request's body is still in

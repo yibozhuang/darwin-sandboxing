@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Root-gated test for the Rust utun device (networking step 3a). Creates a utun,
 //! assigns a subnet, routes a peer subnet to it, and confirms a packet the kernel
 //! routes out the utun is captured off the device — the overlay's egress primitive.

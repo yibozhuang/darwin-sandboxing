@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # keg-compose.yml — declare several sandboxes and run them together.
 #   keg compose up            # build (if needed) + start all, in dependency order
 #   keg compose up web        # ...or just web (and its dependencies)

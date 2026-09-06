@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 09 · Custom resources — define, consume, and write a controller
 
 Extend the API with your own kind (**no server rebuild**), use it like a built-in, and

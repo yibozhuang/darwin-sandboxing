@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the CLI's HTTP client: run a real apiserver in-process and
 //! drive `fleet::client::Client` (the code behind `fleet get/apply/scale/...`) against
 //! it. Covers fleet/src/client.rs end to end.

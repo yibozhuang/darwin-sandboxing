@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # dsbx — a sandbox runtime for macOS
 
 Run a process **bare-metal** (no VM) with isolation and CPU/memory limits, using

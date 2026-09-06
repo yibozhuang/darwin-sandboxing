@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Self-contained MLX Qwen image — standalone python + mlx-lm built from scratch.
 #   keg build -f Dsbxfile.qwen -t mlx-qwen:14b
 #   keg run --network mlx-qwen:14b     # first run downloads weights to ${MODEL_CACHE}

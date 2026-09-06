@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Thin FFI layer for macOS interfaces not exposed by the `libc` crate.
 //!
 //! We apply an inline SBPL profile with libsandbox's **container-based** API

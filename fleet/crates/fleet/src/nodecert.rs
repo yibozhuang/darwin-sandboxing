@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A node's own identity: asking the control plane for a certificate, and keeping it fresh.
 //!
 //! The agent generates its keypair locally and sends only a **certificate signing

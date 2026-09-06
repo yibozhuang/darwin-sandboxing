@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The `fleet` CLI client: a thin, synchronous REST client over the apiserver so
 //! the orchestrator is usable from the command line — `get`, `apply -f`, `delete`,
 //! `scale`. Manifests are YAML or JSON (both parse via the YAML reader). Kept

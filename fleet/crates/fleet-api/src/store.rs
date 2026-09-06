@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The storage abstraction. Everything above it (apiserver, controllers) speaks
 //! [`Store`]; the backend can be the in-memory map here (P0) or a Raft-replicated
 //! state machine (P2) without any caller change. Keys are `(kind, namespace,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the bind() interposer (networking Layer 0).
 //!
 //! They prove the whole chain — build.rs's universal dylib, injection at exec, and the

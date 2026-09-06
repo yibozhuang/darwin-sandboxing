@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the Raft-backed control plane: bootstrap a single-node Raft
 //! group in-process, drive CRUD through consensus (exercises the state machine, log,
 //! and store), verify it persists across a restart, and hit the /raft/status RPC.

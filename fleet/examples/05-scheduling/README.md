@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 05 · Scheduling — priority, node-label placement, cross-App affinity
 
 Placement **strategy** is a cluster-wide scheduler setting, *not* an App field (the

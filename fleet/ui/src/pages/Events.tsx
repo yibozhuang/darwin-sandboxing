@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The event stream — "why is my app doing that".
  *

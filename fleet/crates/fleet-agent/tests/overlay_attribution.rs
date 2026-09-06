@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Root-gated end-to-end test: does an anonymous packet really leave the node carrying the
 //! address of the sandbox that sent it?
 //!

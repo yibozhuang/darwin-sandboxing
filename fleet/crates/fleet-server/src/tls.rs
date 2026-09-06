@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! TLS for the control plane. `gen_certs` mints a small PKI (a CA + a server cert +
 //! a client cert) so a cluster can run encrypted with mutual authentication;
 //! `serve_tls` runs the apiserver over HTTPS, optionally requiring a client cert

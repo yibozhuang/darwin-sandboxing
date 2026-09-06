@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * The token screen. Shown when the API answers 401 — including on first load, since a
  * cluster with no tokens configured is open and never gets here at all.

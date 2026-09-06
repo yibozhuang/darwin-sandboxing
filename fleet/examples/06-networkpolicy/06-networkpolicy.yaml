@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Lock down who can reach whom (Layer 3 policy).
 #
 # By default any sandbox can reach any other. A NetworkPolicy names a `target` App and

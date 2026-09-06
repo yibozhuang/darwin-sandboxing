@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # fleet design
 
 **fleet** is an orchestrator for running sandboxed processes (dsbx/keg) across a large

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Private listen ports for replicas that bind their own sockets.
 //!
 //! # The gap this closes

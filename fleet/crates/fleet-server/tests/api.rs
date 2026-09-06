@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Integration tests for the apiserver: spin up `serve`/`serve_with` on a free port
 //! in a background runtime and drive it over real HTTP. Covers the router, handlers,
 //! error paths, watch, metrics, and the auth/RBAC middleware end to end.

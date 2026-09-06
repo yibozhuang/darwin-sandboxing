@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # dsbx command + feature surface
 
 The full command set (the main `SKILL.md` covers the model + macOS pitfalls). dsbx sandboxes a

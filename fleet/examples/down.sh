@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # Tear down the local cluster started by up.sh, and stop any sandboxes it ran.
 EX_DIR=$(cd "$(dirname "$0")" && pwd)
 . "$EX_DIR/lib.sh"

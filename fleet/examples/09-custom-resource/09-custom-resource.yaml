@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Extend the API with your own kind — no server rebuild — AND run an operator for it.
 # Apply a ResourceDefinition and the kind is immediately routable at /api/v1/<plural>
 # with the same verbs/watch/`fleet get` as built-ins (spec/status are free-form JSON).

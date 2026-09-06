@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Networking — how a workload is reached, and by whom.
  *

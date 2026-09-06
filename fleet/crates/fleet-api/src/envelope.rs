@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Envelope encryption for `Secret` — see `fleet/docs/secrets.md`.
 //!
 //! A secret's value is encrypted **once** with a random data key (DEK). The DEK is then

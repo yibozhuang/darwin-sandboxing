@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Exercises the `fleet` binary's command dispatch (main.rs) by running it as a
 //! subprocess against an in-process apiserver. The client subcommands exit cleanly, so
 //! their coverage is collected. The server itself runs in-process (its startup is

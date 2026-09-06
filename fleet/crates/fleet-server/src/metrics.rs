@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Runtime metrics + request observability. Store-derived gauges are rendered on
 //! demand in `/metrics` (see `lib::metrics`); this module holds the process-lifetime
 //! HTTP counters (updated by the request middleware) and the middleware itself, which

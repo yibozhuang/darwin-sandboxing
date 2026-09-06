@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Shared HTTP client construction for the CLI and the agent, so both authenticate
 //! identically from the environment:
 //!   - `FLEET_TOKEN`        — bearer token on every request

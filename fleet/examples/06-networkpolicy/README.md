@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 06 · NetworkPolicy — who can reach whom
 
 By default any sandbox can reach any other. A `NetworkPolicy` makes an App **default-deny

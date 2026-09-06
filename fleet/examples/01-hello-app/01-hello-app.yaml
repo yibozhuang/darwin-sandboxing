@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # The simplest thing you can deploy: an App = an image + a replica count.
 # The scheduler places the replicas on ready nodes; the agent runs each as a dsbx sandbox.
 kind: App

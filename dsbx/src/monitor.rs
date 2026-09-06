@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Soft resource enforcement + accounting for limits stock macOS won't cap.
 //!
 //!   * memory: poll `phys_footprint`; on breach SIGTERM, then SIGKILL after a grace.

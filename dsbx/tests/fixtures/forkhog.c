@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // forkhog <mib> <seconds>: parent forks one child; the CHILD allocates+touches
 // <mib> MiB while the parent just waits. Used to prove resource accounting must
 // sum the whole process tree, not just the leader (whose own footprint is tiny).

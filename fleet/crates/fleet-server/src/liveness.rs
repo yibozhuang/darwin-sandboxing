@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! In-memory node liveness. Heartbeats are high-churn (every node,
 //! every tick) and must NOT hit the durable store — at 5K nodes that would be
 //! thousands of Raft/disk writes per second. Agents POST `/heartbeat`; the control

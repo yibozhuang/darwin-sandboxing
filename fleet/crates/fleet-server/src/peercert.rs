@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Getting the client certificate's identity from the TLS handshake into the request.
 //!
 //! rustls verifies a client certificate against the cluster CA during the handshake, but

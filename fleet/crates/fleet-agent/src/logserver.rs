@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! A tiny per-node endpoint serving a sandbox's output (`/logs/:name`) and running a
 //! command inside it (`/exec/:name`) — the node-local half of `fleet logs` / `fleet exec`.
 //!

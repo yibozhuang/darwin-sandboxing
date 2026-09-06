@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // fdhog: open /dev/null until it fails; print how many succeeded. Used to verify
 // RLIMIT_NOFILE — under a low max_open_files the count should be small.
 #include <fcntl.h>

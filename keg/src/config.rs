@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! User defaults at `~/.keg/config.toml` (next to the store). Keeps the CLI
 //! terse: a default registry for short push/pull targets, default build args,
 //! and per-registry settings.

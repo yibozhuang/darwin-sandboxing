@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // forkspin <seconds>: parent forks one child; BOTH busy-loop for <seconds>.
 // Two cores' worth of CPU — used to verify the exit summary reports tree-wide
 // CPU (≈ 2*seconds), not just the leader's (≈ seconds).

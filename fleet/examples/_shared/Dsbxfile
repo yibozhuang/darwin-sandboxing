@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Shared base image for the HTTP-app examples (02, 03, 06). It carries the compiled
 # httpapp binary plus its run config (CMD + NETWORK). Child images do `FROM httpbase:1`
 # and only declare what differs (their ENV) — no re-compiling or re-COPYing the binary.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Holistic placement: **Filter → Score → Pick**. Every placement decision filters
 //! nodes to the feasible ones (hard constraints), scores each feasible node on several
 //! weighted dimensions, and picks the highest.

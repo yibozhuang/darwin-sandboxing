@@ -1,4 +1,8 @@
+# SPDX-License-Identifier: MIT
+
 [package]
+license.workspace = true
+repository.workspace = true
 name = "fleet-scaletest"
 version.workspace = true
 edition.workspace = true

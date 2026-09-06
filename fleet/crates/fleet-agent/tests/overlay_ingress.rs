@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Root-gated: does a datagram from a peer node actually reach the local sandbox socket?
 //!
 //! The egress half of the overlay is covered by `overlay.rs` (a packet routed out the utun is

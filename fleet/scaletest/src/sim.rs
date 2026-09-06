@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The simulated fleet: many in-process fleet-agents, each as close to a real node as
 //! practical. Every agent is a real `fleet_agent::run` reconcile loop with a mocked
 //! runtime (running an app is a no-op) and **its own HTTP connections** (like a

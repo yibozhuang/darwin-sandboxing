@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Guarantee `fleet/ui/dist` exists before `include_dir!` reads it at compile time.
 //!
 //! The dashboard is a TypeScript SPA built by `make ui`, and its output is gitignored —

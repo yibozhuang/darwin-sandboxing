@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 COPY ./worker.sh app/worker.sh
 CMD ["/bin/sh","${BUNDLE}/app/worker.sh"]
 ENV PATH=/usr/bin:/bin

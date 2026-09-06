@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # dsbx examples
 
 Runnable, commented policies. Each header shows the exact command(s) to try.

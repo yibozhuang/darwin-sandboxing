@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! The client config — how `fleet` knows which cluster to talk to and how to prove who
 //! it is, without exporting environment variables by hand.
 //!

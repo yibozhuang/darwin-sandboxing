@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // fleet-sekeyd — Secure Enclave key operations for the fleet agent.
 //
 // WHY THIS EXISTS AS A SEPARATE, NON-RUST BINARY

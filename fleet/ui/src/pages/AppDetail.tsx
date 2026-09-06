@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * One App: what it asks for, where its replicas landed, and what they are doing.
  *

@@ -4,6 +4,8 @@ description: Run and debug a fleet cluster locally — start a single-machine co
 compatibility: macOS. No sudo for basic runs; per-sandbox IP networking (Service/Ingress/NetworkPolicy/overlay) needs sudo.
 ---
 
+<!-- SPDX-License-Identifier: MIT -->
+
 # Run & debug a local fleet cluster
 
 ## Bring one up

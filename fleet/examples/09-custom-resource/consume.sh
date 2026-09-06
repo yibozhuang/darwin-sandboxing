@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+
 # How a CLIENT consumes a custom resource: it's just the generic REST API — the same
 # endpoints/verbs as built-in kinds. No SDK, no per-kind code.
 SERVER=${FLEET_SERVER:-http://127.0.0.1:7070}

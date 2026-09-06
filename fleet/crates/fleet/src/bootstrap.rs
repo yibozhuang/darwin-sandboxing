@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `fleet bootstrap` — stand up a control plane, or join a node to one, as a managed
 //! launchd service.
 //!

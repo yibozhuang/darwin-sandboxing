@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # 03 · Health checks + safe rolling updates
 
 `health` makes the agent probe each replica; `max_unavailable` bounds a rolling update.

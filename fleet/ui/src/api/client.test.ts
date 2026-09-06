@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, api } from "./client";
 import type { ObjectList } from "./types";

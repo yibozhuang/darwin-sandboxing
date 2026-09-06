@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Every replica in the cluster, and the node it landed on.
  *

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 // memhog <mib> <seconds>: allocate and touch <mib> MiB, then sleep <seconds>.
 // We write every page AND read it back into a checksum the program returns/prints,
 // so the compiler can't dead-store-eliminate the writes (they become resident).

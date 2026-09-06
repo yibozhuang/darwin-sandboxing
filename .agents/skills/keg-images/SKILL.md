@@ -4,6 +4,8 @@ description: Build, ship, and run sandboxed images with keg. Use when authoring 
 compatibility: macOS. keg runs the dsbx binary; sandboxed builds/runs work without root.
 ---
 
+<!-- SPDX-License-Identifier: MIT -->
+
 # Build & run images with keg
 
 keg is a docker-like tool on dsbx: pure-Rust OCI Distribution v2 (build/push/pull), an image

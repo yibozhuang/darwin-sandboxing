@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Networking model
 
 fleet gives every sandbox its **own IP address** and lets it listen on its **standard

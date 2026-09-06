@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! `keg compose` — declare a set of sandboxes in one file and bring them up or
 //! down together. Each service becomes a managed instance named `<project>-<svc>`;
 //! orchestration is a thin layer over `keg::{builder, instance}`.

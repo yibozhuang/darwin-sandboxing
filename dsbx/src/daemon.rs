@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Detached supervisor: run a sandbox in the background (`run -d`).
 //!
 //! Double-forks so the supervisor is reparented to launchd and outlives the CLI.

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 name: Release
 
 # Cut a release by pushing a tag, e.g.  git tag v0.1.0 && git push origin v0.1.0
@@ -22,6 +24,9 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.2
 
       - name: Tag must match the crate version
         run: |
@@ -44,6 +49,8 @@ jobs:
           cache-dependency-path: fleet/ui/package-lock.json
       - name: Build the web dashboard
         run: make ui
+      - name: Generate Rust dependency notices
+        run: make notices
       - name: The release must not ship the placeholder page
         run: |
           set -euo pipefail
@@ -79,6 +86,11 @@ jobs:
             chmod +x "$DIST/$bin"
           done
           cp README.md "$DIST/README.md"
+          cp LICENSE "$DIST/LICENSE"
+          test -s target/notices/RUST_THIRD_PARTY_NOTICES.txt
+          test -s fleet/ui/dist/THIRD_PARTY_NOTICES.txt
+          cp target/notices/RUST_THIRD_PARTY_NOTICES.txt "$DIST/RUST_THIRD_PARTY_NOTICES.txt"
+          cp fleet/ui/dist/THIRD_PARTY_NOTICES.txt "$DIST/UI_THIRD_PARTY_NOTICES.txt"
           tar -czf "${DIST}.tar.gz" "$DIST"
           shasum -a 256 "${DIST}.tar.gz" | tee "${DIST}.tar.gz.sha256"
           echo "--- universal binaries ---"

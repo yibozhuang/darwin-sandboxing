@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 /**
  * Live updates over `GET /api/v1/{plural}?watch=true`, which is a Server-Sent Events
  * stream.

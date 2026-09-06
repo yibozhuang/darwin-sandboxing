@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 # Namespaces group resources per team / environment. Most kinds are namespaced; client
 # commands take -n <namespace>.
 ---

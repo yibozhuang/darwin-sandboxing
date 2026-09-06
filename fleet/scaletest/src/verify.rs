@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+
 //! Migration fidelity: compare a source cluster's snapshot against the target's, object
 //! by object and field by field.
 //!
