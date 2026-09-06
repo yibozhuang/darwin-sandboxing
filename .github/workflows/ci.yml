@@ -40,17 +40,23 @@ jobs:
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: make oss-check
-      - name: Scan newly introduced commits
+      - name: Scan commit history
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          # A first push has no previous commit; its current snapshot was checked above.
-          if [[ -n "$BASE_SHA" && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
-            gitleaks git . --config .gitleaks.toml --log-opts="$BASE_SHA..$HEAD_SHA" --redact --no-banner --ignore-gitleaks-allow
-            git log --format=%B "$BASE_SHA..$HEAD_SHA" | gitleaks stdin --config .gitleaks.toml --redact --no-banner --ignore-gitleaks-allow
+          # A force-push can remove the previous commit from a fresh checkout.
+          # Scan the full new history unless the base exists and is an ancestor.
+          scan_head=$(git rev-parse --verify "${HEAD_SHA}^{commit}")
+          scan_range="$scan_head"
+          if [[ -n "${BASE_SHA:-}" ]] &&
+            scan_base=$(git rev-parse --verify "${BASE_SHA}^{commit}" 2>/dev/null) &&
+            git merge-base --is-ancestor "$scan_base" "$scan_head"; then
+            scan_range="$scan_base..$scan_head"
           fi
+          gitleaks git . --config .gitleaks.toml --log-opts="$scan_range" --redact --no-banner --ignore-gitleaks-allow
+          git log --format=%B "$scan_range" | gitleaks stdin --config .gitleaks.toml --redact --no-banner --ignore-gitleaks-allow
       - run: make notices
 
   lint-and-test:
