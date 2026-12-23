@@ -10,7 +10,7 @@ import { appReady, createdAt, type App } from "@/api/types";
 import { IconApps } from "@/components/icons";
 import { DataTable, type Column } from "@/components/DataTable";
 import { FilterInput, PageHeader, StreamBadge } from "@/components/page";
-import { Card, Mono, Pill, formatAge } from "@/components/ui";
+import { Card, Mono, Pill, Age } from "@/components/ui";
 
 export function Apps() {
   const navigate = useNavigate();
@@ -53,10 +53,11 @@ export function Apps() {
     {
       key: "ready",
       header: "Ready",
-      width: "7rem",
+      width: "9rem",
       numeric: true,
       render: (a) => {
         const { ready, desired, healthy } = appReady(a);
+        if (!desired) return <Pill tone="muted">Scaled to zero</Pill>;
         return (
           <Pill tone={healthy ? "ok" : ready === 0 ? "bad" : "warn"}>
             {ready}/{desired}
@@ -71,7 +72,7 @@ export function Apps() {
       numeric: true,
       render: (a) => {
         const placed = a.status?.scheduledReplicas ?? 0;
-        const desired = a.spec?.replicas ?? 0;
+        const { desired } = appReady(a);
         // Below desired means the scheduler found nowhere to put them — a different
         // failure from placed-but-not-starting, and the one that needs capacity.
         return <span className={placed < desired ? "text-bad" : ""}>{placed}</span>;
@@ -89,7 +90,7 @@ export function Apps() {
       header: "Age",
       width: "5rem",
       numeric: true,
-      render: (a) => formatAge(createdAt(a)),
+      render: (a) => <Age since={createdAt(a)} />,
     },
   ];
 
@@ -109,7 +110,7 @@ export function Apps() {
       {error ? (
         <Card className="p-4 text-sm text-bad">{(error as Error).message}</Card>
       ) : (
-        <Card className="overflow-hidden">
+        <Card className="overflow-x-auto">
           <DataTable
             rows={rows}
             columns={columns}

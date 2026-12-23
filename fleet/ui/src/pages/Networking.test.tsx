@@ -88,6 +88,16 @@ describe("Networking", () => {
     expect(screen.getByText(":9090")).toBeInTheDocument();
   });
 
+  it("shows egress-only policies without implying an inbound restriction", async () => {
+    mockApi({ "/api/v1/networkpolicies": list([
+      { metadata: { name: "out" }, spec: { target: "web", allow_to: ["api"] } },
+    ]) });
+    renderWithProviders(<Networking />);
+    expect(await screen.findByText("unrestricted")).toBeInTheDocument();
+    expect(screen.getByText("api")).toBeInTheDocument();
+    expect(screen.queryByText(/deny all inbound/)).not.toBeInTheDocument();
+  });
+
   it("says nothing is exposed rather than showing an empty grid", async () => {
     mockApi({ "/api/v1/services": list([]), "/api/v1/ingresses": list([]) });
     renderWithProviders(<Networking />);

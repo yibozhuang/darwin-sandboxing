@@ -29,7 +29,7 @@ import {
   PageHeader,
   StreamBadge,
 } from "@/components/page";
-import { Card, Empty, Mono, Section, Spinner, formatAge } from "@/components/ui";
+import { Card, Empty, Mono, Section, Spinner, Age } from "@/components/ui";
 
 export function useKinds() {
   return useQuery({
@@ -118,7 +118,7 @@ export function ResourceList() {
       width: "9rem",
       render: (o) => <Mono>{statusHint(o)}</Mono>,
     },
-    { key: "age", header: "Age", width: "5rem", numeric: true, render: (o) => formatAge(createdAt(o)) },
+    { key: "age", header: "Age", width: "5rem", numeric: true, render: (o) => <Age since={createdAt(o)} /> },
   ];
 
   return (
@@ -143,7 +143,7 @@ export function ResourceList() {
       {error ? (
         <Card className="p-4 text-sm text-bad">{(error as Error).message}</Card>
       ) : (
-        <Card className="overflow-hidden">
+        <Card className="overflow-x-auto">
           <DataTable
             rows={rows}
             columns={columns}
@@ -165,6 +165,8 @@ export function ResourceDetail() {
   // A cluster-scoped object has an empty namespace, which can't be a path segment — the
   // list links it as "-" and it is turned back here.
   const ns = namespace === "-" ? "" : namespace;
+  const { data: kinds } = useKinds();
+  const clusterScoped = Array.isArray(kinds) && kinds.some((k) => k.plural === plural && !k.namespaced);
   const query = useObject(plural, ns, name);
   const { data: obj, isPending } = query;
   const error = loadError(query);
@@ -197,10 +199,10 @@ export function ResourceDetail() {
         <KeyValues
           items={[
             ["Name", obj.metadata.name, true],
-            ["Namespace", obj.metadata.namespace || "cluster-scoped", true],
+            ["Namespace", clusterScoped || !obj.metadata.namespace ? "cluster-scoped" : obj.metadata.namespace, true],
             ["Kind", `${obj.kind} (${obj.apiVersion})`, true],
             ["Resource version", obj.metadata.resource_version],
-            ["Age", formatAge(createdAt(obj))],
+            ["Age", <Age since={createdAt(obj)} />],
             [
               "Labels",
               Object.entries(obj.metadata.labels ?? {})

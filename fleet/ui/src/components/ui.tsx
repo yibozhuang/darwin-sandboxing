@@ -5,7 +5,7 @@
  * beats a component library, and keeps the bundle in the range where the whole
  * dashboard ships inside the control-plane binary.
  */
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 
 export type Tone = "ok" | "warn" | "bad" | "muted";
 
@@ -65,7 +65,7 @@ export function Section({
   children: ReactNode;
 }) {
   return (
-    <Card className="overflow-hidden">
+    <Card className="overflow-x-auto">
       <div className="flex items-center gap-2 border-b border-line bg-surface-2/40 px-4 py-2.5">
         {icon && <span className="text-muted">{icon}</span>}
         <h2 className="text-sm font-semibold text-ink">{title}</h2>
@@ -229,12 +229,25 @@ export function formatBytes(bytes: number): string {
   return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n * 10) / 10} ${units[i]}`;
 }
 
+export function formatPercent(pct: number): string {
+  return pct > 0 && pct < 1 ? "<1%" : `${pct.toFixed(0)}%`;
+}
+
 export function formatCores(cores: number): string {
   if (!Number.isFinite(cores)) return "0";
   // A measured sliver of a core would round to "0.0", which reads as "doing nothing"
   // beside a memory figure that plainly says otherwise. Say it is small instead.
   if (cores > 0 && cores < 0.1) return cores < 0.001 ? "<0.001" : cores.toFixed(3);
   return cores >= 100 ? Math.round(cores).toLocaleString() : cores.toFixed(1);
+}
+
+function subscribeClock(tick: () => void) {
+  const timer = setInterval(tick, 1000);
+  return () => clearInterval(timer);
+}
+
+export function Age({ since }: { since: number }) {
+  return useSyncExternalStore(subscribeClock, () => formatAge(since));
 }
 
 /** Compact age from unix seconds, matching what `fleet get` prints. */

@@ -52,6 +52,17 @@ export function loadError(q: { error: unknown; failureReason?: unknown }): unkno
   return q.error ?? q.failureReason ?? null;
 }
 
+/** Usage is added on read. Stored watch events would overwrite those measurements. */
+export function useUsageList<P extends "apps" | "nodes">(plural: P) {
+  const query = useQuery({
+    queryKey: ["usage", plural],
+    queryFn: () => api.listAll(plural),
+    // Allow five seconds per page on large clusters.
+    refetchInterval: ({ state }) => 5_000 * Math.ceil((state.data?.items.length || 1) / 500),
+  });
+  return { items: query.data?.items ?? [], isPending: query.isPending, error: loadError(query) };
+}
+
 export interface WatchedList<T> {
   items: T[];
   isPending: boolean;
@@ -101,11 +112,22 @@ export function useWatchedList<P extends string>(
       () => setStream((s) => (s === "connecting" ? "polling" : s)),
       WATCH_GRACE_MS,
     );
+    let missed = false;
     const stop = watchKind(
       plural,
       {
-        onOpen: () => setStream("live"),
-        onError: () => setStream("reconnecting"),
+        onOpen: async () => {
+          // No replay. Keep incoming frames buffered until the gap is closed.
+          if (missed) {
+            await queryClient.refetchQueries({ queryKey: key, exact: true }, { throwOnError: true });
+          }
+          missed = false;
+          setStream("live");
+        },
+        onError: () => {
+          missed = true;
+          setStream("reconnecting");
+        },
         onEvent: (event) => {
           queryClient.setQueryData<ObjectList<ObjectOf<P>>>(key, (prev) =>
             prev ? { ...prev, items: applyEvent(prev.items, event) } : prev,

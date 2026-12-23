@@ -9,10 +9,10 @@
  */
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { useWatchedList } from "@/api/useWatchedList";
+import { useUsageList } from "@/api/useWatchedList";
 import { deriveReplicas, type Replica } from "@/api/replicas";
 import { DataTable, type Column } from "@/components/DataTable";
-import { FilterInput, PageHeader, StreamBadge } from "@/components/page";
+import { FilterInput, PageHeader } from "@/components/page";
 import { IconApps } from "@/components/icons";
 import { Card, Mono, Pill, formatBytes, formatCores } from "@/components/ui";
 
@@ -31,7 +31,7 @@ function Usage({ measured, reserved }: { measured: string | null; reserved: stri
 }
 
 export function Replicas() {
-  const { items, isPending, error, stream } = useWatchedList("apps");
+  const { items, isPending, error } = useUsageList("apps");
   const [params, setParams] = useSearchParams();
   const [filter, setFilter] = useState("");
 
@@ -65,7 +65,7 @@ export function Replicas() {
     {
       key: "app",
       header: "App",
-      width: "12rem",
+      width: "10rem",
       render: (r) => (
         <Link
           to={`/apps/${r.namespace}/${r.app}`}
@@ -78,7 +78,7 @@ export function Replicas() {
     {
       key: "node",
       header: "Node",
-      width: "16rem",
+      width: "12rem",
       render: (r) => (
         <Link to={`/nodes/${r.node}`} className="transition-colors hover:text-accent">
           <Mono>{r.node}</Mono>
@@ -161,16 +161,13 @@ export function Replicas() {
           )
         }
         actions={
-          <>
-            <FilterInput value={filter} onChange={setFilter} placeholder="Filter replicas…" />
-            <StreamBadge state={stream} />
-          </>
+          <FilterInput value={filter} onChange={setFilter} placeholder="Filter replicas…" />
         }
       />
       {error ? (
         <Card className="p-4 text-sm text-bad">{(error as Error).message}</Card>
       ) : (
-        <Card className="overflow-hidden">
+        <Card className="overflow-x-auto">
           <DataTable
             rows={rows}
             columns={columns}

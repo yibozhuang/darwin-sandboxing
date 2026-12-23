@@ -12,7 +12,7 @@ import { createdAt, type ClusterEvent } from "@/api/types";
 import { IconEvents } from "@/components/icons";
 import { DataTable, type Column } from "@/components/DataTable";
 import { FilterInput, PageHeader, StreamBadge } from "@/components/page";
-import { Button, Card, Mono, Status, formatAge } from "@/components/ui";
+import { Button, Card, Mono, Status, Age } from "@/components/ui";
 
 export function Events() {
   const { items, isPending, error, stream } = useWatchedList("events");
@@ -42,7 +42,7 @@ export function Events() {
       header: "Age",
       width: "4.5rem",
       numeric: true,
-      render: (e) => formatAge(createdAt(e)),
+      render: (e) => <Age since={createdAt(e)} />,
     },
     {
       key: "reason",
@@ -104,7 +104,7 @@ export function Events() {
       {error ? (
         <Card className="p-4 text-sm text-bad">{(error as Error).message}</Card>
       ) : (
-        <Card className="overflow-hidden">
+        <Card className="overflow-x-auto">
           <DataTable
             rows={rows}
             columns={columns}

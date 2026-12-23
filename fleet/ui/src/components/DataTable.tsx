@@ -25,7 +25,7 @@ export interface Column<T> {
   /** Stable identity, and the header text unless `header` is given. */
   key: string;
   header?: ReactNode;
-  /** Grid track for this column. Defaults to `minmax(0,1fr)`. */
+  /** Grid track for this column. Defaults to `minmax(8rem,1fr)`. */
   width?: string;
   numeric?: boolean;
   render: (row: T) => ReactNode;
@@ -66,7 +66,7 @@ export function DataTable<T>({
     enabled: virtualize,
   });
 
-  const template = columns.map((c) => c.width ?? "minmax(0,1fr)").join(" ");
+  const template = columns.map((c) => c.width ?? "minmax(8rem,1fr)").join(" ");
 
   if (isPending) return <Skeleton />;
   if (rows.length === 0) return <Empty icon={emptyIcon}>{empty}</Empty>;
@@ -101,14 +101,14 @@ export function DataTable<T>({
       <div
         key={c.key}
         role="cell"
-        className={`truncate px-4 py-3 text-sm ${c.numeric ? "tnum text-right" : ""}`}
+        className={`${virtualize ? "truncate" : "wrap-anywhere"} min-w-0 px-4 py-3 text-sm ${c.numeric ? "tnum text-right" : ""}`}
       >
         {c.render(row)}
       </div>
     ));
 
   return (
-    <div role="table" aria-rowcount={rows.length}>
+    <div role="table" className="min-w-min" aria-rowcount={rows.length}>
       {header}
       <div
         ref={scrollRef}

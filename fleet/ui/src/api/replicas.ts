@@ -67,7 +67,7 @@ export function deriveReplicas(apps: App[]): Replica[] {
         memory: spec?.resources?.memory ?? 0,
         usage: status?.usage?.[name] ?? null,
         appReady: status?.readyReplicas ?? 0,
-        appDesired: spec?.replicas ?? 0,
+        appDesired: spec?.replicas ?? 1,
       });
     }
   }
@@ -93,7 +93,7 @@ export interface NodeApp {
    * contributed. `sampled === 0` means none were measured — the row should say so rather
    * than draw a zero, which would read as "this app is doing nothing".
    */
-  usedCpuPercent: number;
+  usedCpuPercent: number | null;
   usedMemoryBytes: number;
   sampled: number;
 }
@@ -117,7 +117,7 @@ export function appsOnNode(apps: App[], node: string): NodeApp[] {
       replicas: [],
       cpu: 0,
       memory: 0,
-      usedCpuPercent: 0,
+      usedCpuPercent: null,
       usedMemoryBytes: 0,
       sampled: 0,
     };
@@ -128,7 +128,9 @@ export function appsOnNode(apps: App[], node: string): NodeApp[] {
       entry.usedMemoryBytes += r.usage.memory_bytes;
       // A replica seen only once has memory but no CPU rate yet; it still counts as
       // sampled, so the row shows measured memory instead of falling back to "not set".
-      entry.usedCpuPercent += r.usage.cpu_percent ?? 0;
+      if (r.usage.cpu_percent != null) {
+        entry.usedCpuPercent = (entry.usedCpuPercent ?? 0) + r.usage.cpu_percent;
+      }
       entry.sampled += 1;
     }
     byApp.set(key, entry);
@@ -139,7 +141,7 @@ export function appsOnNode(apps: App[], node: string): NodeApp[] {
   // and would leave the ordering arbitrary exactly when the question is "what is busy?".
   return [...byApp.values()].sort(
     (a, b) =>
-      b.usedCpuPercent - a.usedCpuPercent ||
+      (b.usedCpuPercent ?? 0) - (a.usedCpuPercent ?? 0) ||
       b.usedMemoryBytes - a.usedMemoryBytes ||
       b.cpu - a.cpu ||
       b.replicas.length - a.replicas.length,

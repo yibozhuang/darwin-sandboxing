@@ -23,7 +23,7 @@ export interface WatchHandlers<T extends FleetObject> {
   /** A change arrived. */
   onEvent: (event: WatchEvent<T>) => void;
   /** The stream is up. Fires again after each successful reconnect. */
-  onOpen?: () => void;
+  onOpen?: () => void | Promise<void>;
   /** The stream dropped; a reconnect is scheduled. Not fatal. */
   onError?: (error: unknown) => void;
 }
@@ -65,8 +65,13 @@ export function watchKind<P extends string>(
     });
     if (!res.ok || !res.body) throw new Error(`watch ${plural}: HTTP ${res.status}`);
 
+    try {
+      await handlers.onOpen?.();
+    } catch (err) {
+      await res.body.cancel();
+      throw err;
+    }
     attempt = 0; // a connection that opened resets the backoff
-    handlers.onOpen?.();
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();

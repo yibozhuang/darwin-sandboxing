@@ -100,6 +100,7 @@ export function Networking() {
       key: "allow",
       header: "Reachable from",
       render: (p) => {
+        if (p.spec?.allow_from == null && p.spec?.allow_to != null) return "unrestricted";
         const from = p.spec?.allow_from ?? [];
         // An empty allow list is not "no policy" — it is deny-all inbound, which is a
         // very different thing to see on a row and must not read as blank.
@@ -109,6 +110,13 @@ export function Networking() {
           <span className="text-bad">nothing (deny all inbound)</span>
         );
       },
+    },
+    {
+      key: "egress",
+      header: "May reach in cluster",
+      render: (p) => p.spec?.allow_to == null
+        ? "unrestricted"
+        : <Mono>{p.spec.allow_to.join(", ") || "no apps"}</Mono>,
     },
   ];
 

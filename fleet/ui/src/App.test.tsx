@@ -258,5 +258,7 @@ describe("authentication gate", () => {
       await screen.findByRole("heading", { name: /No nodes have joined/ }),
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("API token")).not.toBeInTheDocument();
+    expect(screen.getByText("admin")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign out" })).toBeInTheDocument();
   });
 });

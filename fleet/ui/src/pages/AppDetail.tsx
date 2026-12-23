@@ -14,7 +14,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/api/client";
 import { loadError, useObject, useWatchedList } from "@/api/useWatchedList";
 import { appReady, createdAt, type ClusterEvent } from "@/api/types";
-import { Breadcrumb, CodeBlock, KeyValues, PageHeader } from "@/components/page";
+import { Breadcrumb, CodeBlock, ErrorNote, KeyValues, PageHeader } from "@/components/page";
 import {
   Button,
   Card,
@@ -24,7 +24,7 @@ import {
   Section,
   Spinner,
   Status,
-  formatAge,
+  Age,
   formatBytes,
 } from "@/components/ui";
 
@@ -57,14 +57,14 @@ export function AppDetail() {
   // A roll in flight, or a canary holding one part-way. `updatedReplicas` is what the
   // nodes report running the current spec, so "3/4 rolled" is observed, not assumed —
   // and an App stuck below its target is exactly what an operator opens this page for.
-  const updated = app.status?.updatedReplicas ?? 0;
+  const updated = app.status?.updatedReplicas;
   const rolling = app.status?.rolling ?? [];
   const canaryLimit =
     spec?.canary == null || spec.canary >= 100
       ? desired
       : Math.min(desired, Math.ceil((desired * spec.canary) / 100));
   const rollout =
-    desired > 0 && updated < desired
+    updated != null && desired > 0 && updated < desired
       ? rolling.length > 0
         ? `rolling ${updated}/${desired}`
         : updated >= canaryLimit && canaryLimit < desired
@@ -86,8 +86,8 @@ export function AppDetail() {
         actions={
           <div className="flex items-center gap-2">
             {rollout && <Pill tone="warn">{rollout}</Pill>}
-            <Pill tone={healthy ? "ok" : ready === 0 ? "bad" : "warn"}>
-              {ready}/{desired} ready
+            <Pill tone={!desired ? "muted" : healthy ? "ok" : ready === 0 ? "bad" : "warn"}>
+              {desired ? `${ready}/${desired} ready` : "Scaled to zero"}
             </Pill>
           </div>
         }
@@ -101,11 +101,11 @@ export function AppDetail() {
               ["Replicas", desired],
               [
                 "Resources",
-                spec?.resources?.cpu || spec?.resources?.memory
-                  ? `${spec?.resources?.cpu ?? "—"} cpu · ${
-                      spec?.resources?.memory ? formatBytes(spec.resources.memory) : "—"
-                    }`
-                  : "unconstrained",
+                [
+                  spec?.resources?.cpu && `${spec.resources.cpu} cpu`,
+                  spec?.resources?.memory && formatBytes(spec.resources.memory),
+                  spec?.resources?.gpu && "GPU",
+                ].filter(Boolean).join(" · ") || "unconstrained",
               ],
               ["Ports", (spec?.ports ?? []).join(", ") || "—", true],
               [
@@ -143,7 +143,7 @@ export function AppDetail() {
                   : "none (readiness assumed)",
                 true,
               ],
-              ["Age", formatAge(createdAt(app))],
+              ["Age", <Age since={createdAt(app)} />],
             ]}
           />
         </Section>
@@ -156,7 +156,9 @@ export function AppDetail() {
             ) : undefined
           }
         >
-          {placed.length === 0 ? (
+          {!desired && !placed.length ? (
+            <Empty>No replicas requested.</Empty>
+          ) : placed.length === 0 ? (
             <Empty>
               Nothing placed. The scheduler found no node that fits — check capacity and the
               placement selector.
@@ -228,7 +230,7 @@ function AppLogs({ namespace, name }: { namespace: string; name: string }) {
 
 /** Events naming this App — the "why is it doing that" surface. */
 function RelatedEvents({ namespace, name }: { namespace: string; name: string }) {
-  const { items } = useWatchedList("events");
+  const { items, error, isPending } = useWatchedList("events");
 
   const related = useMemo(() => {
     return items
@@ -242,7 +244,7 @@ function RelatedEvents({ namespace, name }: { namespace: string; name: string })
 
   return (
     <Section title="Events">
-      {related.length === 0 ? (
+      {error ? <ErrorNote error={error} /> : isPending ? <Spinner /> : related.length === 0 ? (
         <Empty>Nothing recorded for this app.</Empty>
       ) : (
         related.map((e) => (
@@ -250,7 +252,7 @@ function RelatedEvents({ namespace, name }: { namespace: string; name: string })
             key={e.metadata.name}
             className="flex gap-3 border-b border-line px-4 py-2 text-sm last:border-b-0"
           >
-            <span className="tnum w-12 shrink-0 text-muted">{formatAge(createdAt(e))}</span>
+            <span className="tnum w-12 shrink-0 text-muted"><Age since={createdAt(e)} /></span>
             <span className="w-40 shrink-0">
               <Status tone={e.spec?.type === "Warning" ? "warn" : "muted"}>
                 {e.spec?.reason}

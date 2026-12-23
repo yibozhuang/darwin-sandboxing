@@ -174,15 +174,18 @@ describe("useWatchedList", () => {
 
   /** An operator staring at a still table needs to tell "nothing is changing" from
    *  "we stopped being told". */
-  it("reports the stream state", async () => {
-    const cluster = mockCluster(list([]));
+  it("refreshes the snapshot before reporting live after a short disconnect", async () => {
+    const cluster = mockCluster(list([app("new")]), [list([app("old")])]);
     const { result } = renderHook(() => useWatchedList("apps"), { wrapper });
 
     expect(result.current.stream).toBe("connecting");
     await waitFor(() => expect(result.current.stream).toBe("live"));
 
+    expect(result.current.items[0]?.metadata.name).toBe("old");
     cluster.drop();
     await waitFor(() => expect(result.current.stream).toBe("reconnecting"));
+    await waitFor(() => expect(result.current.stream).toBe("live"));
+    expect(result.current.items[0]?.metadata.name).toBe("new");
   });
 
   /** A partial snapshot would make the table lie, and the watch only reports CHANGES —

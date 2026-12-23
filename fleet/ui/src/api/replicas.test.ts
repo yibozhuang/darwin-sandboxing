@@ -171,7 +171,7 @@ describe("appsOnNode", () => {
     ];
     const web = appsOnNode(partial, "node-a")[0];
     expect(web?.sampled).toBe(1);
-    expect(web?.usedCpuPercent).toBe(0);
+    expect(web?.usedCpuPercent).toBeNull();
     expect(web?.usedMemoryBytes).toBe(800);
   });
 

@@ -2,14 +2,12 @@
 
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
-import { loadError } from "@/api/useWatchedList";
+import { useUsageList } from "@/api/useWatchedList";
 import type { Node } from "@/api/types";
 import { IconNodes } from "@/components/icons";
 import { DataTable, type Column } from "@/components/DataTable";
 import { FilterInput, PageHeader } from "@/components/page";
-import { Card, Status, formatBytes, formatCores, type Tone } from "@/components/ui";
+import { Card, Status, formatBytes, formatCores, formatPercent, type Tone } from "@/components/ui";
 
 /** Ready / cordoned / draining / down, as one label. A node can be ready *and*
  *  unschedulable — it keeps running what it has and takes nothing new. */
@@ -30,20 +28,10 @@ export function utilization(n: Node, alloc = n.status?.allocated): number | null
 
 export function Nodes() {
   const navigate = useNavigate();
-  // Heartbeat measurements are added to GETs and never sent on the watch stream.
-  const query = useQuery({
-    queryKey: ["nodes", "usage"],
-    queryFn: () => api.listAll("nodes"),
-    // Allow five seconds per page on large clusters.
-    refetchInterval: ({ state }) => 5_000 * Math.ceil((state.data?.items.length || 1) / 500),
-  });
-  const { data, isPending } = query;
-  const error = loadError(query);
-  const items = data?.items;
+  const { items, isPending, error } = useUsageList("nodes");
   const [filter, setFilter] = useState("");
 
   const rows = useMemo(() => {
-    if (!items) return [];
     const q = filter.trim().toLowerCase();
     const matched = q
       ? items.filter(
@@ -78,7 +66,7 @@ export function Nodes() {
       header: "Sandboxes",
       width: "7rem",
       numeric: true,
-      render: (n) => n.status?.sandbox_count ?? 0,
+      render: (n) => n.status?.ready ? n.status.sandbox_count ?? 0 : "—",
     },
     {
       key: "cpu",
@@ -116,7 +104,7 @@ export function Nodes() {
       <PageHeader
         icon={<IconNodes size={20} />}
         title="Nodes"
-        subtitle={items && `${items.length} registered · ${items.filter((n) => n.status?.ready).length} ready`}
+        subtitle={!isPending && error == null && `${items.length} registered · ${items.filter((n) => n.status?.ready).length} ready`}
         actions={
           <>
             <FilterInput value={filter} onChange={setFilter} placeholder="Filter nodes…" />
@@ -127,7 +115,7 @@ export function Nodes() {
       {error ? (
         <Card className="p-4 text-sm text-bad">{(error as Error).message}</Card>
       ) : (
-        <Card className="overflow-hidden">
+        <Card className="overflow-x-auto">
           <DataTable
             rows={rows}
             columns={columns}
@@ -162,7 +150,7 @@ function UtilBar({ node }: { node: Node }) {
       <span className="h-1.5 w-10 overflow-hidden rounded-full bg-surface-2">
         <span className={`block h-full rounded-full ${tone}`} style={{ width: `${pct}%` }} />
       </span>
-      <span className="tnum w-8 text-right text-xs text-muted">{pct.toFixed(0)}%</span>
+      <span className="tnum w-8 text-right text-xs text-muted">{formatPercent(pct)}</span>
     </span>
   );
 }

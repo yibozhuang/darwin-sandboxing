@@ -11,10 +11,10 @@
  */
 import { useMemo } from "react";
 import { Link, useParams } from "react-router-dom";
-import { loadError, useObject, useWatchedList } from "@/api/useWatchedList";
+import { loadError, useObject, useUsageList } from "@/api/useWatchedList";
 import { appsOnNode, type NodeApp } from "@/api/replicas";
 import { createdAt } from "@/api/types";
-import { Breadcrumb, KeyValues, PageHeader } from "@/components/page";
+import { Breadcrumb, ErrorNote, KeyValues, PageHeader } from "@/components/page";
 import { IconApps, IconArrowRight, IconNetworking, IconNodes } from "@/components/icons";
 import {
   Card,
@@ -23,9 +23,10 @@ import {
   Section,
   Spinner,
   Status,
-  formatAge,
+  Age,
   formatBytes,
   formatCores,
+  formatPercent,
 } from "@/components/ui";
 import { nodeState, utilization } from "./Nodes";
 
@@ -61,7 +62,7 @@ export function NodeDetail() {
   });
   const { data: node, isPending } = query;
   const error = loadError(query);
-  const { items: apps } = useWatchedList("apps");
+  const { items: apps, error: appsError, isPending: loadingApps } = useUsageList("apps");
 
   // Grouped by app, with what each reserves HERE. A flat list of replica names does not
   // answer the question this page exists for — what is this machine actually carrying.
@@ -87,6 +88,8 @@ export function NodeDetail() {
 
   const { tone, label } = nodeState(node);
   const util = utilization(node);
+  const used = node.status?.ready && node.status.used;
+  const gpu = node.status?.gpu_cores;
   const labels = Object.entries(node.metadata.labels ?? {});
 
   return (
@@ -123,13 +126,11 @@ export function NodeDetail() {
                 // The measured half. Distinct from everything else in this panel, which
                 // is what was RESERVED — and on a cluster whose Apps declare no
                 // resources, the only one of the two that says anything.
-                node.status?.used
-                  ? `${formatCores(node.status.used.cpu_percent / 100)} cores · ${formatBytes(
-                      node.status.used.memory_bytes,
-                    )} across ${node.status.used.sampled} sampled sandbox${
-                      node.status.used.sampled === 1 ? "" : "es"
-                    }`
-                  : "not reported — this node's agent does not measure usage",
+                !used ? "not reported" : !used.sampled
+                  ? `CPU pending · ${formatBytes(used.memory_bytes)}`
+                  : `${formatCores(used.cpu_percent / 100)} cores · ${formatBytes(
+                      used.memory_bytes,
+                    )} across ${used.sampled} sampled sandbox${used.sampled === 1 ? "" : "es"}`,
               ],
               [
                 "Reserved",
@@ -139,11 +140,11 @@ export function NodeDetail() {
                 util === null
                   ? "not reported by this control plane"
                   : util === 0 && replicaCount > 0
-                    ? "0% — the apps here declare no resources"
-                    : `${(util * 100).toFixed(0)}% of capacity (dominant resource)`,
+                    ? "0% — the apps here declare no CPU or memory reservations"
+                    : `${formatPercent(util * 100)} of capacity (dominant resource)`,
               ],
-              ["GPU", node.status?.gpu ? "yes" : "no"],
-              ["Sandboxes", node.status?.sandbox_count ?? 0],
+              ["GPU", gpu != null ? `${gpu} cores` : node.status?.gpu == null ? "—" : node.status.gpu ? "yes" : "no"],
+              ["Sandboxes", node.status?.ready ? node.status.sandbox_count ?? 0 : "—"],
             ]}
           />
         </Section>
@@ -160,7 +161,7 @@ export function NodeDetail() {
                   ? `${node.status.heartbeat_age_secs}s ago`
                   : "never — this node is not reporting",
               ],
-              ["Registered", formatAge(createdAt(node))],
+              ["Registered", <Age since={createdAt(node)} />],
             ]}
           />
         </Section>
@@ -184,7 +185,7 @@ export function NodeDetail() {
 
       <Section
         icon={<IconApps size={15} />}
-        title={`Running here — ${onNode.length} app${onNode.length === 1 ? "" : "s"}, ${replicaCount} replica${replicaCount === 1 ? "" : "s"}`}
+        title={appsError || loadingApps ? "Running here" : `Running here — ${onNode.length} app${onNode.length === 1 ? "" : "s"}, ${replicaCount} replica${replicaCount === 1 ? "" : "s"}`}
         actions={
           replicaCount > 0 ? (
             <Link
@@ -196,7 +197,7 @@ export function NodeDetail() {
           ) : undefined
         }
       >
-        {onNode.length === 0 ? (
+        {appsError ? <ErrorNote error={appsError} /> : loadingApps ? <Spinner /> : onNode.length === 0 ? (
           <Empty>
             {node.status?.ready
               ? "Nothing is placed here yet. The scheduler places work on the best-fitting eligible node — this one may be cordoned, or simply not the best fit."
@@ -222,8 +223,8 @@ export function NodeDetail() {
                 // cluster whose Apps declare no `resources`, the reserved share is 0
                 // for every row, which says nothing about who is loading the machine.
                 const cap = node.status?.cpu_cores ?? 0;
-                const cores = a.sampled > 0 ? a.usedCpuPercent / 100 : a.cpu;
-                const share = cap > 0 ? (cores / cap) * 100 : 0;
+                const cpu = a.sampled ? a.usedCpuPercent : a.cpu * 100;
+                const share = cpu != null && cap > 0 ? cpu / cap : null;
                 return (
                   <tr
                     key={`${a.namespace}/${a.app}`}
@@ -245,7 +246,7 @@ export function NodeDetail() {
                     </td>
                     <td className="tnum w-px whitespace-nowrap px-4 py-2.5 text-right text-sm">
                       <Measured
-                        measured={a.sampled > 0 ? formatCores(a.usedCpuPercent / 100) : null}
+                        measured={a.usedCpuPercent != null ? formatCores(a.usedCpuPercent / 100) : null}
                         reserved={a.cpu ? `${formatCores(a.cpu)} reserved` : null}
                       />
                     </td>
@@ -260,11 +261,11 @@ export function NodeDetail() {
                         <span className="h-1.5 w-12 overflow-hidden rounded-full bg-surface-3">
                           <span
                             className="block h-full rounded-full bg-accent transition-[width] duration-500"
-                            style={{ width: `${Math.min(100, share)}%` }}
+                            style={{ width: `${Math.min(100, share ?? 0)}%` }}
                           />
                         </span>
                         <span className="tnum w-8 text-right text-xs text-muted">
-                          {share.toFixed(0)}%
+                          {share == null ? "—" : formatPercent(share)}
                         </span>
                       </span>
                     </td>
@@ -278,7 +279,7 @@ export function NodeDetail() {
             "unknown", it is unconstrained — the scheduler places it without counting it
             against this node, which is also why the committed figures above can read 0
             on a busy machine. */}
-        {onNode.length > 0 && (
+        {!appsError && onNode.length > 0 && (
           <p className="border-t border-line px-4 py-3 text-xs text-muted">
             {onNode.some((a) => a.sampled > 0)
               ? "CPU and memory are what these sandboxes are measured to be using, sampled by this node's agent."
@@ -286,7 +287,7 @@ export function NodeDetail() {
             {onNode.some((a) => !a.cpu && !a.memory) && (
               <>
                 Apps showing no <strong className="font-medium">reserved</strong> figure
-                declare no <Mono>resources</Mono>: the scheduler places them without
+                declare no CPU or memory requests: the scheduler places them without
                 reserving capacity, so they do not appear in the committed totals above —
                 however busy they are.
               </>

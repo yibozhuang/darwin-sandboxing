@@ -53,7 +53,7 @@ export default function App() {
     case "session":
       // Signed in via the session cookie; every API call carries it automatically
       // (same-origin), so there is no token to probe — go straight in.
-      return <AppRoutes onSignOut={() => void endSession()} />;
+      return <AppRoutes sessionRole={mode.data.role} onSignOut={() => void endSession()} />;
     default:
       // "token" (or a transport failure that fell back to it): the paste-a-token flow.
       return <TokenGate />;
@@ -126,12 +126,10 @@ function TokenGate() {
   return <AppRoutes onSignOut={signOut} />;
 }
 
-/** The signed-in application: the shell plus every page. Reached either with a token or
- *  with a session cookie, so it takes only how to sign out. */
-function AppRoutes({ onSignOut }: { onSignOut: () => void }) {
+function AppRoutes(props: { onSignOut: () => void; sessionRole?: string }) {
   return (
     <Routes>
-      <Route element={<Layout onSignOut={onSignOut} />}>
+      <Route element={<Layout {...props} />}>
         <Route index element={<Overview />} />
         <Route path="apps" element={<Apps />} />
         <Route path="apps/:namespace/:name" element={<AppDetail />} />

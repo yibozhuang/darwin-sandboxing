@@ -11,9 +11,10 @@
  * Counts come from the cluster rollup, so the sidebar never lists an object to render a
  * badge.
  */
+import { useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/api/client";
+import { api, ApiError } from "@/api/client";
 import type { Summary } from "@/api/types";
 import { getToken, roleOf } from "@/auth/session";
 import { useKinds } from "@/pages/Resource";
@@ -66,7 +67,8 @@ const COVERED = new Set([
   "networkpolicies",
 ]);
 
-export function Layout({ onSignOut }: { onSignOut: () => void }) {
+export function Layout({ onSignOut, sessionRole }: { onSignOut: () => void; sessionRole?: string }) {
+  const [open, setOpen] = useState(false);
   const summary = useQuery({
     queryKey: ["summary"],
     queryFn: () => api.summary(),
@@ -85,7 +87,8 @@ export function Layout({ onSignOut }: { onSignOut: () => void }) {
     return item.countKey ? counts?.[item.countKey] : undefined;
   };
   const token = getToken();
-  const role = roleOf(token);
+  const role = sessionRole ?? (token ? roleOf(token) : null);
+  const restricted = summary.error instanceof ApiError && summary.error.isForbidden;
   // `Array.isArray` rather than `?? []`: this is the nav for the WHOLE app, so a
   // `/api/v1/kinds` response that isn't the expected array — an intercepting proxy, a
   // future server change — would otherwise throw here and white-screen every page
@@ -104,8 +107,14 @@ export function Layout({ onSignOut }: { onSignOut: () => void }) {
     }`;
 
   return (
-    <div className="flex min-h-screen">
-      <nav className="flex w-56 shrink-0 flex-col overflow-y-auto border-r border-line bg-surface/80 backdrop-blur">
+    <div className="flex min-h-screen flex-col md:flex-row">
+      <button className="border-b border-line p-3 text-left md:hidden" aria-expanded={open} onClick={() => setOpen(!open)}>
+        Fleet · {open ? "Close menu" : "Menu"}
+      </button>
+      <nav
+        className={`${open ? "flex" : "hidden"} shrink-0 flex-col overflow-y-auto border-r border-line bg-surface/80 backdrop-blur md:flex md:w-56`}
+        onClick={(e) => { if ((e.target as Element).closest("a")) setOpen(false); }}
+      >
         <Link
           to="/"
           className="block px-4 pb-3 pt-5 transition-opacity hover:opacity-80"
@@ -170,17 +179,13 @@ export function Layout({ onSignOut }: { onSignOut: () => void }) {
           {/* Whether the control plane is answering at all, at the bottom of every page.
               The rollup polls on a timer, so a failing query is the honest signal. */}
           <div className="mb-2 flex items-center gap-2">
-            <Dot tone={summary.isError ? "bad" : summary.data ? "ok" : "muted"} pulse={!summary.isError && !!summary.data} />
-            <span>{summary.isError ? "control plane unreachable" : summary.data ? "connected" : "connecting…"}</span>
+            <Dot tone={restricted ? "muted" : summary.isError ? "bad" : summary.data ? "ok" : "muted"} pulse={!summary.isError && !!summary.data} />
+            <span>{restricted ? "summary access denied" : summary.isError ? "control plane unreachable" : summary.data ? "connected" : "connecting…"}</span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span title="The role this token claims; the server enforces the real one.">
-              {token ? role : "no auth"}
-            </span>
-            {/* A cluster with no tokens configured is open, and there is nothing to sign
-                out of — offering the button would be a control that does nothing. */}
-            {token && (
-              <Button onClick={onSignOut} title="Forget this token">
+            <span>{role ?? "no auth"}</span>
+            {role && (
+              <Button onClick={onSignOut}>
                 Sign out
               </Button>
             )}
@@ -191,7 +196,7 @@ export function Layout({ onSignOut }: { onSignOut: () => void }) {
 
       {/* Capped, not full-bleed: these are reading layouts (tables of names and counts),
           and a line of text stretched across an ultrawide display is unreadable. */}
-      <main className="min-w-0 flex-1 p-6">
+      <main className="min-w-0 flex-1 p-3 sm:p-6">
         <div key={location.pathname} className="rise mx-auto max-w-6xl">
           <Outlet />
         </div>

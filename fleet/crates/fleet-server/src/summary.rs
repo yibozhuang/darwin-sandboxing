@@ -255,6 +255,8 @@ pub fn build(
         r.desired += desired as u64;
         r.scheduled += st.scheduled_replicas as u64;
         r.ready += st.ready_replicas as u64;
+        // A surge in one App cannot fill a shortfall in another.
+        r.pending += desired.saturating_sub(st.scheduled_replicas) as u64;
         if st.ready_replicas >= desired {
             a.healthy += 1;
         } else {
@@ -268,7 +270,6 @@ pub fn build(
             });
         }
     }
-    r.pending = r.desired.saturating_sub(r.scheduled);
     // Worst first: the widest ready-vs-desired gap is what an operator opens first.
     degraded_apps.sort_by_key(|d| std::cmp::Reverse(d.desired.saturating_sub(d.ready)));
     degraded_apps.truncate(TOP_N);
@@ -327,12 +328,12 @@ pub fn build(
     busiest_nodes.sort_by(|a, b| {
         let dominant = |n: &NodeLoad| {
             let c = if n.cpu_capacity > 0.0 {
-                n.cpu_used / n.cpu_capacity
+                n.used.map_or(n.cpu_used, |u| u.cpu_percent / 100.0) / n.cpu_capacity
             } else {
                 0.0
             };
             let m = if n.memory_capacity > 0 {
-                n.memory_used as f64 / n.memory_capacity as f64
+                n.used.map_or(n.memory_used, |u| u.memory_bytes) as f64 / n.memory_capacity as f64
             } else {
                 0.0
             };
@@ -406,10 +407,14 @@ pub async fn gather(
     live: &crate::liveness::Liveness,
 ) -> Result<Summary, fleet_api::StoreError> {
     let mut nodes = store.list("Node", None).await?;
-    // Fold each node's measured usage in from liveness, so `build` can stay a pure
-    // function of the objects it receives.
-    for n in nodes.items.iter_mut() {
-        if let Some(u) = live.node_usage(&n.metadata.name) {
+    // Match capacity: a down node's last heartbeat is not current usage.
+    let mut sandboxes = 0;
+    for n in nodes.items.iter_mut().filter(|n| ready(n)) {
+        let view = live.read();
+        if let Some(beat) = view.beat(&n.metadata.name) {
+            sandboxes += beat.sandbox_count;
+        }
+        if let Some(u) = view.node_usage(&n.metadata.name) {
             n.status["used"] = serde_json::json!(u);
         }
     }
@@ -445,7 +450,7 @@ pub async fn gather(
         &apps.items,
         &events.items,
         counts,
-        live.total_sandboxes(),
+        sandboxes,
         rv,
     ))
 }
@@ -514,6 +519,16 @@ mod tests {
         assert_eq!(s.replicas.pending, 2); // api-1, api-2 fit nowhere
         assert_eq!(s.sandboxes, 7);
         assert_eq!(s.resource_version, 42);
+    }
+
+    #[test]
+    fn extra_placements_do_not_mask_pending_replicas() {
+        let apps = [
+            app("a", 1, 0.0, 0, &[("a-0", "n"), ("a-1", "n")], 1),
+            app("b", 1, 0.0, 0, &[], 0),
+        ];
+        let s = build(&[], &apps, &[], BTreeMap::new(), 0, 0);
+        assert_eq!(s.replicas.pending, 1);
     }
 
     /// Only READY nodes contribute capacity — headroom on a dead node is not headroom.
@@ -647,16 +662,17 @@ mod tests {
         });
         let mut b = node("b", true, 8.0, 1000);
         b.status["used"] = serde_json::json!({
-            "cpu_percent": 25.0, "memory_bytes": 100, "sampled": 1,
+            "cpu_percent": 25.0, "memory_bytes": 600, "sampled": 1,
         });
         // Apps declaring nothing — exactly the case that makes `allocated` zero.
         let apps = vec![app("web", 2, 0.0, 0, &[("web-0", "a"), ("web-1", "b")], 2)];
         let s = build(&[a, b], &apps, &[], BTreeMap::new(), 0, 0);
 
+        assert_eq!(s.busiest_nodes[0].name, "b");
         assert_eq!(s.allocated.cpu_cores, 0.0, "nothing was reserved");
         let used = s.used.expect("measured usage is reported");
         assert_eq!(used.cpu_percent, 175.0);
-        assert_eq!(used.memory_bytes, 500);
+        assert_eq!(used.memory_bytes, 1000);
         assert_eq!(used.nodes_reporting, 2);
     }
 

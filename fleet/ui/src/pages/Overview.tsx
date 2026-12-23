@@ -28,9 +28,10 @@ import {
   Section,
   Spinner,
   Status,
-  formatAge,
+  Age,
   formatBytes,
   formatCores,
+  formatPercent,
   toneText,
   type Tone,
 } from "@/components/ui";
@@ -287,7 +288,7 @@ export function Overview() {
                   <tbody>
                     {s.warnings.slice(0, 8).map((w, i) => (
                       <tr key={`${w.timestamp}-${w.reason}-${i}`} className="border-t border-line">
-                        <Td numeric>{formatAge(w.timestamp)}</Td>
+                        <Td numeric><Age since={w.timestamp} /></Td>
                         <Td shrink>
                           <Status tone="warn">{w.reason}</Status>
                         </Td>
@@ -409,12 +410,12 @@ function NodeStrip({ nodes, total }: { nodes: Summary["busiest_nodes"]; total: n
                 <span className="truncate font-mono text-xs" title={n.name}>
                   {n.name}
                 </span>
-                <span className="tnum ml-auto text-xs text-muted">{pct.toFixed(0)}%</span>
+                <span className="tnum ml-auto text-xs text-muted">{formatPercent(pct)}</span>
               </div>
               <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-3">
                 <div
                   className={`h-full rounded-full transition-[width] duration-700 ease-out ${tone}`}
-                  style={{ width: `${pct > 0 ? Math.max(pct, 3) : 0}%` }}
+                  style={{ width: `${pct}%` }}
                 />
               </div>
               <div className="mt-1.5 flex items-center justify-between text-xs text-muted">
@@ -422,7 +423,7 @@ function NodeStrip({ nodes, total }: { nodes: Summary["busiest_nodes"]; total: n
                   {/* Measured where the node reports it, reserved where it does not —
                       labelled either way, so the two are never read as the same number. */}
                   {n.used
-                    ? `${formatCores(n.used.cpu_percent / 100)} cores in use`
+                    ? n.used.sampled ? `${formatCores(n.used.cpu_percent / 100)} cores in use` : "CPU pending"
                     : `${formatCores(n.cpu_used)}/${formatCores(n.cpu_capacity)} reserved`}
                 </span>
                 <span className="tnum">
@@ -673,18 +674,18 @@ function UsageMeter({
       <div
         className="mt-2.5 h-2.5 overflow-hidden rounded-full bg-surface-3"
         role="meter"
-        aria-valuenow={Math.round(pct)}
+        aria-valuenow={pct}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-label={label}
       >
         <div
           className={`h-full rounded-full bg-gradient-to-r transition-[width] duration-700 ease-out ${tone}`}
-          style={{ width: `${pct > 0 ? Math.max(pct, 2) : 0}%` }}
+          style={{ width: `${pct}%` }}
         />
       </div>
       <div className="mt-1.5 text-xs text-muted">
-        <span className="tnum">{pct.toFixed(0)}% in use</span> · {note}
+        <span className="tnum">{formatPercent(pct)} in use</span> · {note}
       </div>
     </Card>
   );
@@ -727,27 +728,24 @@ function Meter({
       <div
         className="mt-2 h-2.5 overflow-hidden rounded-full bg-surface-2"
         role="meter"
-        aria-valuenow={Math.round(pct)}
+        aria-valuenow={pct}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-label={label}
       >
-        {/* A floor of 2%, so a small-but-nonzero value still reads as a mark rather than
-            disappearing into the track. */}
         <div
           className={`h-full rounded-full bg-gradient-to-r transition-[width] duration-700 ease-out ${tone}`}
-          style={{ width: `${pct > 0 ? Math.max(pct, 2) : 0}%` }}
+          style={{ width: `${pct}%` }}
         />
       </div>
       <div className="mt-1.5 text-xs text-muted">
         {unset ? (
           <>
-            Nothing reserved — no app declares <Mono>resources</Mono>, so the scheduler
-            places without reserving. {format(total)} advertised.
+            Nothing reserved. {format(total)} advertised.
           </>
         ) : (
           <span className="tnum">
-            {pct.toFixed(0)}% committed · {format(Math.max(0, total - used))} free
+            {formatPercent(pct)} committed · {format(Math.max(0, total - used))} free
           </span>
         )}
       </div>

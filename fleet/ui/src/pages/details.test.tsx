@@ -49,6 +49,7 @@ const NODE_A: Node = {
     cpu_cores: 8,
     memory_bytes: 16 * 1024 ** 3,
     gpu: false,
+    gpu_cores: 8,
     os_version: "15.5",
     sandbox_count: 2,
     subnet: "100.64.1.0/24",
@@ -88,6 +89,15 @@ describe("AppDetail", () => {
       </Routes>,
       { route: "/apps/default/web" },
     );
+
+  it("defaults to one replica without inventing rollout progress or ignoring GPU access", async () => {
+    const app = { ...WEB, spec: { image: "web:1", resources: { gpu: true } }, status: { readyReplicas: 1 } };
+    mockApi({ "/api/v1/apps/default/web": app, "/api/v1/events": list([]) });
+    render();
+    expect(await screen.findByText("1/1 ready")).toBeInTheDocument();
+    expect(screen.getByText("GPU")).toBeInTheDocument();
+    expect(screen.queryByText(/on this spec/)).not.toBeInTheDocument();
+  });
 
   it("shows the spec an operator would otherwise read from YAML", async () => {
     mockApi({ "/api/v1/apps/default/web": WEB, "/api/v1/events": list([]) });
@@ -239,7 +249,8 @@ describe("NodeDetail", () => {
     expect(screen.getByText("38% of capacity (dominant resource)")).toBeInTheDocument();
     // Reservations are labelled as such, and measured usage is reported separately —
     // this node's agent sends none, so it says so rather than showing zero.
-    expect(screen.getByText(/does not measure usage/)).toBeInTheDocument();
+    expect(screen.getByText("not reported")).toBeInTheDocument();
+    expect(screen.getByText("8 cores")).toBeInTheDocument();
 
     const nodeGet = fetchMock.mock.calls
       .map((c) => String(c[0]))
@@ -383,7 +394,7 @@ describe("NodeDetail", () => {
     // The panel explains the blanks, and the 0% gauge explains itself too — both, since
     // a reader may look at either first.
     expect(screen.getByText(/do not appear in the committed totals/)).toBeInTheDocument();
-    expect(screen.getByText(/apps here declare no resources/)).toBeInTheDocument();
+    expect(screen.getByText(/apps here declare no CPU or memory reservations/)).toBeInTheDocument();
   });
 
   /** An empty node explains itself differently depending on WHY it is empty. */

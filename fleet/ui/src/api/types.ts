@@ -27,7 +27,7 @@ export type Warning = Schemas["Warning"];
 export type AppSpec = Schemas["AppSpec"];
 export type AppStatus = Schemas["AppStatus"];
 export type NodeSpec = Schemas["NodeSpec"];
-export type NodeStatus = Schemas["NodeStatus"];
+export type NodeStatus = Schemas["NodeStatus"] & { gpu_cores?: number | null };
 export type ServiceSpec = Schemas["ServiceSpec"];
 export type IngressSpec = Schemas["IngressSpec"];
 export type NetworkPolicySpec = Schemas["NetworkPolicySpec"];
@@ -111,7 +111,7 @@ export type ObjectOf<P extends string> = P extends Plural ? KindTypes[P] : Fleet
 
 /** An App is healthy when every replica it wants is actually ready. */
 export function appReady(app: App): { ready: number; desired: number; healthy: boolean } {
-  const desired = app.spec?.replicas ?? 0;
+  const desired = app.spec?.replicas ?? 1;
   const ready = app.status?.readyReplicas ?? 0;
   return { ready, desired, healthy: desired > 0 && ready >= desired };
 }
