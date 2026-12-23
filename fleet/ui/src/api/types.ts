@@ -74,7 +74,7 @@ export interface KindInfo {
 
 export type App = FleetObject<AppSpec, AppStatus>;
 export type Node = FleetObject<NodeSpec, NodeStatus>;
-export type Service = FleetObject<ServiceSpec, { endpoints?: string[] }>;
+export type Service = FleetObject<ServiceSpec, { endpoints?: { replica: string; address: string }[] }>;
 export type Ingress = FleetObject<IngressSpec>;
 export type NetworkPolicy = FleetObject<NetworkPolicySpec>;
 export type ConfigObject = FleetObject<ConfigSpec>;

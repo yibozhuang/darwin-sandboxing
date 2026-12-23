@@ -226,14 +226,14 @@ export function formatBytes(bytes: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
   const i = Math.min(units.length - 1, Math.floor(Math.log2(bytes) / 10));
   const n = bytes / 1024 ** i;
-  return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+  return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n * 10) / 10} ${units[i]}`;
 }
 
 export function formatCores(cores: number): string {
   if (!Number.isFinite(cores)) return "0";
   // A measured sliver of a core would round to "0.0", which reads as "doing nothing"
   // beside a memory figure that plainly says otherwise. Say it is small instead.
-  if (cores > 0 && cores < 0.05) return "<0.1";
+  if (cores > 0 && cores < 0.1) return cores < 0.001 ? "<0.001" : cores.toFixed(3);
   return cores >= 100 ? Math.round(cores).toLocaleString() : cores.toFixed(1);
 }
 

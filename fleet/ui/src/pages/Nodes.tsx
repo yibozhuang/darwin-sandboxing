@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-/**
- * The Node list — the page that has to survive 5000 rows.
- *
- * It asks for `?allocation=true`, which costs the control plane a walk of every App's
- * placement map. That is the one read here that isn't free, and it buys the column an
- * operator actually opens this page for: how full each node is.
- */
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useWatchedList } from "@/api/useWatchedList";
+import { useQuery } from "@tanstack/react-query";
+import { api } from "@/api/client";
+import { loadError } from "@/api/useWatchedList";
 import type { Node } from "@/api/types";
 import { IconNodes } from "@/components/icons";
 import { DataTable, type Column } from "@/components/DataTable";
-import { FilterInput, PageHeader, StreamBadge } from "@/components/page";
+import { FilterInput, PageHeader } from "@/components/page";
 import { Card, Status, formatBytes, formatCores, type Tone } from "@/components/ui";
 
 /** Ready / cordoned / draining / down, as one label. A node can be ready *and*
@@ -25,17 +20,8 @@ export function nodeState(n: Node): { tone: Tone; label: string } {
   return { tone: "ok", label: "Ready" };
 }
 
-/**
- * Dominant resource utilization, the same signal the scheduler bin-packs on — or `null`
- * when the control plane did not report an allocation.
- *
- * The distinction matters: this page asks for `?allocation=true`, and a server that
- * honours it always answers, sending zeros for an idle node. So a MISSING allocation
- * means the control plane is older than this dashboard and ignored the parameter.
- * Folding that into 0 would print "0% committed" on a node that is in fact full.
- */
-export function utilization(n: Node): number | null {
-  const alloc = n.status?.allocated;
+/** Node detail shows reservations. The list passes measured sandbox usage. */
+export function utilization(n: Node, alloc = n.status?.allocated): number | null {
   if (!alloc) return null;
   const cpu = n.status?.cpu_cores ? alloc.cpu_cores / n.status.cpu_cores : 0;
   const mem = n.status?.memory_bytes ? alloc.memory_bytes / n.status.memory_bytes : 0;
@@ -44,10 +30,20 @@ export function utilization(n: Node): number | null {
 
 export function Nodes() {
   const navigate = useNavigate();
-  const { items, isPending, error, stream } = useWatchedList("nodes", { allocation: true });
+  // Heartbeat measurements are added to GETs and never sent on the watch stream.
+  const query = useQuery({
+    queryKey: ["nodes", "usage"],
+    queryFn: () => api.listAll("nodes"),
+    // Allow five seconds per page on large clusters.
+    refetchInterval: ({ state }) => 5_000 * Math.ceil((state.data?.items.length || 1) / 500),
+  });
+  const { data, isPending } = query;
+  const error = loadError(query);
+  const items = data?.items;
   const [filter, setFilter] = useState("");
 
   const rows = useMemo(() => {
+    if (!items) return [];
     const q = filter.trim().toLowerCase();
     const matched = q
       ? items.filter(
@@ -86,13 +82,13 @@ export function Nodes() {
     },
     {
       key: "cpu",
-      header: "CPU",
+      header: "CPU (cores)",
       width: "9rem",
       numeric: true,
       render: (n) => (
         <span className="text-muted">
           <span className="text-ink">
-            {n.status?.allocated ? formatCores(n.status.allocated.cpu_cores) : "—"}
+            {n.status?.ready && n.status.used?.sampled ? formatCores(n.status.used.cpu_percent / 100) : "—"}
           </span>{" "}
           / {formatCores(n.status?.cpu_cores ?? 0)}
         </span>
@@ -101,12 +97,12 @@ export function Nodes() {
     {
       key: "memory",
       header: "Memory",
-      width: "11rem",
+      width: "12rem",
       numeric: true,
       render: (n) => (
         <span className="text-muted">
           <span className="text-ink">
-            {n.status?.allocated ? formatBytes(n.status.allocated.memory_bytes) : "—"}
+            {n.status?.ready && n.status.used ? formatBytes(n.status.used.memory_bytes) : "—"}
           </span>{" "}
           / {formatBytes(n.status?.memory_bytes ?? 0)}
         </span>
@@ -120,11 +116,11 @@ export function Nodes() {
       <PageHeader
         icon={<IconNodes size={20} />}
         title="Nodes"
-        subtitle={`${items.length} registered · ${items.filter((n) => n.status?.ready).length} ready`}
+        subtitle={items && `${items.length} registered · ${items.filter((n) => n.status?.ready).length} ready`}
         actions={
           <>
             <FilterInput value={filter} onChange={setFilter} placeholder="Filter nodes…" />
-            <StreamBadge state={stream} />
+            <span className="text-xs text-muted">Sandbox usage / capacity</span>
           </>
         }
       />
@@ -148,10 +144,13 @@ export function Nodes() {
 }
 
 function UtilBar({ node }: { node: Node }) {
-  const util = utilization(node);
+  const used = node.status?.ready && node.status.used;
+  const util = used
+    ? utilization(node, { cpu_cores: used.cpu_percent / 100, memory_bytes: used.memory_bytes })
+    : null;
   if (util === null) {
     return (
-      <span className="text-xs text-muted" title="This control plane does not report allocation">
+      <span className="text-xs text-muted" title="No current measurements">
         —
       </span>
     );
@@ -159,7 +158,7 @@ function UtilBar({ node }: { node: Node }) {
   const pct = util * 100;
   const tone = pct >= 90 ? "bg-bad" : pct >= 75 ? "bg-warn" : "bg-accent";
   return (
-    <span className="flex items-center justify-end gap-2" title={`${pct.toFixed(0)}% committed`}>
+    <span className="flex items-center justify-end gap-2" title="Higher of CPU and memory usage">
       <span className="h-1.5 w-10 overflow-hidden rounded-full bg-surface-2">
         <span className={`block h-full rounded-full ${tone}`} style={{ width: `${pct}%` }} />
       </span>

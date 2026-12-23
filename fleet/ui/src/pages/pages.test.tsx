@@ -99,36 +99,32 @@ describe("Apps", () => {
 });
 
 describe("Nodes", () => {
-  /** The utilization column is the point of this page, and it only exists because the
-   *  list asks the server to compute allocation. */
-  it("requests allocation and shows committed vs. capacity", async () => {
-    const fetchMock = mockApi({ "/api/v1/nodes": list([node("node-a", true)]) });
+  it("shows measured CPU, memory and the higher share of capacity, regardless of reservations", async () => {
+    const n = node("node-a", true);
+    n.status!.used = { cpu_percent: 1.1, memory_bytes: 6 * 1024 ** 3, sampled: 2 };
+    mockApi({ "/api/v1/nodes": list([n]) });
     renderWithProviders(<Nodes />);
 
-    await screen.findByText("node-a");
-    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
-    expect(urls.some((u) => u.includes("/api/v1/nodes") && u.includes("allocation=true"))).toBe(
-      true,
-    );
-    expect(screen.getByText("Ready")).toBeInTheDocument();
-    expect(screen.getByText("50%")).toBeInTheDocument(); // 4 of 8 cores
+    expect(await screen.findByText("0.011")).toBeInTheDocument();
+    expect(screen.getByText("6.0 GiB")).toBeInTheDocument();
+    expect(screen.getByText("75%")).toBeInTheDocument();
   });
 
-  /**
-   * An older control plane ignores `?allocation=true` and sends no allocation at all.
-   * Folding that into 0 would print "0% committed" on a node that is in fact full — a
-   * false statement, which is worse than an absent one.
-   */
-  it("shows a dash, not 0%, when the control plane reports no allocation", async () => {
-    const noAlloc = node("node-a", true);
-    delete (noAlloc.status as { allocated?: unknown }).allocated;
-    mockApi({ "/api/v1/nodes": list([noAlloc]) });
+  it("shows memory while waiting for the first CPU rate", async () => {
+    const n = node("node-a", true);
+    n.status!.used = { cpu_percent: 0, memory_bytes: 2 * 1024 ** 3, sampled: 0 };
+    mockApi({ "/api/v1/nodes": list([n]) });
+    renderWithProviders(<Nodes />);
+    expect(await screen.findByText("25%")).toBeInTheDocument();
+    expect(screen.getByText("—")).toBeInTheDocument();
+  });
+
+  it("shows a dash when the agent has no measurements", async () => {
+    mockApi({ "/api/v1/nodes": list([node("node-a", true)]) });
     renderWithProviders(<Nodes />);
 
     await screen.findByText("node-a");
     expect(screen.queryByText("0%")).not.toBeInTheDocument();
-    // Capacity is still known and still shown; only the committed half is unknown, so
-    // each of the CPU and memory cells reads "— / <capacity>".
     expect(screen.getAllByText(/8\.0/).length).toBeGreaterThan(0);
     expect(screen.getAllByText("—").length).toBeGreaterThanOrEqual(3);
   });

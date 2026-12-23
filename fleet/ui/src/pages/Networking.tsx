@@ -74,7 +74,10 @@ export function Networking() {
     {
       key: "addrs",
       header: "Backing",
-      render: (s) => <Mono>{(s.status?.endpoints ?? []).join(" ") || "no ready replicas"}</Mono>,
+      render: (s) => {
+        const addresses = s.status?.endpoints?.map((e) => e.address).join(" ");
+        return <span title={addresses}><Mono>{addresses || "no ready replicas"}</Mono></span>;
+      },
     },
   ];
 

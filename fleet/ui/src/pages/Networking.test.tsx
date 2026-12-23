@@ -10,13 +10,13 @@ function list(items: unknown[]): ObjectList {
   return { kind: "List", apiVersion: "core/v1", items: items as never, resource_version: 1 };
 }
 
-function service(name: string, app: string, endpoints: string[]): Service {
+function service(name: string, app: string, addresses: string[]): Service {
   return {
     apiVersion: "core/v1",
     kind: "Service",
     metadata: { name, namespace: "default", resource_version: 1 },
     spec: { app, ports: [8080] },
-    status: { endpoints },
+    status: { endpoints: addresses.map((address, i) => ({ replica: `${app}-${i}`, address })) },
   };
 }
 
@@ -58,7 +58,7 @@ describe("Networking", () => {
       "/apps/default/web",
     );
     expect(screen.getByText("2")).toBeInTheDocument();
-    expect(screen.getByText(/100\.64\.1\.2:8080/)).toBeInTheDocument();
+    expect(screen.getByText("100.64.1.2:8080 100.64.2.3:8080")).toBeInTheDocument();
   });
 
   /**

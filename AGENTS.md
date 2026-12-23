@@ -77,6 +77,10 @@ or the `web-ui` job fails on stale generated types.
 
 ## Hard rules / conventions
 
+- **Always make the smallest correct diff.** Prefer the simplest solution that fits the
+  existing code. Review every changed line and remove anything you can't justify by the
+  request, a focused regression test, or a required check. Keep unrelated fixes, cleanup,
+  and speculative abstractions out of the change.
 - **Pure Rust for our own logic** — the tools' behaviour lives in Rust, not in scripts.
   Shelling out to a **platform tool macOS exposes no stable API for** is normal and already
   widespread: `pfctl`, `ifconfig`, `dscl`, `launchctl`, `hostname`, `lipo`. Two deliberate
